@@ -6240,9 +6240,6 @@ export function normalizeForeignContractsAt(
         if (callbackParameter.capability != "move") {
           throw `escaping native callback "${callback.parameter}" requires the move capability`;
         }
-        if (callback.thread.byteLength == 0) {
-          throw `escaping native callback "${callback.parameter}" requires an explicit thread fact`;
-        }
         releaseIndex = Option.some(index);
         lifetime = "escaping";
       } else {

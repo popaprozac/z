@@ -886,6 +886,8 @@ function foreignArgumentPlan(
           adapter: parameter.abiMode == "callbackRelease"
             ? callback.releaseAdapter.copyBytes(0, callback.releaseAdapter.byteLength)
             : "",
+          callbackFunction: copy contract.name,
+          callbackParameter: copy contract.parameters[callback.parameterIndex].name,
         }));
       }
       nativeIndex = nativeIndex + 1;

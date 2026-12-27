@@ -526,6 +526,9 @@ export struct ModuleForeignArgument {
   literal: String = "";
   // The C++ integer type the call gives this argument, when it must say so.
   cxxType: String = "";
+  // For a callback's context: the function and parameter an error names.
+  callbackFunction: String = "";
+  callbackParameter: String = "";
 }
 
 export enum ModuleSymbolKind {

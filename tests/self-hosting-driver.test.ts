@@ -6571,6 +6571,37 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(refused.status, 1, `${name}: ${refused.stderr}`);
     assert.match(refused.stderr, /error\[Z0711\]: (?:method "Counter\.read"|function "zero") requires thread\.main executor context/, name);
   }
+  // A callback that isn't `thread any` belongs to the thread that gave it, and
+  // C calling or releasing it from another one stops the program there.
+  const callbackThreads = resolve(projectRoot, "tests/fixtures/native-callback-threads");
+  const callbackThreadsRun = spawnSync(driver, ["run", `${callbackThreads}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(callbackThreadsRun.status, 0, callbackThreadsRun.stderr);
+  assert.equal(callbackThreadsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "2 5\nreleased 5\n40\n46\n4 3\nany 5\n16\n");
+  const threadProject = resolve(directory, "callback-threads");
+  mkdirSync(threadProject);
+  for (const suffix of [".h", ".h.zd"]) copyFileSync(`${callbackThreads}${suffix}`, resolve(threadProject, `native-callback-threads${suffix}`));
+  for (const [body, message] of [
+    ["native.z_ct_on_event(move (value: i32): i32 => value);\n  native.z_ct_fire_elsewhere();",
+      /Z runtime error: z_ct_on_event called its handler from another thread, but its contract is `thread caller`/],
+    ["native.z_ct_on_plain_event(move (value: i32): i32 => value);\n  native.z_ct_fire_elsewhere();",
+      /Z runtime error: z_ct_on_plain_event called its handler from another thread, but its contract is `thread caller`/],
+    ["native.z_ct_on_event(move (value: i32): i32 => value);\n  native.z_ct_drop_elsewhere();",
+      /Z runtime error: z_ct_on_event released its handler from another thread, but its contract is `thread caller`/],
+    ["native.z_ct_visit_elsewhere((value: i32): i32 => value);",
+      /Z runtime error: z_ct_visit_elsewhere called its visit from another thread, but its contract is `thread caller`/],
+  ] as const) {
+    writeFileSync(resolve(threadProject, "main.zs"),
+      `import console from "std/console";\nimport native from "./native-callback-threads.h";\nfunction main(): i32 {\n  ${body}\n  console.log("not reached");\n  return 0;\n}\n`);
+    const stopped = spawnSync(driver, ["run", resolve(threadProject, "main.zs")], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.notEqual(stopped.status, 0, body);
+    assert.match(stopped.stderr, message, body);
+    assert.doesNotMatch(stopped.stdout, /not reached/, body);
+  }
   // A C callback with a context receives opaque handles as borrowed views,
   // enums, and its context anywhere, including through a typedef such as
   // GLib's gpointer; the adapter takes the header's exact signature.
@@ -8135,7 +8166,8 @@ test("lowers native callback contexts through the standalone native driver", () 
   );
 
   // A call-scoped callback context: C is lent a closure that captures by
-  // borrow, at the address of its function value in the caller's frame.
+  // borrow, at the address of its function value in the caller's frame, in a
+  // record of the thread that lends it.
   const borrowedContextExample = resolve(
     projectRoot,
     "tests/fixtures/callbacks-borrowed-context.zs",
@@ -8157,7 +8189,7 @@ test("lowers native callback contexts through the standalone native driver", () 
   }).stdout;
   assert.match(
     borrowedContextC,
-    /z_apply_context_i32\(amount, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter\)\)\)\), z_stage1_c_callback_Z_Function_/,
+    /z_apply_context_i32\(amount, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_ForeignCallback, z_foreign_callback\(\(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter\)\)\)\), "z_apply_context_i32", "callback"\)\), z_stage1_c_callback_Z_Function_/,
   );
   assert.doesNotMatch(
     borrowedContextC,

@@ -1,0 +1,47 @@
+declare module "native-callback-threads.h" {
+  export function z_ct_on_event(move handler: _, data: _, release: _): _ {
+    callback handler {
+      context data;
+      deinit release;
+      thread caller;
+      invoked repeatedly;
+    }
+  }
+
+  // No `thread` line: the same as `thread caller;`.
+  export function z_ct_on_plain_event(move handler: _, data: _, release: _): _ {
+    callback handler {
+      context data;
+      deinit release;
+      invoked repeatedly;
+    }
+  }
+
+  export function z_ct_on_any_event(move handler: _, data: _, release: _): _ {
+    callback handler {
+      context data;
+      deinit release;
+      thread any;
+      invoked repeatedly;
+    }
+  }
+
+  export function z_ct_fire(value: _): _;
+  export function z_ct_drop(): _;
+  export function z_ct_fire_elsewhere(): _;
+  export function z_ct_drop_elsewhere(): _;
+
+  export function z_ct_visit(in visit: _, data: _): _ {
+    callback visit {
+      context data;
+      invoked repeatedly;
+    }
+  }
+
+  export function z_ct_visit_elsewhere(in visit: _, data: _): _ {
+    callback visit {
+      context data;
+      invoked repeatedly;
+    }
+  }
+}

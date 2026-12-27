@@ -801,13 +801,26 @@ declare module "callbacks.h" {
 `move` is type-directed here: for a native callback it means the API retains an
 owned callback adapter beyond the call. `deinit` names the native release
 parameter and `thread caller` limits invocation and release to the registering
-thread. Z retains the function value in a stable heap box and passes generated
+thread; it is also what a C callback without a `thread` line means. Z retains the function value in a stable heap box and passes generated
 callback and release thunks; the context and release parameters disappear from
 the Z call surface. The local ARC function value can then leave scope while C
-owns its retained reference. C must take ownership unconditionally, invoke both
-callbacks only on the registering thread, call release exactly once after the
-final invocation, and never invoke the callback afterward. Those requirements
-are a trusted foreign contract, just like pointer ownership API notes.
+owns its retained reference. C must take ownership unconditionally, call release
+exactly once after the final invocation, and never invoke the callback
+afterward. Those requirements are a trusted foreign contract, just like pointer
+ownership API notes.
+
+The thread is not trusted. The box records the thread that registered the
+closure, and the generated thunks compare it on every call and on release:
+
+```text
+Z runtime error: on_event called its handler from another thread, but its contract is `thread caller`
+```
+
+The program stops there instead of racing on the closure's state. The check
+also runs in release builds, and for a closure lent to C only for the call. It
+reads one thread-local number. A callback with no context parameter has nowhere
+to keep the thread, so it is not checked; it cannot capture anything either.
+Stage 0 requires the `thread` line and does not check it.
 
 Since the callback stays on the registering thread, a closure written in a call
 made from `@thread(main)` code may use `@thread(main)` functions and classes, as

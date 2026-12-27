@@ -10873,6 +10873,8 @@ function resolvedForeignArguments(
       thread: argument.thread.copyBytes(0, argument.thread.byteLength),
       adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
       cxxType: copy argument.cxxType,
+      callbackFunction: copy argument.callbackFunction,
+      callbackParameter: copy argument.callbackParameter,
     }));
   }
   return arguments;
@@ -10999,6 +11001,8 @@ function collectForeignLowering(
         thread: argument.thread.copyBytes(0, argument.thread.byteLength),
         adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
         cxxType: copy argument.cxxType,
+        callbackFunction: copy argument.callbackFunction,
+        callbackParameter: copy argument.callbackParameter,
       }));
     }
     functions.push(LoweredForeignFunction({
@@ -22128,6 +22132,8 @@ function lowerExpressionNode(
             0,
             nativeArgument.adapter.byteLength
           ));
+          callbackLabels.push(copy nativeArgument.callbackFunction);
+          callbackLabels.push(copy nativeArgument.callbackParameter);
           nativeChildren.push(pushExpression(
             inout output,
             LoweredExpressionKind.foreignCallbackValue,
@@ -38582,6 +38588,8 @@ function markHiddenHeaderNames(inout lowered: LoweredFunction): void {
     }
   }
   for (const expression of lowered.expressions) {
+    // Its labels say what the contract does, and name the function itself.
+    if (expression.kind == LoweredExpressionKind.foreignCallbackValue) continue;
     for (const label of expression.labels) {
       names.add(labelBindingName(label));
     }

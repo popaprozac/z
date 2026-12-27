@@ -5578,6 +5578,28 @@ function appendConsoleCall(
   output.append(`fflush(${stream}); })`);
 }
 
+// `, "function", "parameter"`: what an error calls a callback C holds.
+function appendForeignCallbackNames(inout output: TextBuffer, in callback: LoweredExpression): void {
+  output.append(", ");
+  appendCStringLiteral(inout output, callback.labels[4]);
+  output.append(", ");
+  appendCStringLiteral(inout output, callback.labels[5]);
+}
+
+// The context of a callback C only uses during the call: a record in the
+// caller's storage that points at the function value's own.
+function appendLentForeignCallback(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  callback: usize,
+  value: usize
+): void throws String {
+  output.append("(void *)Z_TEMPORARY_ADDRESS(Z_ForeignCallback, z_foreign_callback((void *)");
+  try appendAddressOf(inout output, declaration, value);
+  appendForeignCallbackNames(inout output, declaration.expressions[callback]);
+  output.append("))");
+}
+
 // The address of a borrowed value. A plain enum case is a C constant with no
 // storage, so it is held in a compound literal for the borrow. A string
 // literal borrows static storage: a compound literal is a temporary in C++.
@@ -5862,13 +5884,15 @@ function appendExpression(
       0,
       declaration.expressions[index].labels[1].byteLength
     );
+    const anyThread = foreignCallbackIsAnyThread(declaration.expressions[index]);
+    const helper = foreignCallbackHelperName(declaration.expressions[index].value, anyThread);
     if (role == "callbackAdapter") {
       if (declaration.expressions[index].labels.length >= 4) {
         const cast = callbackAdapterCast(declaration.expressions[index].labels[3]);
         if (cast.byteLength > 0) output.append(`(${cast})`);
       }
-      output.append("z_stage1_c_callback_Z_");
-      output.append(declaration.expressions[index].value);
+      output.append("z_stage1_c_callback_");
+      output.append(helper);
       if (
         declaration.expressions[index].labels.length >= 4
         && declaration.expressions[index].labels[3].byteLength > 0
@@ -5879,8 +5903,7 @@ function appendExpression(
       return;
     }
     if (role == "callbackRelease") {
-      output.append("Z_");
-      output.append(declaration.expressions[index].value);
+      output.append(helper);
       output.append("_c_escape_box_release");
       if (
         declaration.expressions[index].labels.length >= 4
@@ -5897,14 +5920,16 @@ function appendExpression(
       }
       const callbackValue = declaration.expressions[index].children[0];
       if (lifetime == "escaping") {
-        output.append("Z_");
-        output.append(declaration.expressions[index].value);
+        output.append(helper);
         output.append("_c_escape_box(");
         try appendExpression(
           inout output,
           declaration,
           callbackValue
         );
+        if (!anyThread) {
+          appendForeignCallbackNames(inout output, declaration.expressions[index]);
+        }
         output.append(")");
         return;
       }
@@ -5913,8 +5938,7 @@ function appendExpression(
       // lives in the caller's storage for the call; the adapter reads it
       // back and calls it, and nothing is boxed, retained, or released.
       if (isInlineBorrowedCallableTemporary(declaration, callbackValue)) {
-        output.append("(void *)");
-        try appendAddressOf(inout output, declaration, callbackValue);
+        try appendLentForeignCallback(inout output, declaration, index, callbackValue);
         return;
       }
       // A stored function value is lent the same way: its own storage
@@ -5934,8 +5958,7 @@ function appendExpression(
       if (!storage) {
         throw "native fixed-point C emission executes a call-scoped callback context only for a closure written at the call without move, or a stored function value, yet";
       }
-      output.append("(void *)");
-      try appendAddressOf(inout output, declaration, stored);
+      try appendLentForeignCallback(inout output, declaration, index, stored);
       return;
     }
     if (role == "callbackDirect") {
@@ -17104,52 +17127,27 @@ function appendFunction(
   );
 }
 
+function foreignCallbackIsAnyThread(in callback: LoweredExpression): boolean {
+  return callback.labels.length >= 3 && callback.labels[2] == "any";
+}
+
+// The helpers of a function type's callbacks. A `thread any` callback has its
+// own set, as its context enters the runtime: one type may be used for both.
+function foreignCallbackHelperName(in name: String, anyThread: boolean): String {
+  return anyThread ? `Z_${name}_any` : `Z_${name}`;
+}
+
 function programUsesForeignCallbackType(
   in program: LoweredProgram,
-  in name: String
+  in name: String,
+  anyThread: boolean
 ): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (
         expression.kind == LoweredExpressionKind.foreignCallbackValue
         && expression.value == name
-      ) return true;
-    }
-  }
-  return false;
-}
-
-function programUsesThreadAnyForeignCallbackType(
-  in program: LoweredProgram,
-  in name: String
-): boolean {
-  for (const declaration of program.functions) {
-    for (const expression of declaration.expressions) {
-      if (
-        expression.kind == LoweredExpressionKind.foreignCallbackValue
-        && expression.value == name
-        && expression.labels.length >= 3
-        && expression.labels[2] == "any"
-      ) return true;
-    }
-  }
-  return false;
-}
-
-// Whether a call lends C a function value of this type as a call-scoped
-// context: the bare value's address, not a box.
-function programUsesCallScopedForeignCallbackType(
-  in program: LoweredProgram,
-  in name: String
-): boolean {
-  for (const declaration of program.functions) {
-    for (const expression of declaration.expressions) {
-      if (
-        expression.kind == LoweredExpressionKind.foreignCallbackValue
-        && expression.value == name
-        && expression.labels.length >= 2
-        && expression.labels[0] == "callbackContext"
-        && expression.labels[1] == "call"
+        && foreignCallbackIsAnyThread(expression) == anyThread
       ) return true;
     }
   }
@@ -17236,8 +17234,10 @@ function callbackAdapterEntries(in adapter: String): Array<String> {
 function appendForeignReleaseAdapters(
   inout output: TextBuffer,
   in program: LoweredProgram,
-  in declaration: LoweredFunctionType
+  in declaration: LoweredFunctionType,
+  anyThread: boolean
 ): void throws String {
+  const helper = foreignCallbackHelperName(declaration.name, anyThread);
   let adapters = Array<String>();
   for (const function_ of program.functions) {
     for (const expression of function_.expressions) {
@@ -17246,6 +17246,7 @@ function appendForeignReleaseAdapters(
         || expression.value != declaration.name
         || expression.labels.length < 4
         || expression.labels[0] != "callbackRelease"
+        || foreignCallbackIsAnyThread(expression) != anyThread
         || expression.labels[3].byteLength == 0
       ) continue;
       let known = false;
@@ -17257,8 +17258,8 @@ function appendForeignReleaseAdapters(
   }
   for (const adapter of adapters) {
     const entries = callbackAdapterEntries(adapter);
-    output.append("static __attribute__((unused)) void Z_");
-    output.append(declaration.name);
+    output.append("static __attribute__((unused)) void ");
+    output.append(helper);
     output.append("_c_escape_box_release");
     appendCallbackAdapterSignatureSuffix(inout output, adapter);
     output.append("(");
@@ -17277,8 +17278,8 @@ function appendForeignReleaseAdapters(
       if (entries[position].byteAt(0) != 99) output.append(`  (void)ignored${position};\n`);
       position = position + 1;
     }
-    output.append("  Z_");
-    output.append(declaration.name);
+    output.append("  ");
+    output.append(helper);
     output.append("_c_escape_box_release((void *)context);\n}\n\n");
   }
 }
@@ -17293,12 +17294,13 @@ function appendTypedForeignCallbackAdapter(
   in adapter: String,
   anyThread: boolean
 ): void throws String {
+  const helper = foreignCallbackHelperName(declaration.name, anyThread);
   const entries = callbackAdapterEntries(adapter);
   const nativeReturn = entries[0].copyBytes(0, entries[0].byteLength);
   output.append("static __attribute__((unused)) ");
   output.append(nativeReturn);
-  output.append(" z_stage1_c_callback_Z_");
-  output.append(declaration.name);
+  output.append(" z_stage1_c_callback_");
+  output.append(helper);
   appendCallbackAdapterSignatureSuffix(inout output, adapter);
   output.append("(");
   let values: usize = 0;
@@ -17322,9 +17324,9 @@ function appendTypedForeignCallbackAdapter(
   output.append(") {\n  ");
   appendAsyncNativeEntry(inout output, program);
   if (anyThread) {
-    output.append(`Z_${declaration.name}_c_escape_box_storage *box = (Z_${declaration.name}_c_escape_box_storage *)callback_context;\n  `);
+    output.append(`${helper}_c_escape_box_storage *box = (${helper}_c_escape_box_storage *)callback_context;\n  `);
   } else {
-    output.append(`Z_${declaration.name} *callback = (Z_${declaration.name} *)callback_context;\n  `);
+    output.append(`Z_${declaration.name} *callback = (Z_${declaration.name} *)z_foreign_callback_here(callback_context, "called");\n  `);
   }
   position = 1;
   while (position < entries.length) {
@@ -17366,30 +17368,21 @@ function appendTypedForeignCallbackAdapter(
 function appendForeignCallbackHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram,
-  in declaration: LoweredFunctionType
+  in declaration: LoweredFunctionType,
+  anyThread: boolean
 ): void throws String {
   const returnType = try cType(declaration.returnType);
-  const anyThread = programUsesThreadAnyForeignCallbackType(
-    program,
-    declaration.name
-  );
-  // An any-thread adapter reads its context as a box that carries the
-  // runtime's thread entry; a call-scoped context is the bare function
-  // value, which that adapter would misread.
-  if (
-    anyThread
-    && programUsesCallScopedForeignCallbackType(program, declaration.name)
-  ) {
-    throw "native fixed-point C emission does not lend a call-scoped callback context of a function type that an any-thread callback also uses yet";
-  }
+  const helper = foreignCallbackHelperName(declaration.name, anyThread);
   if (anyThread) {
-    output.append("typedef struct Z_");
-    output.append(declaration.name);
+    output.append("typedef struct ");
+    output.append(helper);
     output.append("_c_escape_box_storage {\n  Z_");
     output.append(declaration.name);
-    output.append(" value;\n  void *runtime_context;\n  Z_ExecutorBoundReleaseEnqueue runtime_enqueue;\n  Z_ForeignRuntimeLifetime runtime_retain;\n  Z_ForeignRuntimeLifetime runtime_release;\n} Z_");
-    output.append(declaration.name);
+    output.append(" value;\n  void *runtime_context;\n  Z_ExecutorBoundReleaseEnqueue runtime_enqueue;\n  Z_ForeignRuntimeLifetime runtime_retain;\n  Z_ForeignRuntimeLifetime runtime_release;\n} ");
+    output.append(helper);
     output.append("_c_escape_box_storage;\n\n");
+  } else {
+    output.append(`typedef struct ${helper}_c_escape_box_storage {\n  Z_ForeignCallback record;\n  Z_${declaration.name} value;\n} ${helper}_c_escape_box_storage;\n\n`);
   }
   let adapters = Array<String>();
   let untyped = false;
@@ -17400,6 +17393,7 @@ function appendForeignCallbackHelpers(
         || expression.value != declaration.name
         || expression.labels.length == 0
         || expression.labels[0] != "callbackAdapter"
+        || foreignCallbackIsAnyThread(expression) != anyThread
       ) continue;
       if (expression.labels.length < 4 || expression.labels[3].byteLength == 0) {
         untyped = true;
@@ -17418,8 +17412,8 @@ function appendForeignCallbackHelpers(
   if (untyped || adapters.length == 0) {
   output.append("static __attribute__((unused)) ");
   output.append(returnType);
-  output.append(" z_stage1_c_callback_Z_");
-  output.append(declaration.name);
+  output.append(" z_stage1_c_callback_");
+  output.append(helper);
   output.append("(");
   let parameterIndex: usize = 0;
   while (parameterIndex < declaration.parameters.length) {
@@ -17435,17 +17429,16 @@ function appendForeignCallbackHelpers(
   output.append("void *callback_context) {\n  ");
   appendAsyncNativeEntry(inout output, program);
   if (anyThread) {
-    output.append("Z_");
-    output.append(declaration.name);
-    output.append("_c_escape_box_storage *box = (Z_");
-    output.append(declaration.name);
+    output.append(helper);
+    output.append("_c_escape_box_storage *box = (");
+    output.append(helper);
     output.append("_c_escape_box_storage *)callback_context;\n  Z_ForeignThreadEntry entry = z_foreign_thread_enter(box->runtime_context, box->runtime_enqueue);\n  ");
   } else {
     output.append("Z_");
     output.append(declaration.name);
     output.append(" *callback = (Z_");
     output.append(declaration.name);
-    output.append(" *)callback_context;\n  ");
+    output.append(" *)z_foreign_callback_here(callback_context, \"called\");\n  ");
   }
   if (declaration.returnType.kind != LoweredTypeKind.voidType) {
     if (anyThread) {
@@ -17470,40 +17463,36 @@ function appendForeignCallbackHelpers(
   }
   output.append("}\n\n");
   }
-  output.append("static __attribute__((unused)) void *Z_");
-  output.append(declaration.name);
+  output.append("static __attribute__((unused)) void *");
+  output.append(helper);
   output.append("_c_escape_box(Z_");
   output.append(declaration.name);
-  output.append(" value) {\n  Z_");
-  output.append(declaration.name);
-  if (anyThread) output.append("_c_escape_box_storage");
-  output.append(" *box = (Z_");
-  output.append(declaration.name);
-  if (anyThread) output.append("_c_escape_box_storage");
-  output.append(" *)malloc(sizeof(*box));\n  if (box == NULL) abort();\n  ");
+  output.append(anyThread ? " value) {\n  " : " value, const char *function, const char *parameter) {\n  ");
+  output.append(helper);
+  output.append("_c_escape_box_storage *box = (");
+  output.append(helper);
+  output.append("_c_escape_box_storage *)malloc(sizeof(*box));\n  if (box == NULL) abort();\n  ");
   if (anyThread) {
     output.append("box->value = value;\n  box->runtime_context = z_foreign_runtime_context;\n  box->runtime_enqueue = z_foreign_runtime_enqueue;\n  box->runtime_retain = z_foreign_runtime_retain;\n  box->runtime_release = z_foreign_runtime_release;\n  if (box->runtime_retain != NULL) box->runtime_retain(box->runtime_context);");
-  } else output.append("*box = value;");
+  } else output.append("box->value = value;\n  box->record = z_foreign_callback(&box->value, function, parameter);");
   output.append("\n  return box;\n}\n\n");
-  output.append("static __attribute__((unused)) void Z_");
-  output.append(declaration.name);
-  output.append("_c_escape_box_release(void *context) {\n  Z_");
-  output.append(declaration.name);
-  if (anyThread) output.append("_c_escape_box_storage");
-  output.append(" *box = (Z_");
-  output.append(declaration.name);
-  if (anyThread) output.append("_c_escape_box_storage");
-  output.append(" *)context;\n  if (box == NULL) return;\n  ");
+  output.append("static __attribute__((unused)) void ");
+  output.append(helper);
+  output.append("_c_escape_box_release(void *context) {\n  ");
+  output.append(helper);
+  output.append("_c_escape_box_storage *box = (");
+  output.append(helper);
+  output.append("_c_escape_box_storage *)context;\n  if (box == NULL) return;\n  ");
   if (anyThread) {
     output.append("Z_ForeignThreadEntry entry = z_foreign_thread_enter(box->runtime_context, box->runtime_enqueue);\n  Z_");
     output.append(declaration.name);
     output.append("_deinit(&box->value);\n  z_foreign_thread_leave(entry);\n  if (box->runtime_release != NULL) box->runtime_release(box->runtime_context);\n  free(box);\n}\n\n");
   } else {
-    output.append("Z_");
+    output.append("(void)z_foreign_callback_here(context, \"released\");\n  Z_");
     output.append(declaration.name);
-    output.append("_deinit(box);\n  free(box);\n}\n\n");
+    output.append("_deinit(&box->value);\n  free(box);\n}\n\n");
   }
-  try appendForeignReleaseAdapters(inout output, program, declaration);
+  try appendForeignReleaseAdapters(inout output, program, declaration, anyThread);
 }
 
 function programUsesObjectiveCBlockArguments(
@@ -27825,6 +27814,51 @@ function appendAsyncNativeEntry(inout output: TextBuffer, in program: LoweredPro
   output.append("Z_AsyncNativeEntry _z_native_entry __attribute__((cleanup(z_stage1_async_native_leave))) = z_stage1_async_native_enter();\n  ");
 }
 
+// Whether C holds a closure that only the thread that gave it may use.
+function programUsesThreadBoundForeignCallbacks(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind == LoweredExpressionKind.foreignCallbackValue && !foreignCallbackIsAnyThread(expression)) return true;
+    }
+  }
+  return false;
+}
+
+// Threads are numbered as they are first seen: the system gives a finished
+// thread's own identifier to a new one.
+function appendForeignCallbackThreadSupport(inout output: TextBuffer): void {
+  output.append(`typedef struct Z_ForeignCallback {
+  void *callback;
+  uint64_t thread;
+  const char *function;
+  const char *parameter;
+} Z_ForeignCallback;
+static __attribute__((unused)) uint64_t z_this_thread(void) {
+  static uint64_t threads = 0;
+#if defined(__cplusplus)
+  static thread_local uint64_t number = 0;
+#else
+  static _Thread_local uint64_t number = 0;
+#endif
+  if (number == 0) number = __atomic_add_fetch(&threads, 1, __ATOMIC_RELAXED);
+  return number;
+}
+static __attribute__((unused)) Z_ForeignCallback z_foreign_callback(void *callback, const char *function, const char *parameter) {
+  Z_ForeignCallback record = { callback, z_this_thread(), function, parameter };
+  return record;
+}
+static __attribute__((unused)) void *z_foreign_callback_here(const void *context, const char *use) {
+  const Z_ForeignCallback *record = (const Z_ForeignCallback *)context;
+  if (record->thread != z_this_thread()) {
+    fprintf(stderr, "Z runtime error: %s %s its %s from another thread, but its contract is \`thread caller\`\\n", record->function, use, record->parameter);
+    abort();
+  }
+  return record->callback;
+}
+
+`);
+}
+
 function appendForeignRuntimeEntrySupport(inout output: TextBuffer): void {
   output.append(`#if defined(__cplusplus)
 #define Z_THREAD_LOCAL thread_local
@@ -29550,8 +29584,11 @@ function appendFunctionTypeHelpers(
   if (declaration.asynchronous) output.append("  value->start = NULL;\n");
   else output.append("  value->call = NULL;\n");
   output.append("  value->context = NULL;\n  value->retain = NULL;\n  value->release = NULL;\n}\n\n");
-  if (programUsesForeignCallbackType(program, declaration.name)) {
-    try appendForeignCallbackHelpers(inout output, program, declaration);
+  if (programUsesForeignCallbackType(program, declaration.name, false)) {
+    try appendForeignCallbackHelpers(inout output, program, declaration, false);
+  }
+  if (programUsesForeignCallbackType(program, declaration.name, true)) {
+    try appendForeignCallbackHelpers(inout output, program, declaration, true);
   }
 }
 
@@ -33846,6 +33883,7 @@ function emitLoweredC(
   ) {
     appendForeignRuntimeEntrySupport(inout output);
   }
+  if (programUsesThreadBoundForeignCallbacks(program)) appendForeignCallbackThreadSupport(inout output);
   if (usesProcessArguments) {
     output.append("static int z_stage1_process_argc = 0;\n");
     output.append("static char **z_stage1_process_argv = NULL;\n\n");
