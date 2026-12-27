@@ -580,6 +580,7 @@ function objcInterfaceTypeSignature(
     constructorVisibility: "public",
     foreignCanonicalNativeName: "",
     foreignFlags: false,
+    foreignText: false,
     foreignDiscriminantMember: "",
     foreignDiscriminantType: "",
     foreignUnionVariants: Array<ModuleForeignUnionVariantSignature>(),
@@ -657,6 +658,7 @@ function objcProtocolTypeSignature(
     constructorVisibility: "public",
     foreignCanonicalNativeName: "",
     foreignFlags: false,
+    foreignText: false,
     foreignDiscriminantMember: "",
     foreignDiscriminantType: "",
     foreignUnionVariants: Array<ModuleForeignUnionVariantSignature>(),
@@ -1360,6 +1362,7 @@ function foreignTypeSignature(
       type.underlyingType.byteLength
     ),
     foreignFlags: type.flags,
+    foreignText: type.text,
     foreignResourceRelease: type.resourceRelease.copyBytes(
       0,
       type.resourceRelease.byteLength

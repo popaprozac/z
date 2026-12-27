@@ -222,6 +222,8 @@ export struct NativeForeignTypeContract {
   // declared, else resourceShare.
   resourceShare: String = "";
   resourceSink: String = "";
+  // A handle that points to plain `char`, in whatever spelling: C text.
+  text: boolean = false;
 }
 
 // One representable constructor, static method, or method overload.
@@ -1932,6 +1934,12 @@ function scalarTypeName(in nativeType: String): String throws String {
     || compact == "boolean"
   ) return "boolean";
   throw `native Z declaration scalar tier does not support "${nativeType}"`;
+}
+
+// `signed char` and `unsigned char` often hold bytes, and C converts neither to
+// `char` text without a cast.
+function isTextPointer(in nativeType: String): boolean {
+  return nativeType == "char *" || nativeType == "const char *";
 }
 
 function isCharacterPointer(in nativeType: String): boolean {
@@ -3890,6 +3898,7 @@ function appendOwnedHandleType(
     name: name.copyBytes(0, name.byteLength),
     nativeName: nativeType.copyBytes(0, nativeType.byteLength),
     canonicalNativeName: typedefCanonical,
+    text: isTextPointer(nativeType) || isTextPointer(canonicalNativeType),
     underlyingType: "",
     layout: "opaque",
     resourceRelease: release.copyBytes(0, release.byteLength),
@@ -4093,6 +4102,7 @@ function appendBorrowedHandleType(
     name: name.copyBytes(0, name.byteLength),
     nativeName: nativeType.copyBytes(0, nativeType.byteLength),
     canonicalNativeName: typedefCanonical,
+    text: isTextPointer(nativeType) || isTextPointer(canonicalNativeType),
     underlyingType: "",
     layout: "opaque",
     resourceRelease: "",

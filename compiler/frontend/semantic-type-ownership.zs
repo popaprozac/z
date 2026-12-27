@@ -1312,6 +1312,30 @@ function typeIsNativePointer(
   };
 }
 
+export function typeIsUnsharedForeignHandle(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  return typeIsNativePointer(modules, moduleIndex, typeName)
+    && !typeIsNativeObjCReference(modules, moduleIndex, typeName)
+    && !typeIsSharedForeignHandle(modules, moduleIndex, typeName);
+}
+
+// C text: a `cstring`, or a handle whose C type is a pointer to `char`.
+export function typeIsNativeText(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String
+): boolean {
+  let actual = transparentTypeName(modules, moduleIndex, typeName);
+  if (stringStartsWith(actual, "view ")) actual = actual.copyBytes(5, actual.byteLength);
+  if (actual == "cstring") return true;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignText;
+      none => false;
+    }
+    none => false;
+  };
+}
+
 // A foreign handle whose .zd type declares `share`: a reference-counted
 // identity that ordinary use shares by taking another reference, as an
 // Objective-C object does.

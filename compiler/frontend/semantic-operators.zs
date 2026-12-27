@@ -17,6 +17,7 @@ import {
 import {
   typeHasCleanup,
   typeIsNativeObjCReference,
+  typeIsUnsharedForeignHandle,
   typeSupportsExplicitCopy,
 } from "./semantic-type-ownership.zs";
 import {
@@ -192,6 +193,16 @@ export function unaryOperatorType(
     let copiedType = operand.copyBytes(0, operand.byteLength);
     if (stringStartsWith(copiedType, "view ")) {
       copiedType = copiedType.copyBytes(5, copiedType.byteLength);
+    }
+    // The copy would be the bare pointer, free of the borrow that keeps what
+    // it points to alive.
+    if (copiedType != operand && typeIsUnsharedForeignHandle(modules, moduleIndex, copiedType)) {
+      throw invalidOperator(
+        module,
+        tree,
+        index,
+        `a borrowed ${copiedType} cannot be copied: only the pointer would be; lend it with \`in\`, or copy C text with String.from`
+      );
     }
     let visiting = Array<String>();
     if (!typeSupportsExplicitCopy(modules, moduleIndex, copiedType, visiting)) {

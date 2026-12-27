@@ -1,0 +1,13 @@
+declare module "native-c-ownership-and-text.h" {
+  export type ZCoObject { share z_co_ref; deinit z_co_unref; }
+  export function z_co_object(): _ { owned; }
+  export function z_co_references(in object: _): _;
+  export function z_co_take(move object: _): _;
+  export function z_co_take_maybe(move object: _ | null): _;
+  export function z_co_label(in object: _): view cstring { borrowed from object; }
+  export function z_co_show(in object: _, in shown: _, data: _): _ {
+    callback shown { context data; invoked repeatedly; type (in object: _, data: _) => _; }
+  }
+  export function z_co_name(): _ { borrowed; }
+  export function z_co_made(): _ { deinit free; }
+}

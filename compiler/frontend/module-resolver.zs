@@ -354,6 +354,7 @@ import {
   typeSharesOnAssignment,
   typeSupportsExplicitCopy,
   typeContainsMoveOnlyNative,
+  typeIsNativeText,
 } from "./semantic-type-ownership.zs";
 import {
   CompletionName,
@@ -6585,10 +6586,7 @@ function standardCallShape(
   );
 }
 
-// `String.from(text)` copies C text into an owned String. The call had no
-// type here, so a binding it initialized was one nothing could print or
-// check. shortcut: the argument is not yet required to be C text, as it is
-// in Stage 0; upgrade with the foreign string-view rule.
+// `String.from(text)` copies C text into an owned String.
 function inferStringFromCall(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -6607,6 +6605,13 @@ function inferStringFromCall(
   const argumentType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, arguments[0],
     inout bindings, inout evidence);
   try requireSettledExpressionType(module, tree, arguments[0], argumentType);
+  // A type is unknown ("") when its header has not been read.
+  if (argumentType.byteLength > 0 && !typeIsNativeText(modules, moduleIndex, argumentType)) {
+    let help = "";
+    if (argumentType == "String" || argumentType == "view String") help = "; copy a String with `copy`";
+    else if (isNullableTypeName(argumentType)) help = "; compare it with null first";
+    throw genericCallError(module, tree, arguments[0], `String.from copies C text, a pointer to plain \`char\`, found "${argumentType}"${help}`);
+  }
   return "String";
 }
 
