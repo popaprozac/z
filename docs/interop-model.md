@@ -606,17 +606,15 @@ Native pointer identity and ownership remain compiler facts behind the readable
 type name.
 
 The enclosing `declare module "vendor.h"` already establishes the native
-authoring scope. No import is needed inside the `.zd` file to complete, hover,
-or navigate `vendor_close`; imports are reserved for a future need to reuse Z
-declaration abstractions across contract files.
+authoring scope. No import is needed inside the `.zd` file to complete
+`vendor_close`; imports are reserved for a future need to reuse Z declaration
+abstractions across contract files.
 
 The language server reads the same header while editing a `.zd` file. It can
-complete native function and parameter names, filter result and out-parameter
-`deinit` candidates by the produced native type, and show the Clang-resolved
-signature behind each `_` on hover. It also explains compiler-supplied `fixed`
-parameters and inferred status-error types without exposing them as Z call
-arguments. These are authored contracts with native
-context rather than a second, manually synchronized copy of the header surface.
+complete native function and parameter names, and filter result and
+out-parameter `deinit` candidates by the produced native type. These are
+authored contracts with native context rather than a second, manually
+synchronized copy of the header surface.
 
 Imported nullable references use the same one-pointer representation as their
 native ABI. A Z null check is an ordinary pointer comparison and narrows the
@@ -1112,10 +1110,10 @@ the closure and control. Source must keep the returned `objc.Connection` bound
 for as long as callbacks are desired; discarding it is a compile error.
 
 The Clang importer preserves Objective-C property ownership such as `weak`,
-`strong`, `copy`, and `assign`, and editor hover/completion displays it. General
-escape analysis for arbitrary weak or unsafe-unretained property assignments is
-still a future safety layer; `objc.connect` closes the common target/action
-lifetime hole without requiring implicit native associations or retain cycles.
+`strong`, `copy`, and `assign`. General escape analysis for arbitrary weak or
+unsafe-unretained property assignments is still a future safety layer;
+`objc.connect` closes the common target/action lifetime hole without requiring
+implicit native associations or retain cycles.
 
 Z-defined classes can implement imported Objective-C protocols. A method's
 `as "selector:"` clause is checked against the Clang-imported requirement and
