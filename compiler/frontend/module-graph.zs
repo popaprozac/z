@@ -1,10 +1,12 @@
 import { pruneModuleConditionals, pruneTargetBranches } from "./comptime.zs";
-import { tokenize } from "./lexer.zs";
+import { hasFailedName, leaveOut, placeOfError, settleFailedNames } from "./failed-declarations.zs";
+import { tokenizeAll } from "./lexer.zs";
 import { inferCallbackNonescape } from "./semantic-callback-nonescape.zs";
 import { Arena } from "std/memory";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
 import {
   ImportDeclaration,
+  ModuleConditional,
   ParserError,
   Program,
   parseProgram,
@@ -47,19 +49,20 @@ import {
 export function parseModule(
   in source: ModuleSource
 ): ParsedModule throws ModuleResolveError {
-  const module = try parseModuleSyntax(source);
-  const errors = moduleSyntaxErrors(module);
+  const module = parseModuleSyntax(source);
+  const errors = moduleLoadErrors(module);
   if (errors.length > 0) throw copy errors[0];
   try validateParsedModule(module);
   return module;
 }
 
-// The errors in the statements of `module` that did not parse.
-export function moduleSyntaxErrors(in module: ParsedModule): Array<ModuleResolveError> {
+// The errors of what did not parse or load in `module`.
+export function moduleLoadErrors(in module: ParsedModule): Array<ModuleResolveError> {
   let errors = Array<ModuleResolveError>();
   for (const found of module.program.syntaxErrors) {
     errors.push(parserError(module.path, found.error));
   }
+  for (const error of module.loadErrors) { errors.push(copy error); }
   return errors;
 }
 
@@ -68,38 +71,26 @@ function parserError(in path: String, in error: ParserError): ModuleResolveError
 }
 
 // A module as parsed, before its declarations are checked against each other.
-// Its program holds the errors in bodies; after any other lexer or parser
-// error there is no module to continue with.
+// Its program holds the errors of what did not parse.
 export function parseModuleSyntax(
   in source: ModuleSource
-): ParsedModule throws ModuleResolveError {
-  const tokenOutcome = attempt tokenize(source.source);
-  const tokens = match (tokenOutcome) {
-    success(tokens) => tokens;
-    failure(error) => {
-      const line = error.line;
-      const column = error.column;
-      throw moduleResolutionError(
-        ModuleResolveErrorKind.lexer,
-        source.path,
-        error.message,
-        line,
-        column
-      );
-    }
-  };
-  const programOutcome = attempt parseProgram(tokens);
-  let program = match (programOutcome) {
-    success(program) => program;
-    failure(error) => throw parserError(source.path, error);
-  };
+): ParsedModule {
+  const tokens = tokenizeAll(source.source);
+  let program = parseProgram(tokens);
+  let loadErrors = Array<ModuleResolveError>();
   match (attempt pruneProgram(inout program, source)) {
     success => {}
     failure(error) => {
-      if (program.syntaxErrors.length > 0) throw parserError(source.path, program.syntaxErrors[0].error);
-      throw error;
+      // Which declarations there are depends on the condition that failed.
+      let places = Array<usize>();
+      for (const declaration of program.declarations) { places.push(declaration.offset); }
+      for (const declaration of program.reexports) { places.push(declaration.offset); }
+      const some = leaveOut(inout program, places);
+      program.conditionals = Array<ModuleConditional>();
+      loadErrors.push(error);
     }
   }
+  settleFailedNames(inout program);
   return ParsedModule({
     // Entries and imports are found by normalized path; Windows paths arrive with backslashes.
     path: normalizedModulePath(source.path),
@@ -109,6 +100,7 @@ export function parseModuleSyntax(
     targetMinimumVersion: copy source.targetMinimumVersion,
     packageSpecifiers: copy source.packageSpecifiers,
     program,
+    loadErrors,
   });
 }
 
@@ -116,6 +108,28 @@ export function parseModuleSyntax(
 function pruneProgram(inout program: Program, in source: ModuleSource): void throws ModuleResolveError {
   try pruneModuleConditionals(inout program, source.path, source.targetPlatform, source.targetArchitecture);
   try pruneTargetBranches(inout program, source.path, source.targetPlatform, source.targetArchitecture);
+}
+
+// Leaves out of the program each declaration whose name clashes with one
+// before it, and keeps its error.
+export function leaveOutClashes(inout module: ParsedModule): void {
+  while (true) {
+    match (attempt validateParsedModule(module)) {
+      success => return;
+      failure(error) => {
+        const place = placeOfError(module.program, error.line, error.column);
+        module.loadErrors.push(error);
+        match (place) {
+          some(offset) => {
+            let places = Array<usize>();
+            places.push(offset);
+            if (!leaveOut(inout module.program, places)) return;
+          }
+          none => return;
+        }
+      }
+    }
+  }
 }
 
 // Its declarations' names are distinct, and package-internal ones have a
@@ -284,7 +298,8 @@ function resolveDependency(
   in modules: Array<ParsedModule>,
   in module: ParsedModule,
   in declaration: ImportDeclaration,
-  inout dependencies: Array<usize>
+  inout dependencies: Array<usize>,
+  inout errors: Array<ModuleResolveError>
 ): void throws ModuleResolveError {
   if (declaration.reexport && stringStartsWith(declaration.header, "std/")) {
     throw moduleResolutionError(
@@ -331,37 +346,25 @@ function resolveDependency(
     try validateIntrinsicStandardImport(module, declaration);
     return;
   }
-  if (declaration.selective) {
-    for (const binding of declaration.bindings) {
-      // A re-export publishes the name, so only a public export qualifies.
-      const requesterPackage = declaration.reexport ? "" : copy module.packageIdentity;
-      if (!moduleExports(
-        modules[dependency],
-        binding.importedName,
-        requesterPackage
-      )) {
-        const line = binding.line;
-        const column = binding.column;
-        if (moduleHasInternal(modules[dependency], binding.importedName)) {
-          const reason = declaration.reexport ? " and cannot be re-exported" : "";
-          const message = `declaration ${binding.importedName} is internal to its package${reason}`;
-          throw moduleResolutionError(
-            ModuleResolveErrorKind.missingExport,
-            module.path,
-            message,
-            line,
-            column
-          );
-        }
-        throw moduleResolutionError(
-          ModuleResolveErrorKind.missingExport,
-          module.path,
-          `module ${declaration.header} has no export ${binding.importedName}`,
-          line,
-          column
-        );
-      }
+  if (!declaration.selective) return;
+  // A re-export publishes the name, so only a public export qualifies.
+  const requesterPackage = declaration.reexport ? "" : copy module.packageIdentity;
+  for (const binding of declaration.bindings) {
+    if (moduleExports(modules[dependency], binding.importedName, requesterPackage)) continue;
+    let message = `module ${declaration.header} has no export ${binding.importedName}`;
+    if (moduleHasInternal(modules[dependency], binding.importedName)) {
+      const reason = declaration.reexport ? " and cannot be re-exported" : "";
+      message = `declaration ${binding.importedName} is internal to its package${reason}`;
     }
+    let error = moduleResolutionError(
+      ModuleResolveErrorKind.missingExport,
+      module.path,
+      message,
+      binding.line,
+      binding.column
+    );
+    error.dependent = hasFailedName(modules[dependency].program.failedNames, binding.importedName);
+    errors.push(error);
   }
 }
 
@@ -374,13 +377,13 @@ function resolveDependencies(
 ): Array<usize> {
   let dependencies = Array<usize>();
   for (const declaration of module.program.imports) {
-    match (attempt resolveDependency(modules, module, declaration, inout dependencies)) {
+    match (attempt resolveDependency(modules, module, declaration, inout dependencies, inout errors)) {
       success => {}
       failure(error) => errors.push(error);
     }
   }
   for (const declaration of module.program.reexports) {
-    match (attempt resolveDependency(modules, module, declaration, inout dependencies)) {
+    match (attempt resolveDependency(modules, module, declaration, inout dependencies, inout errors)) {
       success => {}
       failure(error) => errors.push(error);
     }
@@ -408,6 +411,7 @@ export function buildResolvedModules(
       symbols,
       symbolIndices,
       reexports,
+      failedNames: copy parsed[index].program.failedNames,
       semanticEvidence: ModuleSemanticEvidence({
         callResolutions: Array<ModuleCallResolution>(),
         bindingResolutions: Array<ModuleBindingResolution>(),

@@ -64,14 +64,14 @@ call adapters, which need checked bodies, are not applied. Declaration errors,
 such as an unknown type in a signature, an imported name that is not exported,
 or a duplicate declaration, are listed in the top-level `diagnostics` list,
 each with `path`, `line`, `column`, `code` (`null` when the error has none),
-and `message`. A module's signatures are checked up to its first error, so a
-module lists at most one such error. Of the errors inside bodies, only syntax
-errors are listed, before the others.
+and `message`, at most one for a declaration. Of the errors inside bodies, only
+syntax errors are listed. Those, and imports that cannot be loaded, come before
+the others. A declaration that does not parse is in `diagnostics` only.
 The command exits 0 whenever it writes JSON, so a consumer reads `diagnostics`
 rather than the exit status; it exits 1 with nothing on stdout only when
-nothing can be written: a lexer error or a syntax error outside a body in any
-module, or an entry, module, or foreign import that cannot be loaded. Without the flag, any error fails the command with exit 1, so
-`diagnostics` is always empty.
+nothing can be written: an entry module or a `z.json` that cannot be read.
+Without the flag, any error fails the command with exit 1, so `diagnostics` is
+always empty.
 
 This is still narrower than the Stage-0 compiler in language and foreign
 coverage even though it already has a more artifact-oriented command surface.
@@ -198,7 +198,7 @@ Foreign-cache locking remains toolchain hardening.
 command before native emission. Lexer, parser, and semantic failures render
 their canonical Z path, line and column, source line, and caret without
 round-tripping through Stage 0, then each note in the same shape and an
-optional `help:` line. The check goes on past an error in a body, and a command
+optional `help:` line. The check goes on past an error, and a command
 prints the first 20; see [Z diagnostics](../../docs/diagnostics.md). `z lsp`
 reads each one back: notes become the diagnostic's related information and the
 help follows its message.

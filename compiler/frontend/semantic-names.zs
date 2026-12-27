@@ -10,6 +10,7 @@ import {
   StatementArena,
   StatementKind,
 } from "./parser.zs";
+import { hasFailedName } from "./failed-declarations.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import {
   ErrorReport,
@@ -226,13 +227,15 @@ function requireKnownName(
 ): void throws ModuleResolveError {
   if (hasName(bindings, symbols, name)) return;
   const lookup = identifierLookupName(name);
-  try reportUnresolved(moduleResolutionError(
+  let error = moduleResolutionError(
     ModuleResolveErrorKind.unknownName,
     module.path,
     `unknown name ${lookup}`,
     line,
     column
-  ), inout report);
+  );
+  error.dependent = hasFailedName(module.program.failedNames, lookup);
+  try reportUnresolved(error, inout report);
 }
 
 function addMatchBindings(

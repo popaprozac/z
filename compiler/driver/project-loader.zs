@@ -6,7 +6,8 @@ import { compilerHostArchitecture, compilerHostPlatform } from "./host-platform.
 import { programPlacesWorkFromThreads } from "../frontend/async-yield-shape.zs";
 import { NativeForeignContractSet } from "../frontend/foreign-contracts.zs";
 import { prepareCheckedModules } from "../frontend/lowering-ir.zs";
-import { addIterationModule, moduleSyntaxErrors, parseModuleSyntax, validateParsedModule } from "../frontend/module-graph.zs";
+import { leaveOut } from "../frontend/failed-declarations.zs";
+import { addIterationModule, leaveOutClashes, moduleLoadErrors, parseModuleSyntax } from "../frontend/module-graph.zs";
 import {
   canonicalModulePath,
   importedModulePath,
@@ -145,8 +146,17 @@ function sourcePackageIdentity(
   return selected;
 }
 
-// Loads the module at `path` and what it imports. The errors in statements that
-// did not parse are added to `errors`; any other ends the load.
+// The first line of a header reader's message, without the place it starts
+// with when that is the import's.
+function importMessage(in message: String, in place: String): String {
+  let end: usize = 0;
+  while (end < message.byteLength && message.byteAt(end) != 10) { end = end + 1; }
+  return message.copyBytes(message.startsWith(place) ? place.byteLength : 0, end);
+}
+
+// Loads the module at `path` and what it imports. A declaration that does not
+// parse and an import that cannot be loaded are left out of the module, which
+// keeps their errors; a file that cannot be read ends the load.
 function loadModule(
   in path: String,
   in config: NativeProjectConfig,
@@ -156,9 +166,7 @@ function loadModule(
   inout foreignModules: Array<NativeForeignModuleContract>,
   inout sharedForeignContractKeys: Array<String>,
   inout sharedForeignContracts: Array<NativeForeignContractSet>,
-  inout cache: SourceCache,
-  collectErrors: boolean,
-  inout errors: Array<ModuleResolveError>
+  inout cache: SourceCache
 ): void throws String {
   const normalized = normalizedModulePath(path);
   const canonical = try canonicalModulePath(normalized);
@@ -190,36 +198,18 @@ function loadModule(
     packageSpecifiers,
   });
   // A parse `z lsp` kept for this exact input is reused; a new one is kept.
-  let reused = false;
-  const parsed = match (cachedParse(cache, moduleSource)) {
-    some(kept) => {
-      reused = true;
-      select kept;
-    }
+  let parsed = match (cachedParse(cache, moduleSource)) {
+    some(kept) => kept;
     none => {
-      const parsedOutcome = attempt parseModuleSyntax(moduleSource);
-      select match (parsedOutcome) {
-        success(fresh) => fresh;
-        failure(error) => throw diagnosticMessage(error, moduleSource.source);
-      };
+      let fresh = parseModuleSyntax(moduleSource);
+      leaveOutClashes(inout fresh);
+      if (cache.keepsParses) keepParse(inout cache, moduleSource, fresh);
+      select fresh;
     }
   };
-  const syntaxErrors = moduleSyntaxErrors(parsed);
-  for (const error of syntaxErrors) { errors.push(copy error); }
-  // With `collectErrors`, a parsed module whose declarations clash is kept
-  // and its error recorded.
-  if (!reused) {
-    match (attempt validateParsedModule(parsed)) {
-      success => {
-        if (cache.keepsParses) keepParse(inout cache, moduleSource, parsed);
-      }
-      failure(error) => {
-        if (!collectErrors) throw diagnosticMessage(error, moduleSource.source);
-        errors.push(error);
-      }
-    }
-  }
-
+  // The imports that cannot be loaded, left out below.
+  let missing = Array<usize>();
+  let loadErrors = Array<ModuleResolveError>();
   let dependencies = Array<String>();
   // A re-export names a Z source module; the module graph reports one that
   // names a standard module.
@@ -248,11 +238,16 @@ function loadModule(
           packageRoot.byteLength + 1,
           declaration.header.byteLength
         );
-        throw `${canonical}:${declaration.line}:${declaration.column}: package "${packageRoot}" does not export subpath "./${subpath}"`;
+        loadErrors.push(moduleResolutionError(ModuleResolveErrorKind.missingModule, canonical,
+          `package "${packageRoot}" does not export subpath "./${subpath}"`, declaration.line, declaration.column));
+        missing.push(declaration.offset);
+        continue;
       }
       none => {}
     }
-    throw `${canonical}:${declaration.line}:${declaration.column}: error: re-exports name a Z source module; ${declaration.header} is not one`;
+    loadErrors.push(moduleResolutionError(ModuleResolveErrorKind.missingModule, canonical,
+      `re-exports name a Z source module; ${declaration.header} is not one`, declaration.line, declaration.column));
+    missing.push(declaration.offset);
   }
   for (const declaration of parsed.program.imports) {
     if (isLocalModuleHeader(declaration.header)) {
@@ -279,7 +274,10 @@ function loadModule(
           packageRoot.byteLength + 1,
           declaration.header.byteLength
         );
-        throw `${canonical}:${declaration.line}:${declaration.column}: package "${packageRoot}" does not export subpath "./${subpath}"`;
+        loadErrors.push(moduleResolutionError(ModuleResolveErrorKind.missingModule, canonical,
+          `package "${packageRoot}" does not export subpath "./${subpath}"`, declaration.line, declaration.column));
+        missing.push(declaration.offset);
+        continue;
       }
       none => {}
     }
@@ -289,7 +287,7 @@ function loadModule(
     const foreignKey = `${canonical}\n${header}`;
     if (!loadedForeign.has(foreignKey)) {
       loadedForeign.add(copy foreignKey);
-      const foreignModule = try loadForeignModuleContract(
+      const foreignOutcome = attempt loadForeignModuleContract(
         parsed.path,
         moduleSource.source,
         declaration.moduleName,
@@ -301,11 +299,31 @@ function loadModule(
         inout sharedForeignContracts,
         inout cache
       );
-      foreignModules.push(foreignModule);
+      match (foreignOutcome) {
+        success(foreignModule) => foreignModules.push(foreignModule);
+        failure(message) => {
+          const summary = importMessage(message, `${canonical}:${line}:${column}: error: `);
+          let error = moduleResolutionError(ModuleResolveErrorKind.missingModule, canonical, summary, line, column);
+          error.worded = message;
+          loadErrors.push(error);
+          // It is loaded once, whatever number of imports name it.
+          for (const other of parsed.program.imports) {
+            if (other.header == declaration.header) missing.push(other.offset);
+          }
+        }
+      }
     }
+  }
+  if (missing.length > 0) {
+    let program = copy parsed.program;
+    const found = leaveOut(inout program, missing);
+    parsed.program = program;
+    for (const error of loadErrors) { parsed.loadErrors.push(copy error); }
   }
   modules.push(parsed);
   for (const dependency of dependencies) {
+    // The check reports an import of a file there is not.
+    if (!fs.exists(dependency)) continue;
     try loadModule(
       dependency,
       config,
@@ -315,9 +333,7 @@ function loadModule(
       inout foreignModules,
       inout sharedForeignContractKeys,
       inout sharedForeignContracts,
-      inout cache,
-      collectErrors,
-      inout errors
+      inout cache
     );
   }
 }
@@ -368,6 +384,7 @@ function errorList(in errors: Array<String>): String {
 
 // The error with its source line, read through `cache`.
 function errorMessage(in cache: SourceCache, in error: ModuleResolveError): String {
+  if (error.worded.byteLength > 0) return copy error.worded;
   return match (attempt readSourceText(cache, error.path)) {
     success(source) => diagnosticMessage(error, source);
     failure(_) => error.code.byteLength > 0
@@ -405,8 +422,7 @@ export function loadCachedProject(
   let foreignModules = Array<NativeForeignModuleContract>();
   let sharedForeignContractKeys = Array<String>();
   let sharedForeignContracts = Array<NativeForeignContractSet>();
-  let syntaxErrors = Array<ModuleResolveError>();
-  const loadOutcome = attempt loadModule(
+  try loadModule(
     canonicalEntry,
     config,
     inout loaded,
@@ -415,31 +431,22 @@ export function loadCachedProject(
     inout foreignModules,
     inout sharedForeignContractKeys,
     inout sharedForeignContracts,
-    inout cache,
-    false,
-    inout syntaxErrors
+    inout cache
   );
-  match (loadOutcome) {
-    success => {}
-    failure(message) => {
-      if (syntaxErrors.length > 0) throw errorMessage(cache, syntaxErrors[0]);
-      throw message;
-    }
-  }
   try loadIterationModule(inout modules);
 
+  let remaining = Array<ParsedModule>();
   const baseGraphOutcome = attempt checkParsedModules(
     modules,
     canonicalEntry,
-    foreignModules
+    foreignModules,
+    inout remaining
   );
   let graph = match (baseGraphOutcome) {
     success(graph) => graph;
-    failure(error) => {
-      if (syntaxErrors.length > 0) throw errorMessage(cache, syntaxErrors[0]);
-      throw errorMessage(cache, error);
-    }
+    failure(error) => throw errorMessage(cache, error);
   };
+  if (remaining.length > 0) modules = remaining;
   if (graph.errors.length > 0) {
     const errors = errorMessages(cache, graph.errors);
     return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
@@ -467,23 +474,24 @@ export function loadCachedProject(
         inout foreignModules,
         inout sharedForeignContractKeys,
         inout sharedForeignContracts,
-        inout cache,
-        false,
-        inout syntaxErrors
+        inout cache
       );
     }
     try loadIterationModule(inout modules);
     try requireSingleAdapterExports(modules, config);
+    let adaptedRemaining = Array<ParsedModule>();
     const adaptedGraphOutcome = attempt checkParsedModules(
       modules,
       canonicalEntry,
-      foreignModules
+      foreignModules,
+      inout adaptedRemaining
     );
     const adaptedGraph = match (adaptedGraphOutcome) {
       success(adapted) => adapted;
       failure(error) => throw errorMessage(cache, error);
     };
     graph = adaptedGraph;
+    if (adaptedRemaining.length > 0) modules = adaptedRemaining;
     if (graph.errors.length > 0) {
       const errors = errorMessages(cache, graph.errors);
       return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
@@ -558,8 +566,7 @@ export function loadCachedProject(
 
 // As loadProject, resolving declarations only: no body is checked or prepared
 // for lowering, and generated call adapters, which need checked bodies, are
-// not applied. A lexer or parser error, or a module or foreign import that
-// cannot be loaded, still throws.
+// not applied. What does not parse or load is left out, with its error listed.
 export function loadProjectDeclarations(
   in entryPath: String,
   in generatedPath: Option<String>
@@ -578,7 +585,6 @@ export function loadProjectDeclarations(
   let foreignModules = Array<NativeForeignModuleContract>();
   let sharedForeignContractKeys = Array<String>();
   let sharedForeignContracts = Array<NativeForeignContractSet>();
-  let errors = Array<ModuleResolveError>();
   try loadModule(
     canonicalEntry,
     config,
@@ -588,12 +594,15 @@ export function loadProjectDeclarations(
     inout foreignModules,
     inout sharedForeignContractKeys,
     inout sharedForeignContracts,
-    inout cache,
-    true,
-    inout errors
+    inout cache
   );
   try loadIterationModule(inout modules);
   evictForeignCaches(inout cache);
+  let errors = Array<ModuleResolveError>();
+  for (const module of modules) {
+    const found = moduleLoadErrors(module);
+    for (const error of found) { errors.push(copy error); }
+  }
   const graphOutcome = attempt resolveModuleDeclarations(
     modules,
     canonicalEntry,

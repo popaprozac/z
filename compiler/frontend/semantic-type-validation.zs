@@ -1,3 +1,4 @@
+import { typeNameFailed } from "./failed-declarations.zs";
 import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { numberLiteralType } from "./semantic-intrinsics.zs";
 import { requireEmbeddedFile } from "./semantic-standard-library.zs";
@@ -10,6 +11,7 @@ import {
   ExpressionSyntax,
   ExpressionTree,
   FunctionDeclaration,
+  ModuleConstantDeclaration,
   Parameter,
   ParameterMode,
   ReceiverMode,
@@ -57,6 +59,7 @@ import {
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import {
+  DeclarationFailure,
   ErrorReport,
   ModuleResolveError,
   ModuleResolveErrorKind,
@@ -706,13 +709,15 @@ function validateTypeReferenceMode(
 ): void throws ModuleResolveError {
   for (const reference of type.references) {
     if (hasTypeName(modules, moduleIndex, typeBindings, reference.name)) continue;
-    throw validationError(
+    let error = validationError(
       ModuleResolveErrorKind.unknownType,
       module.path,
       `unknown type ${reference.name}`,
       reference.line,
       reference.column
     );
+    error.dependent = typeNameFailed(modules, moduleIndex, reference.name);
+    throw error;
   }
   const typeName = type.name.copyBytes(0, type.name.byteLength);
   const typeLine = type.line;
@@ -1993,138 +1998,137 @@ function requireSafeOncePayload(
   );
 }
 
-function validateModuleConstantTypes(
+function validateModuleConstantType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
-  inout typeParameters: Array<NativeTypeParameterBinding>
+  in typeParameters: Array<NativeTypeParameterBinding>,
+  in declaration: ModuleConstantDeclaration
 ): void throws ModuleResolveError {
-  for (const declaration of module.program.constants) {
-    let expected = "";
-    match (in declaration.typeAnnotation) {
-      some(type) => {
-        try validateTypeReference(
+  let expected = "";
+  match (in declaration.typeAnnotation) {
+    some(type) => {
+      try validateTypeReference(
+        module,
+        modules,
+        moduleIndex,
+        typeParameters,
+        type
+      );
+      expected = type.name.copyBytes(0, type.name.byteLength);
+    }
+    none => {}
+  }
+  match (in declaration.initializer.tree) {
+    some(tree) => {
+      const root = view tree.nodes[tree.root];
+      const onceType = onceInitializerType(tree);
+      const embeddedBytes = embedBytesInitializer(module, tree);
+      const numberLiteral = root.kind == ExpressionKind.numberExpression
+        || (
+          root.kind == ExpressionKind.unaryExpression
+          && root.children.length == 1
+          && (root.value == "+" || root.value == "-")
+          && tree.nodes[root.children[0]].kind
+            == ExpressionKind.numberExpression
+        );
+      const supported = root.kind == ExpressionKind.stringExpression
+        || root.kind == ExpressionKind.booleanExpression
+        || numberLiteral
+        || onceType.byteLength > 0
+        || embeddedBytes;
+      // A boolean built from compile-time values (`!build.release`, `A && B`)
+      // becomes its literal once the build mode is known (comptime.zs).
+      const constantSymbol = moduleSymbolIndex(modules[moduleIndex], declaration.name);
+      if (constantSymbol < modules[moduleIndex].symbols.length
+        && modules[moduleIndex].symbols[constantSymbol].compileTimeBoolean) return;
+      if (!supported) throw validationError(
+        ModuleResolveErrorKind.typeMismatch,
+        module.path,
+        `module constant ${declaration.name} requires a cleanup-free literal initializer in the first native tier`,
+        declaration.line,
+        declaration.column
+      );
+      if (onceType.byteLength > 0) {
+        try validateTypeNameShape(
           module,
           modules,
           moduleIndex,
           typeParameters,
-          type
+          onceType,
+          declaration.line,
+          declaration.column,
+          false
         );
-        expected = type.name.copyBytes(0, type.name.byteLength);
-      }
-      none => {}
-    }
-    match (in declaration.initializer.tree) {
-      some(tree) => {
-        const root = view tree.nodes[tree.root];
-        const onceType = onceInitializerType(tree);
-        const embeddedBytes = embedBytesInitializer(module, tree);
-        const numberLiteral = root.kind == ExpressionKind.numberExpression
-          || (
-            root.kind == ExpressionKind.unaryExpression
-            && root.children.length == 1
-            && (root.value == "+" || root.value == "-")
-            && tree.nodes[root.children[0]].kind
-              == ExpressionKind.numberExpression
-          );
-        const supported = root.kind == ExpressionKind.stringExpression
-          || root.kind == ExpressionKind.booleanExpression
-          || numberLiteral
-          || onceType.byteLength > 0
-          || embeddedBytes;
-        // A boolean built from compile-time values (`!build.release`, `A && B`)
-        // becomes its literal once the build mode is known (comptime.zs).
-        const constantSymbol = moduleSymbolIndex(modules[moduleIndex], declaration.name);
-        if (constantSymbol < modules[moduleIndex].symbols.length
-          && modules[moduleIndex].symbols[constantSymbol].compileTimeBoolean) continue;
-        if (!supported) throw validationError(
-          ModuleResolveErrorKind.typeMismatch,
-          module.path,
-          `module constant ${declaration.name} requires a cleanup-free literal initializer in the first native tier`,
+        try requireSafeOncePayload(
+          module,
+          modules,
+          moduleIndex,
+          onceType,
           declaration.line,
           declaration.column
         );
-        if (onceType.byteLength > 0) {
-          try validateTypeNameShape(
-            module,
-            modules,
-            moduleIndex,
-            typeParameters,
-            onceType,
-            declaration.line,
-            declaration.column,
-            false
-          );
-          try requireSafeOncePayload(
-            module,
-            modules,
-            moduleIndex,
-            onceType,
-            declaration.line,
-            declaration.column
-          );
-          if (
-            expected.byteLength > 0
-            && expected != onceType
-          ) throw validationError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            `module constant ${declaration.name} cannot initialize ${expected} from ${onceType}`,
-            declaration.line,
-            declaration.column
-          );
-          continue;
-        }
-        if (embeddedBytes) {
-          try requireEmbeddedFile(module.path, tree, root.children[0], root.children);
-          if (
-            expected.byteLength > 0
-            && expected != "embed.StaticBytes"
-          ) throw validationError(
-            ModuleResolveErrorKind.typeMismatch,
-            module.path,
-            `module constant ${declaration.name} cannot initialize ${expected} from embed.StaticBytes`,
-            declaration.line,
-            declaration.column
-          );
-          continue;
-        }
-        if (numberLiteral) {
-          let target = expected.copyBytes(0, expected.byteLength);
-          if (target.byteLength == 0) {
-            const operand = root.kind == ExpressionKind.numberExpression ? tree.root : root.children[0];
-            target = numberLiteralType(tree.nodes[operand].value);
-          }
-          const rootIndex = tree.root;
-          try requireNumericLiteralRange(module, tree, rootIndex, target);
-        }
-        if (expected.byteLength == 0) continue;
-        const compatible = (
-          root.kind == ExpressionKind.stringExpression
-          && (expected == "String" || expected == "cstring")
-        ) || (
-          root.kind == ExpressionKind.booleanExpression
-          && expected == "boolean"
-        ) || (
-          numberLiteral
-          && moduleConstantNumericType(expected)
-        );
-        if (!compatible) throw validationError(
+        if (
+          expected.byteLength > 0
+          && expected != onceType
+        ) throw validationError(
           ModuleResolveErrorKind.typeMismatch,
           module.path,
-          `module constant ${declaration.name} cannot initialize ${expected} from this literal`,
+          `module constant ${declaration.name} cannot initialize ${expected} from ${onceType}`,
           declaration.line,
           declaration.column
         );
+        return;
       }
-      none => throw validationError(
+      if (embeddedBytes) {
+        try requireEmbeddedFile(module.path, tree, root.children[0], root.children);
+        if (
+          expected.byteLength > 0
+          && expected != "embed.StaticBytes"
+        ) throw validationError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          `module constant ${declaration.name} cannot initialize ${expected} from embed.StaticBytes`,
+          declaration.line,
+          declaration.column
+        );
+        return;
+      }
+      if (numberLiteral) {
+        let target = expected.copyBytes(0, expected.byteLength);
+        if (target.byteLength == 0) {
+          const operand = root.kind == ExpressionKind.numberExpression ? tree.root : root.children[0];
+          target = numberLiteralType(tree.nodes[operand].value);
+        }
+        const rootIndex = tree.root;
+        try requireNumericLiteralRange(module, tree, rootIndex, target);
+      }
+      if (expected.byteLength == 0) return;
+      const compatible = (
+        root.kind == ExpressionKind.stringExpression
+        && (expected == "String" || expected == "cstring")
+      ) || (
+        root.kind == ExpressionKind.booleanExpression
+        && expected == "boolean"
+      ) || (
+        numberLiteral
+        && moduleConstantNumericType(expected)
+      );
+      if (!compatible) throw validationError(
         ModuleResolveErrorKind.typeMismatch,
         module.path,
-        `module constant ${declaration.name} has no initializer`,
+        `module constant ${declaration.name} cannot initialize ${expected} from this literal`,
         declaration.line,
         declaration.column
       );
     }
+    none => throw validationError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `module constant ${declaration.name} has no initializer`,
+      declaration.line,
+      declaration.column
+    );
   }
 }
 
@@ -2243,52 +2247,96 @@ function requireFiniteValueLayout(
   }
 }
 
-// Checks the types a module writes. An error in a declaration is thrown; one
-// in a statement goes to the report.
+function reportDeclaration(
+  outcome: Result<void, ModuleResolveError>,
+  offset: usize,
+  inout failures: Array<DeclarationFailure>
+): void {
+  match (outcome) {
+    success => {}
+    failure(error) => {
+      // One error is enough for a declaration.
+      for (const known of failures) {
+        if (known.offset == offset) return;
+      }
+      failures.push(DeclarationFailure({ offset, error }));
+    }
+  }
+}
+
+function validateDeclaredFunction(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in declaration: FunctionDeclaration,
+  inout report: ErrorReport
+): void throws ModuleResolveError {
+  const empty = Array<NativeTypeParameterBinding>();
+  try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false, "", inout report);
+  try validateViewReturn(module, modules, moduleIndex, declaration, false, false);
+}
+
+// Checks the types a module writes, and returns the first error in each
+// declaration that has one. An error in a statement goes to the report.
+export function moduleTypeFailures(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  inout report: ErrorReport
+): Array<DeclarationFailure> {
+  const empty = Array<NativeTypeParameterBinding>();
+  let failures = Array<DeclarationFailure>();
+  for (const declaration of module.program.typeAliases) {
+    const outcome = attempt validateTypeReference(module, modules, moduleIndex, empty, declaration.target);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  for (const declaration of module.program.constants) {
+    const outcome = attempt validateModuleConstantType(module, modules, moduleIndex, empty, declaration);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  for (const declaration of module.program.functions) {
+    const outcome = attempt validateDeclaredFunction(module, modules, moduleIndex, declaration, inout report);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  for (const declaration of module.program.aggregates) {
+    const outcome = attempt validateAggregateTypes(module, modules, moduleIndex, declaration, inout report);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  for (const declaration of module.program.traits) {
+    const outcome = attempt validateTraitTypes(module, modules, moduleIndex, declaration, inout report);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  for (const declaration of module.program.enums) {
+    const outcome = attempt validateEnumTypes(module, modules, moduleIndex, declaration);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  // A layout is known once the types in it are, and a cycle has one error.
+  if (failures.length > 0) return failures;
+  let layoutVisiting = Array<String>();
+  let finiteLayouts = Array<String>();
+  for (const declaration of module.program.aggregates) {
+    if (declaration.kind != DeclarationKind.structDeclaration || declaration.typeParameters.length > 0) continue;
+    const outcome = attempt requireFiniteValueLayout(module, modules, moduleIndex, moduleIndex, declaration.name,
+      declaration.line, declaration.column, inout layoutVisiting, inout finiteLayouts);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+    if (failures.length > 0) return failures;
+  }
+  for (const declaration of module.program.enums) {
+    const outcome = attempt requireFiniteValueLayout(module, modules, moduleIndex, moduleIndex, declaration.name,
+      declaration.line, declaration.column, inout layoutVisiting, inout finiteLayouts);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+    if (failures.length > 0) return failures;
+  }
+  return failures;
+}
+
+// As moduleTypeFailures, stopping with the first.
 export function validateModuleTypes(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
   inout report: ErrorReport
 ): void throws ModuleResolveError {
-  let empty = Array<NativeTypeParameterBinding>();
-  for (const declaration of module.program.typeAliases) {
-    try validateTypeReference(
-      module,
-      modules,
-      moduleIndex,
-      empty,
-      declaration.target
-    );
-  }
-  try validateModuleConstantTypes(
-    module,
-    modules,
-    moduleIndex,
-    inout empty
-  );
-  for (const declaration of module.program.functions) {
-    try validateFunctionTypes(module, modules, moduleIndex, empty, declaration, false, false, "", inout report);
-    try validateViewReturn(module, modules, moduleIndex, declaration, false, false);
-  }
-  for (const declaration of module.program.aggregates) {
-    try validateAggregateTypes(module, modules, moduleIndex, declaration, inout report);
-  }
-  for (const declaration of module.program.traits) {
-    try validateTraitTypes(module, modules, moduleIndex, declaration, inout report);
-  }
-  for (const declaration of module.program.enums) {
-    try validateEnumTypes(module, modules, moduleIndex, declaration);
-  }
-  let layoutVisiting = Array<String>();
-  let finiteLayouts = Array<String>();
-  for (const declaration of module.program.aggregates) {
-    if (declaration.kind != DeclarationKind.structDeclaration || declaration.typeParameters.length > 0) continue;
-    try requireFiniteValueLayout(module, modules, moduleIndex, moduleIndex, declaration.name,
-      declaration.line, declaration.column, inout layoutVisiting, inout finiteLayouts);
-  }
-  for (const declaration of module.program.enums) {
-    try requireFiniteValueLayout(module, modules, moduleIndex, moduleIndex, declaration.name,
-      declaration.line, declaration.column, inout layoutVisiting, inout finiteLayouts);
-  }
+  const failures = moduleTypeFailures(module, modules, moduleIndex, inout report);
+  if (failures.length > 0) throw copy failures[0].error;
 }

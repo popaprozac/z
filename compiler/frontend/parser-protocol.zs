@@ -103,11 +103,7 @@ export function renderProgram(in path: String, in source: String): String throws
     success(tokens) => tokens;
     failure(error) => throw `lexer error at ${error.line}:${error.column}: ${error.message}`;
   };
-  const parseOutcome = attempt parseProgram(tokens);
-  const program = match (parseOutcome) {
-    success(program) => program;
-    failure(error) => throw `parser error at ${error.line}:${error.column}: ${error.message}`;
-  };
+  const program = parseProgram(tokens);
   if (program.syntaxErrors.length > 0) {
     const error = copy program.syntaxErrors[0].error;
     throw `parser error at ${error.line}:${error.column}: ${error.message}`;

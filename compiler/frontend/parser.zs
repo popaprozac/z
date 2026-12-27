@@ -473,9 +473,12 @@ export struct Program {
   // Module conditional chains, an outer chain before those inside it.
   // Their branches' items sit in the lists above until loading prunes them.
   conditionals: Array<ModuleConditional> = Array<ModuleConditional>();
-  // The errors in bodies, in the order they were read. They stay when loading
-  // prunes the branch that holds them.
+  // The errors in statements and declarations that did not parse, in the order
+  // they were read. They stay when loading prunes the branch that holds them.
   syntaxErrors: Array<SyntaxError> = Array<SyntaxError>();
+  // The names of the declarations and imports left out for an error: what uses
+  // one is not checked further.
+  failedNames: Array<String> = Array<String>();
 }
 
 export struct ParserError {
@@ -485,7 +488,7 @@ export struct ParserError {
   column: usize;
 }
 
-// The error in a statement that did not parse, and the statement's offset.
+// The error in a statement or declaration that did not parse, and its offset.
 export struct SyntaxError {
   statement: usize;
   error: ParserError;
@@ -501,9 +504,11 @@ function snapshot(in token: Token): Token {
   });
 }
 
+// An error at `token`. One the lexer marked says what is wrong with it instead.
 function fail(in token: Token, in message: String): ParserError {
+  const marked = token.kind == TokenKind.invalid || (token.kind == TokenKind.eof && token.text.byteLength > 0);
   return ParserError({
-    message: message.copyBytes(0, message.byteLength),
+    message: marked ? copy token.text : copy message,
     offset: token.offset,
     line: token.line,
     column: token.column,
@@ -2799,6 +2804,7 @@ function nextStatementAfterError(in tokens: Array<Token>, first: usize, errorOff
   while (tokens[index].kind != TokenKind.eof) {
     const kind = tokens[index].kind;
     const reached = tokens[index].offset >= errorOffset;
+    if (reached && index > first && leavesBlockOpen(tokens, index)) return index;
     if (reached && index > first && braces == 0 && startsStatement(kind)
       && tokens[index].line > tokens[index - 1].line) return index;
     if (kind == TokenKind.semicolon && reached && braces == 0) return index + 1;
@@ -2813,6 +2819,18 @@ function nextStatementAfterError(in tokens: Array<Token>, first: usize, errorOff
     index = index + 1;
   }
   return index;
+}
+
+// The error in the tokens from `first` to `next`: text that is no token, when
+// there is some, is why the rest did not parse.
+function causeOfError(in tokens: Array<Token>, first: usize, next: usize, in error: ParserError): ParserError {
+  let index = first;
+  while (index < next) {
+    if (tokens[index].kind == TokenKind.invalid) return fail(tokens[index], "");
+    index = index + 1;
+  }
+  if (tokens[next].kind == TokenKind.eof && tokens[next].text.byteLength > 0) return fail(tokens[next], "");
+  return copy error;
 }
 
 // Stands in for the statement at `first`, which did not parse: it declares the
@@ -2922,14 +2940,17 @@ function parseBody(
   inout errors: Array<SyntaxError>
 ): StatementArena throws ParserError {
   let nodes = Array<Statement>();
-  const roots = try parseProjectedBlock(tokens, inout current, description, inout nodes);
+  const block = attempt parseProjectedBlock(tokens, inout current, description, inout nodes);
   for (const node of nodes) {
     match (in node.syntaxError) {
-      some(error) => errors.push(SyntaxError({ statement: node.offset, error: copy error }));
+      some(error) => addSyntaxError(node.offset, copy error, inout errors);
       none => {}
     }
   }
-  return StatementArena({ nodes, roots });
+  return match (block) {
+    success(roots) => StatementArena({ nodes, roots });
+    failure(error) => throw error;
+  };
 }
 
 function parseProjectedBlock(
@@ -2943,13 +2964,20 @@ function parseProjectedBlock(
   let statements = Array<usize>();
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
     const first = current;
+    if (leavesBlockOpen(tokens, current)) {
+      // A statement that failed may be why the `}` was not found.
+      try requireParsed(nodes);
+      throw fail(tokens[current], `expected \`}\` to end ${description}`);
+    }
     const parsed = attempt parseProjectedStatement(tokens, inout current, inout nodes);
     match (parsed) {
       success(statement) => match (statement) {
         some(value) => statements.push(value);
         none => {}
       }
-      failure(error) => {
+      failure(found) => {
+        const next = nextStatementAfterError(tokens, first, found.offset);
+        const error = causeOfError(tokens, first, next, found);
         current = nextStatementAfterError(tokens, first, error.offset);
         statements.push(pushFailedStatement(tokens, first, error, inout nodes));
       }
@@ -3697,7 +3725,7 @@ function parseProjectedStatement(
 function parseImport(
   in tokens: Array<Token>,
   inout current: usize,
-  inout selectiveImportCounter: usize
+  inout state: ProgramParse
 ): ImportDeclaration throws ParserError {
   const start = try expect(tokens, inout current, TokenKind.importKeyword, "an import declaration");
   let moduleName = "";
@@ -3705,8 +3733,8 @@ function parseImport(
   let selective = false;
   if (takeIf(tokens, inout current, TokenKind.leftBrace)) {
     selective = true;
-    moduleName = `__z_selective_import_${selectiveImportCounter}`;
-    selectiveImportCounter = selectiveImportCounter + 1;
+    moduleName = `__z_selective_import_${state.selectiveImportCounter}`;
+    state.selectiveImportCounter = state.selectiveImportCounter + 1;
     if (tokens[current].kind == TokenKind.rightBrace) {
       throw fail(tokens[current], "a selective import requires at least one imported name");
     }
@@ -3750,7 +3778,7 @@ function parseImport(
 function parseReexport(
   in tokens: Array<Token>,
   inout current: usize,
-  inout reexportCounter: usize,
+  inout state: ProgramParse,
   startOffset: usize,
   startLine: usize,
   startColumn: usize
@@ -3784,8 +3812,8 @@ function parseReexport(
   current = current + 1;
   const header = try expect(tokens, inout current, TokenKind.string, "a module path");
   try expectKind(tokens, inout current, TokenKind.semicolon, "`;` after a re-export");
-  const moduleName = `__z_reexport_${reexportCounter}`;
-  reexportCounter = reexportCounter + 1;
+  const moduleName = `__z_reexport_${state.reexportCounter}`;
+  state.reexportCounter = state.reexportCounter + 1;
   return ImportDeclaration({
     reexport: true,
     moduleName,
@@ -4006,6 +4034,9 @@ function parseAggregateDeclaration(
   let hasDeinitializer = false;
   while (tokens[current].kind != TokenKind.rightBrace && tokens[current].kind != TokenKind.eof) {
     const memberAttributes = try parseAttributes(tokens, inout current);
+    if (tokens[current].kind != TokenKind.functionKeyword && declares(tokens[current].kind)) {
+      throw fail(tokens[current], `expected \`}\` to end ${name.text}`);
+    }
     try rejectNonThreadAttributes(memberAttributes, "a class, struct, or trait member");
     try rejectEarlyOverloadMark(tokens, current);
     let visibility = Visibility.publicVisibility;
@@ -4288,44 +4319,34 @@ function parseEnumDeclaration(
   });
 }
 
-function programMark(
-  in declarations: Array<Declaration>,
-  in imports: Array<ImportDeclaration>,
-  in reexports: Array<ImportDeclaration>,
-  in constants: Array<ModuleConstantDeclaration>,
-  in typeAliases: Array<TypeAliasDeclaration>,
-  in functions: Array<FunctionDeclaration>,
-  in aggregates: Array<AggregateDeclaration>,
-  in traits: Array<TraitDeclaration>,
-  in enums: Array<EnumDeclaration>
-): ProgramMark {
+function programMark(in program: Program): ProgramMark {
   return ProgramMark({
-    declarations: declarations.length,
-    imports: imports.length,
-    reexports: reexports.length,
-    constants: constants.length,
-    typeAliases: typeAliases.length,
-    functions: functions.length,
-    aggregates: aggregates.length,
-    traits: traits.length,
-    enums: enums.length,
+    declarations: program.declarations.length,
+    imports: program.imports.length,
+    reexports: program.reexports.length,
+    constants: program.constants.length,
+    typeAliases: program.typeAliases.length,
+    functions: program.functions.length,
+    aggregates: program.aggregates.length,
+    traits: program.traits.length,
+    enums: program.enums.length,
   });
 }
 
 // Ends the one-branch chain an `@if(...)` opened around the declaration
 // parsed since.
 function closeConditionBranch(
-  inout conditionals: Array<ModuleConditional>,
+  inout program: Program,
   in frame: ModuleBlockFrame,
   in end: ProgramMark
 ): void {
-  let conditional = copy conditionals[frame.conditional];
+  let conditional = copy program.conditionals[frame.conditional];
   conditional.branches.push(ModuleBranch({
     condition: copy frame.condition,
     start: copy frame.start,
     end: copy end,
   }));
-  conditionals[frame.conditional] = conditional;
+  program.conditionals[frame.conditional] = conditional;
 }
 
 // Module scope holds declarations: `@if(...)` chooses them, and `if comptime`
@@ -4334,376 +4355,475 @@ function moduleIfError(in token: Token): ParserError {
   return fail(token, "module scope holds declarations, not statements: choose declarations with `@if(...)`, or move a run-time `if` into a function");
 }
 
-// A file's declarations. An error in a statement of a body is kept in the
-// program and the parse goes on; any other ends it, with the file's first.
-export function parseProgram(in tokens: Array<Token>): Program throws ParserError {
+// What the declarations read so far mean for the ones after them.
+struct ProgramParse {
+  selectiveImportCounter: usize = 0;
+  reexportCounter: usize = 0;
+  // `@thread(main);` at the top of the file: the default thread of its
+  // functions, tests, classes, structs, and traits.
+  fileThread: String = "";
+  // The one-branch chain an `@if(...)` opened, closed after its declaration.
+  pendingCondition: Option<ModuleBlockFrame> = Option<ModuleBlockFrame>.none;
+}
+
+// A file's declarations. A statement or declaration that does not parse is
+// kept in the program's `syntaxErrors`, and the parse goes on after it.
+export function parseProgram(in tokens: Array<Token>): Program {
+  let program = Program({
+    declarations: Array<Declaration>(),
+    imports: Array<ImportDeclaration>(),
+    reexports: Array<ImportDeclaration>(),
+    constants: Array<ModuleConstantDeclaration>(),
+    typeAliases: Array<TypeAliasDeclaration>(),
+    functions: Array<FunctionDeclaration>(),
+    aggregates: Array<AggregateDeclaration>(),
+    traits: Array<TraitDeclaration>(),
+    enums: Array<EnumDeclaration>(),
+  });
+  let state = ProgramParse({});
   let errors = Array<SyntaxError>();
-  const outcome = attempt parseDeclarations(tokens, inout errors);
-  match (outcome) {
-    success(program) => {
-      let parsed = move program;
-      parsed.syntaxErrors = errors;
-      return parsed;
+  let current: usize = 0;
+  while (tokens[current].kind != TokenKind.eof) {
+    const first = current;
+    const earlier = errors.length;
+    match (attempt parseDeclaration(tokens, inout current, inout program, inout state, inout errors)) {
+      success => {}
+      failure(found) => {
+        const next = nextDeclarationAfterError(tokens, first, found.offset);
+        let error = causeOfError(tokens, first, next, found);
+        // A type without its `}` takes what is after it as its members.
+        if (error.offset > tokens[next].offset) {
+          error = fail(tokens[next], "expected `}` before this declaration");
+        }
+        current = nextDeclarationAfterError(tokens, first, error.offset);
+        addDeclaredNames(tokens, first, current, inout program);
+        // One in a body may be why the end was not found.
+        const unended = error.offset == tokens[current].offset;
+        if (!unended || errors.length == earlier) addSyntaxError(tokens[first].offset, error, inout errors);
+      }
     }
-    failure(error) => {
-      if (errors.length > 0) throw copy errors[0].error;
-      throw error;
+    closePendingCondition(inout program, inout state);
+  }
+  if (tokens[current].text.byteLength > 0) addSyntaxError(tokens[current].offset, fail(tokens[current], ""), inout errors);
+  program.syntaxErrors = errors;
+  return program;
+}
+
+// One error is enough for one place: a `}` that is missing ends each block
+// around it there.
+function addSyntaxError(statement: usize, error: ParserError, inout errors: Array<SyntaxError>): void {
+  for (const known of errors) {
+    if (known.error.offset == error.offset) return;
+  }
+  errors.push(SyntaxError({ statement, error }));
+}
+
+function closePendingCondition(inout program: Program, inout state: ProgramParse): void {
+  const pending = copy state.pendingCondition;
+  const end = programMark(program);
+  match (in pending) {
+    some(frame) => closeConditionBranch(inout program, frame, end);
+    none => {}
+  }
+  state.pendingCondition = Option<ModuleBlockFrame>.none;
+}
+
+// The keywords that begin a declaration and never a statement.
+function declares(kind: TokenKind): boolean {
+  return kind == TokenKind.importKeyword || kind == TokenKind.exportKeyword || kind == TokenKind.functionKeyword
+    || kind == TokenKind.structKeyword || kind == TokenKind.classKeyword || kind == TokenKind.traitKeyword
+    || kind == TokenKind.enumKeyword;
+}
+
+function startsDeclaration(in tokens: Array<Token>, index: usize): boolean {
+  const kind = tokens[index].kind;
+  if (declares(kind) || kind == TokenKind.internalKeyword || kind == TokenKind.readonlyKeyword
+    || kind == TokenKind.asyncKeyword || kind == TokenKind.constKeyword || kind == TokenKind.at) return true;
+  return kind == TokenKind.identifier
+    && (tokens[index].text == "type" || tokens[index].text == "test" || tokens[index].text == "overload");
+}
+
+// Whether a line begins at `index` with what is no statement but a
+// declaration: the block around it was left open.
+function leavesBlockOpen(in tokens: Array<Token>, index: usize): boolean {
+  if (index > 0 && tokens[index].line == tokens[index - 1].line) return false;
+  return declares(tokens[index].kind)
+    || (tokens[index].kind == TokenKind.asyncKeyword && tokens[index + 1].kind == TokenKind.functionKeyword);
+}
+
+// Where parsing goes on after the declaration at `first` failed at
+// `errorOffset`: at the next one outside its braces, or at one in the first
+// column, which shows that a brace is missing before it.
+function nextDeclarationAfterError(in tokens: Array<Token>, first: usize, errorOffset: usize): usize {
+  let index = first;
+  let braces: usize = 0;
+  let begun = false;
+  while (tokens[index].kind != TokenKind.eof) {
+    const kind = tokens[index].kind;
+    if (index > first) {
+      const reached = tokens[index].offset >= errorOffset;
+      const newLine = tokens[index].line > tokens[index - 1].line;
+      const before = tokens[index - 1].kind;
+      const separate = newLine || before == TokenKind.semicolon || before == TokenKind.rightBrace;
+      if (reached && separate && braces == 0 && startsDeclaration(tokens, index)) return index;
+      if ((reached || begun) && newLine && tokens[index].column == 1 && startsDeclaration(tokens, index)) return index;
     }
+    // Before its keyword a declaration has its attributes and modifiers.
+    if (declares(kind) && kind != TokenKind.exportKeyword) begun = true;
+    if (kind == TokenKind.leftBrace) braces = braces + 1;
+    if (kind == TokenKind.rightBrace && braces > 0) braces = braces - 1;
+    index = index + 1;
+  }
+  return index;
+}
+
+// The names the declarations between `first` and `end` would declare. Every
+// name in an import or re-export counts: what it calls each is what did not parse.
+function addDeclaredNames(in tokens: Array<Token>, first: usize, end: usize, inout program: Program): void {
+  let index = first;
+  let braces: usize = 0;
+  let importing = false;
+  while (index < end) {
+    const kind = tokens[index].kind;
+    if (importing) {
+      if (kind == TokenKind.identifier) program.failedNames.push(copy tokens[index].text);
+      if (kind == TokenKind.semicolon || kind == TokenKind.string || kind == TokenKind.invalid) importing = false;
+    } else if (braces == 0 && index + 1 < end && tokens[index + 1].kind == TokenKind.identifier) {
+      // A word that is no keyword may be one misspelled.
+      if (kind == TokenKind.identifier || kind == TokenKind.constKeyword || declares(kind)) {
+        program.failedNames.push(copy tokens[index + 1].text);
+      }
+    }
+    if (kind == TokenKind.importKeyword) importing = true;
+    if (kind == TokenKind.exportKeyword && tokens[index + 1].kind == TokenKind.leftBrace) importing = true;
+    if (kind == TokenKind.leftBrace && !importing) braces = braces + 1;
+    if (kind == TokenKind.rightBrace && braces > 0) braces = braces - 1;
+    index = index + 1;
   }
 }
 
-function parseDeclarations(
+// The declaration at `current`, with its attributes.
+function parseDeclaration(
   in tokens: Array<Token>,
+  inout current: usize,
+  inout program: Program,
+  inout state: ProgramParse,
   inout errors: Array<SyntaxError>
-): Program throws ParserError {
-  let declarations = Array<Declaration>();
-  let imports = Array<ImportDeclaration>();
-  let reexports = Array<ImportDeclaration>();
-  let constants = Array<ModuleConstantDeclaration>();
-  let typeAliases = Array<TypeAliasDeclaration>();
-  let functions = Array<FunctionDeclaration>();
-  let aggregates = Array<AggregateDeclaration>();
-  let traits = Array<TraitDeclaration>();
-  let enums = Array<EnumDeclaration>();
-  let current: usize = 0;
-  let selectiveImportCounter: usize = 0;
-  let reexportCounter: usize = 0;
-  let conditionals = Array<ModuleConditional>();
-  // `@thread(main);` at the top of the file: the default thread of its
-  // functions, tests, classes, structs, and traits.
-  let fileThread = "";
-  // The one-branch chain an `@if(...)` opened, closed after its declaration.
-  let pendingCondition = Option<ModuleBlockFrame>.none;
-  while (tokens[current].kind != TokenKind.eof) {
-    const here = programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums);
-    match (in pendingCondition) {
-      some(frame) => closeConditionBranch(inout conditionals, frame, here);
-      none => {}
-    }
-    pendingCondition = Option<ModuleBlockFrame>.none;
-    const attributes = try parseAttributes(tokens, inout current);
-    if (tokens[current].kind == TokenKind.semicolon) {
-      try rejectNonThreadAttributes(attributes, "a file; a file can only be marked `@thread(main);`");
-      try rejectCondition(attributes, "a file; a file can only be marked `@thread(main);`");
-    }
-    if (attributes.thread.value.byteLength > 0 && tokens[current].kind == TokenKind.semicolon) {
-      if (declarations.length > 0 || fileThread.byteLength > 0) {
-        throw fail(attributes.thread.token, "a file attribute such as `@thread(main);` goes once, at the top of the file, before imports and declarations");
-      }
-      if (attributes.thread.value != "main") throw fail(attributes.thread.token, "a file can only be marked `@thread(main);`");
-      current = current + 1;
-      fileThread = "main";
-      continue;
-    }
-    const fileDefault = fileThread.byteLength > 0;
-    if (tokens[current].kind == TokenKind.ifKeyword) throw moduleIfError(tokens[current]);
-    match (in attributes.conditionExpression) {
-      some(condition) => {
-        conditionals.push(ModuleConditional({
-          branches: Array<ModuleBranch>(),
-          parent: Option<usize>.none,
-          parentBranch: 0,
-        }));
-        pendingCondition = Option.some(ModuleBlockFrame({
-          conditional: conditionals.length - 1,
-          condition: Option.some(copy condition),
-          start: programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums),
-        }));
-      }
-      none => {}
-    }
-    let exported = false;
-    if (tokens[current].kind == TokenKind.exportKeyword) {
-      exported = true;
-      current = current + 1;
-      if (tokens[current].kind == TokenKind.leftBrace) {
-        try rejectThreadAttribute(attributes.thread, "a re-export");
-        try rejectNonThreadAttributes(attributes, "a re-export");
-        const startOffset = tokens[current - 1].offset;
-        const startLine = tokens[current - 1].line;
-        const startColumn = tokens[current - 1].column;
-        const reexport = try parseReexport(
-          tokens, inout current, inout reexportCounter, startOffset, startLine, startColumn
-        );
-        reexports.push(reexport);
-        continue;
-      }
-    }
-    let packageVisible = false;
-    if (tokens[current].kind == TokenKind.internalKeyword) {
-      packageVisible = true;
-      current = current + 1;
-    }
-    if (exported && packageVisible) {
-      throw fail(tokens[current], "a declaration cannot be both `export` and `internal`");
-    }
-    if (tokens[current].kind == TokenKind.ifKeyword) throw moduleIfError(tokens[current]);
-
-    let aggregateReadonly = false;
-    if (tokens[current].kind == TokenKind.readonlyKeyword) {
-      aggregateReadonly = true;
-      current = current + 1;
-    }
-
-    const overloadMark = takeOverloadMark(tokens, inout current);
-    if (overloadMark.text.byteLength == 0 && misplacedOverloadMarkAt(tokens, current)) {
-      throw fail(tokens[current], "`overload` applies to a function declaration");
-    }
-    const optimization = try takeOptimizationMark(tokens, inout current);
-    let asynchronous = false;
-    if (tokens[current].kind == TokenKind.asyncKeyword) {
-      asynchronous = true;
-      current = current + 1;
-    }
-
-    const kind = tokens[current].kind;
-    if (overloadMark.text.byteLength > 0 && kind != TokenKind.functionKeyword) {
-      throw fail(overloadMark, "`overload` applies to a function declaration");
-    }
-    const functionKind = kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword;
-    // `@abi(c)` gives a function a C entry point, and a struct or enum C
-    // layout; `export` alone decides Z visibility.
-    const nativeCModifier = attributes.abi.value.byteLength > 0;
-    if (nativeCModifier && !functionKind && kind != TokenKind.structKeyword && kind != TokenKind.enumKeyword) {
-      throw fail(attributes.abi.token, "`@abi(c)` applies to a function, struct, or enum declaration");
-    }
-    if (attributes.raw.value.byteLength > 0 && !functionKind) {
-      throw fail(attributes.raw.token, "`@raw` applies to a function declaration");
-    }
-    if (nativeCModifier && packageVisible) throw fail(tokens[current], "a C ABI declaration cannot be internal");
-    if (kind == TokenKind.importKeyword) {
-      try rejectThreadAttribute(attributes.thread, "an import");
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
-      if (exported) throw fail(tokens[current], "imports cannot be exported");
-      if (packageVisible) throw fail(tokens[current], "imports cannot be internal");
-      if (asynchronous) throw fail(tokens[current], "imports cannot be async");
-      const importDeclaration = try parseImport(
-        tokens,
-        inout current,
-        inout selectiveImportCounter
-      );
-      const declaration = Declaration({
-        kind: DeclarationKind.importDeclaration,
-        name: importDeclaration.header.copyBytes(0, importDeclaration.header.byteLength),
-        exported: false,
-        packageVisible: false,
-        asynchronous: false,
-        offset: importDeclaration.offset,
-        line: importDeclaration.line,
-        column: importDeclaration.column,
-      });
-      declarations.push(declaration);
-      imports.push(importDeclaration);
-    } else if (kind == TokenKind.constKeyword) {
-      try rejectThreadAttribute(attributes.thread, "a module constant");
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a module constant");
-      if (asynchronous) throw fail(tokens[current], "a module constant cannot be async");
-      const start = try expect(tokens, inout current, TokenKind.constKeyword, "a module constant");
-      const name = try expect(tokens, inout current, TokenKind.identifier, "a module constant name");
-      let typeAnnotation = Option<TypeReference>.none;
-      if (takeIf(tokens, inout current, TokenKind.colon)) {
-        let pendingGreater: usize = 0;
-        const parsedType = try parseType(tokens, inout current, inout pendingGreater);
-        typeAnnotation = Option.some(parsedType);
-      } else if (exported || packageVisible) {
-        if (exported) {
-          throw fail(name, `exported module constant ${name.text} requires an explicit type`);
-        }
-        throw fail(name, `internal module constant ${name.text} requires an explicit type`);
-      }
-      try expectKind(tokens, inout current, TokenKind.equal, "`=` after a module constant");
-      let statementNodes = Array<Statement>();
-      const initializer = try scanExpression(
-        tokens,
-        inout current,
-        "a module constant initializer",
-        inout statementNodes
-      );
-      try requireParsed(statementNodes);
-      declarations.push(Declaration({
-        kind: DeclarationKind.constantDeclaration,
-        name: name.text.copyBytes(0, name.text.byteLength),
-        exported,
-        packageVisible,
-        asynchronous: false,
-        offset: start.offset,
-        line: start.line,
-        column: start.column,
-      }));
-      constants.push(ModuleConstantDeclaration({
-        name: name.text.copyBytes(0, name.text.byteLength),
-        typeAnnotation,
-        initializer,
-        offset: start.offset,
-        line: start.line,
-        column: start.column,
-      }));
-    } else if (kind == TokenKind.identifier && tokens[current].text == "type") {
-      try rejectThreadAttribute(attributes.thread, "a type alias; put it on the function type: `type Refresh = @thread(main) () => void;`");
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
-      if (asynchronous) throw fail(tokens[current], "a type alias cannot be async");
-      const alias = try parseTypeAliasDeclaration(tokens, inout current);
-      declarations.push(Declaration({
-        kind: DeclarationKind.typeAliasDeclaration,
-        name: alias.name.copyBytes(0, alias.name.byteLength),
-        exported,
-        packageVisible,
-        asynchronous: false,
-        offset: alias.offset,
-        line: alias.line,
-        column: alias.column,
-      }));
-      typeAliases.push(alias);
-    } else if (kind == TokenKind.identifier && tokens[current].text == "test") {
-      if (exported) throw fail(tokens[current], "tests cannot be exported");
-      if (packageVisible) throw fail(tokens[current], "tests cannot be internal");
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a test declaration");
-      if (asynchronous) throw fail(tokens[current], "async tests are not implemented yet");
-      let functionDeclaration = try parseTestDeclaration(tokens, inout current, inout errors);
-      if (attributes.thread.value == "any") throw fail(attributes.thread.token, "a test can only run on the main thread: `@thread(main)`");
-      applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault);
-      declarations.push(Declaration({
-        kind: DeclarationKind.functionDeclaration,
-        name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
-        exported: false,
-        packageVisible: false,
-        asynchronous: false,
-        offset: functionDeclaration.offset,
-        line: functionDeclaration.line,
-        column: functionDeclaration.column,
-      }));
-      functions.push(functionDeclaration);
-    } else if (kind == TokenKind.functionKeyword) {
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
-      let functionDeclaration = try parseFunctionDeclaration(
-        tokens,
-        inout current,
-        nativeCModifier,
-        asynchronous,
-        false,
-        Visibility.publicVisibility,
-        false,
-        inout errors
-      );
-      applyOptimizationMark(inout functionDeclaration, optimization);
-      applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault && !nativeCModifier);
-      if (attributes.raw.value.byteLength > 0) {
-        functionDeclaration.rawLanguage = attributes.raw.value.copyBytes(0, attributes.raw.value.byteLength);
-      }
-      functionDeclaration.nativeCName = copy attributes.abi.cName;
-      functionDeclaration.overloaded = overloadMark.text.byteLength > 0;
-      const declaration = Declaration({
-        kind: DeclarationKind.functionDeclaration,
-        name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
-        exported,
-        packageVisible,
-        asynchronous,
-        offset: functionDeclaration.offset,
-        line: functionDeclaration.line,
-        column: functionDeclaration.column,
-        overloaded: functionDeclaration.overloaded,
-      });
-      declarations.push(declaration);
-      functions.push(functionDeclaration);
-    } else if (kind == TokenKind.structKeyword) {
-      if (asynchronous) throw fail(tokens[current], "a struct declaration cannot be async");
-      let aggregate = try parseAggregateDeclaration(
-        tokens,
-        inout current,
-        TokenKind.structKeyword,
-        DeclarationKind.structDeclaration,
-        nativeCModifier,
-        aggregateReadonly,
-        "a struct declaration",
-        inout errors
-      );
-      aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault && !nativeCModifier);
-      aggregate.nativeCName = copy attributes.abi.cName;
-      const declaration = Declaration({
-        kind: DeclarationKind.structDeclaration,
-        name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
-        exported,
-        packageVisible,
-        asynchronous: false,
-        offset: aggregate.offset,
-        line: aggregate.line,
-        column: aggregate.column,
-      });
-      declarations.push(declaration);
-      aggregates.push(aggregate);
-    } else if (kind == TokenKind.classKeyword) {
-      if (asynchronous) throw fail(tokens[current], "a class declaration cannot be async");
-      let aggregate = try parseAggregateDeclaration(
-        tokens,
-        inout current,
-        TokenKind.classKeyword,
-        DeclarationKind.classDeclaration,
-        false,
-        aggregateReadonly,
-        "a class declaration",
-        inout errors
-      );
-      aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
-      const declaration = Declaration({
-        kind: DeclarationKind.classDeclaration,
-        name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
-        exported,
-        packageVisible,
-        asynchronous: false,
-        offset: aggregate.offset,
-        line: aggregate.line,
-        column: aggregate.column,
-      });
-      declarations.push(declaration);
-      aggregates.push(aggregate);
-    } else if (kind == TokenKind.traitKeyword) {
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
-      if (asynchronous) throw fail(tokens[current], "a trait declaration cannot be async");
-      let traitDeclaration = try parseTraitDeclaration(tokens, inout current, inout errors);
-      traitDeclaration.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
-      const declaration = Declaration({
-        kind: DeclarationKind.traitDeclaration,
-        name: traitDeclaration.name.copyBytes(0, traitDeclaration.name.byteLength),
-        exported,
-        packageVisible,
-        asynchronous: false,
-        offset: traitDeclaration.offset,
-        line: traitDeclaration.line,
-        column: traitDeclaration.column,
-      });
-      declarations.push(declaration);
-      traits.push(traitDeclaration);
-    } else if (kind == TokenKind.enumKeyword) {
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
-      if (asynchronous) throw fail(tokens[current], "an enum declaration cannot be async");
-      try rejectThreadAttribute(attributes.thread, "an enum");
-      let enumDeclaration = try parseEnumDeclaration(tokens, inout current, nativeCModifier);
-      enumDeclaration.nativeCName = copy attributes.abi.cName;
-      const declaration = Declaration({
-        kind: DeclarationKind.enumDeclaration,
-        name: enumDeclaration.name.copyBytes(0, enumDeclaration.name.byteLength),
-        exported,
-        packageVisible,
-        asynchronous: false,
-        offset: enumDeclaration.offset,
-        line: enumDeclaration.line,
-        column: enumDeclaration.column,
-      });
-      declarations.push(declaration);
-      enums.push(enumDeclaration);
-    } else {
-      if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
-      throw fail(tokens[current], "expected an import, export, internal, const, type, function, struct, class, trait, enum, or test declaration");
-    }
+): void throws ParserError {
+  const attributes = try parseAttributes(tokens, inout current);
+  if (tokens[current].kind == TokenKind.semicolon) {
+    try rejectNonThreadAttributes(attributes, "a file; a file can only be marked `@thread(main);`");
+    try rejectCondition(attributes, "a file; a file can only be marked `@thread(main);`");
   }
-  const end = programMark(declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums);
-  match (in pendingCondition) {
-    some(frame) => closeConditionBranch(inout conditionals, frame, end);
+  if (attributes.thread.value.byteLength > 0 && tokens[current].kind == TokenKind.semicolon) {
+    if (program.declarations.length > 0 || state.fileThread.byteLength > 0) {
+      throw fail(attributes.thread.token, "a file attribute such as `@thread(main);` goes once, at the top of the file, before imports and declarations");
+    }
+    if (attributes.thread.value != "main") throw fail(attributes.thread.token, "a file can only be marked `@thread(main);`");
+    current = current + 1;
+    state.fileThread = "main";
+    return;
+  }
+  const fileDefault = state.fileThread.byteLength > 0;
+  if (tokens[current].kind == TokenKind.ifKeyword) throw moduleIfError(tokens[current]);
+  match (in attributes.conditionExpression) {
+    some(condition) => {
+      program.conditionals.push(ModuleConditional({
+        branches: Array<ModuleBranch>(),
+        parent: Option<usize>.none,
+        parentBranch: 0,
+      }));
+      state.pendingCondition = Option.some(ModuleBlockFrame({
+        conditional: program.conditionals.length - 1,
+        condition: Option.some(copy condition),
+        start: programMark(program),
+      }));
+    }
     none => {}
   }
-  return Program({
-    declarations, imports, reexports, constants, typeAliases, functions, aggregates, traits, enums, conditionals,
-  });
+  let exported = false;
+  if (tokens[current].kind == TokenKind.exportKeyword) {
+    exported = true;
+    current = current + 1;
+    if (tokens[current].kind == TokenKind.leftBrace) {
+      try rejectThreadAttribute(attributes.thread, "a re-export");
+      try rejectNonThreadAttributes(attributes, "a re-export");
+      const startOffset = tokens[current - 1].offset;
+      const startLine = tokens[current - 1].line;
+      const startColumn = tokens[current - 1].column;
+      const reexport = try parseReexport(
+        tokens, inout current, inout state, startOffset, startLine, startColumn
+      );
+      program.reexports.push(reexport);
+      return;
+    }
+  }
+  let packageVisible = false;
+  if (tokens[current].kind == TokenKind.internalKeyword) {
+    packageVisible = true;
+    current = current + 1;
+  }
+  if (exported && packageVisible) {
+    throw fail(tokens[current], "a declaration cannot be both `export` and `internal`");
+  }
+  if (tokens[current].kind == TokenKind.ifKeyword) throw moduleIfError(tokens[current]);
+
+  let aggregateReadonly = false;
+  if (tokens[current].kind == TokenKind.readonlyKeyword) {
+    aggregateReadonly = true;
+    current = current + 1;
+  }
+
+  const overloadMark = takeOverloadMark(tokens, inout current);
+  if (overloadMark.text.byteLength == 0 && misplacedOverloadMarkAt(tokens, current)) {
+    throw fail(tokens[current], "`overload` applies to a function declaration");
+  }
+  const optimization = try takeOptimizationMark(tokens, inout current);
+  let asynchronous = false;
+  if (tokens[current].kind == TokenKind.asyncKeyword) {
+    asynchronous = true;
+    current = current + 1;
+  }
+
+  const kind = tokens[current].kind;
+  if (overloadMark.text.byteLength > 0 && kind != TokenKind.functionKeyword) {
+    throw fail(overloadMark, "`overload` applies to a function declaration");
+  }
+  const functionKind = kind == TokenKind.functionKeyword || kind == TokenKind.asyncKeyword;
+  // `@abi(c)` gives a function a C entry point, and a struct or enum C
+  // layout; `export` alone decides Z visibility.
+  const nativeCModifier = attributes.abi.value.byteLength > 0;
+  if (nativeCModifier && !functionKind && kind != TokenKind.structKeyword && kind != TokenKind.enumKeyword) {
+    throw fail(attributes.abi.token, "`@abi(c)` applies to a function, struct, or enum declaration");
+  }
+  if (attributes.raw.value.byteLength > 0 && !functionKind) {
+    throw fail(attributes.raw.token, "`@raw` applies to a function declaration");
+  }
+  if (nativeCModifier && packageVisible) throw fail(tokens[current], "a C ABI declaration cannot be internal");
+  if (kind == TokenKind.importKeyword) {
+    try rejectThreadAttribute(attributes.thread, "an import");
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
+    if (exported) throw fail(tokens[current], "imports cannot be exported");
+    if (packageVisible) throw fail(tokens[current], "imports cannot be internal");
+    if (asynchronous) throw fail(tokens[current], "imports cannot be async");
+    const importDeclaration = try parseImport(
+      tokens,
+      inout current,
+      inout state
+    );
+    const declaration = Declaration({
+      kind: DeclarationKind.importDeclaration,
+      name: importDeclaration.header.copyBytes(0, importDeclaration.header.byteLength),
+      exported: false,
+      packageVisible: false,
+      asynchronous: false,
+      offset: importDeclaration.offset,
+      line: importDeclaration.line,
+      column: importDeclaration.column,
+    });
+    program.declarations.push(declaration);
+    program.imports.push(importDeclaration);
+  } else if (kind == TokenKind.constKeyword) {
+    try rejectThreadAttribute(attributes.thread, "a module constant");
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a module constant");
+    if (asynchronous) throw fail(tokens[current], "a module constant cannot be async");
+    const start = try expect(tokens, inout current, TokenKind.constKeyword, "a module constant");
+    const name = try expect(tokens, inout current, TokenKind.identifier, "a module constant name");
+    let typeAnnotation = Option<TypeReference>.none;
+    if (takeIf(tokens, inout current, TokenKind.colon)) {
+      let pendingGreater: usize = 0;
+      const parsedType = try parseType(tokens, inout current, inout pendingGreater);
+      typeAnnotation = Option.some(parsedType);
+    } else if (exported || packageVisible) {
+      if (exported) {
+        throw fail(name, `exported module constant ${name.text} requires an explicit type`);
+      }
+      throw fail(name, `internal module constant ${name.text} requires an explicit type`);
+    }
+    try expectKind(tokens, inout current, TokenKind.equal, "`=` after a module constant");
+    let statementNodes = Array<Statement>();
+    const initializer = try scanExpression(
+      tokens,
+      inout current,
+      "a module constant initializer",
+      inout statementNodes
+    );
+    try requireParsed(statementNodes);
+    program.declarations.push(Declaration({
+      kind: DeclarationKind.constantDeclaration,
+      name: name.text.copyBytes(0, name.text.byteLength),
+      exported,
+      packageVisible,
+      asynchronous: false,
+      offset: start.offset,
+      line: start.line,
+      column: start.column,
+    }));
+    program.constants.push(ModuleConstantDeclaration({
+      name: name.text.copyBytes(0, name.text.byteLength),
+      typeAnnotation,
+      initializer,
+      offset: start.offset,
+      line: start.line,
+      column: start.column,
+    }));
+  } else if (kind == TokenKind.identifier && tokens[current].text == "type") {
+    try rejectThreadAttribute(attributes.thread, "a type alias; put it on the function type: `type Refresh = @thread(main) () => void;`");
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
+    if (asynchronous) throw fail(tokens[current], "a type alias cannot be async");
+    const alias = try parseTypeAliasDeclaration(tokens, inout current);
+    program.declarations.push(Declaration({
+      kind: DeclarationKind.typeAliasDeclaration,
+      name: alias.name.copyBytes(0, alias.name.byteLength),
+      exported,
+      packageVisible,
+      asynchronous: false,
+      offset: alias.offset,
+      line: alias.line,
+      column: alias.column,
+    }));
+    program.typeAliases.push(alias);
+  } else if (kind == TokenKind.identifier && tokens[current].text == "test") {
+    if (exported) throw fail(tokens[current], "tests cannot be exported");
+    if (packageVisible) throw fail(tokens[current], "tests cannot be internal");
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` cannot modify a test declaration");
+    if (asynchronous) throw fail(tokens[current], "async tests are not implemented yet");
+    let functionDeclaration = try parseTestDeclaration(tokens, inout current, inout errors);
+    if (attributes.thread.value == "any") throw fail(attributes.thread.token, "a test can only run on the main thread: `@thread(main)`");
+    applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault);
+    program.declarations.push(Declaration({
+      kind: DeclarationKind.functionDeclaration,
+      name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
+      exported: false,
+      packageVisible: false,
+      asynchronous: false,
+      offset: functionDeclaration.offset,
+      line: functionDeclaration.line,
+      column: functionDeclaration.column,
+    }));
+    program.functions.push(functionDeclaration);
+  } else if (kind == TokenKind.functionKeyword) {
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
+    let functionDeclaration = try parseFunctionDeclaration(
+      tokens,
+      inout current,
+      nativeCModifier,
+      asynchronous,
+      false,
+      Visibility.publicVisibility,
+      false,
+      inout errors
+    );
+    applyOptimizationMark(inout functionDeclaration, optimization);
+    applyFunctionThread(inout functionDeclaration, attributes.thread, fileDefault && !nativeCModifier);
+    if (attributes.raw.value.byteLength > 0) {
+      functionDeclaration.rawLanguage = attributes.raw.value.copyBytes(0, attributes.raw.value.byteLength);
+    }
+    functionDeclaration.nativeCName = copy attributes.abi.cName;
+    functionDeclaration.overloaded = overloadMark.text.byteLength > 0;
+    const declaration = Declaration({
+      kind: DeclarationKind.functionDeclaration,
+      name: functionDeclaration.name.copyBytes(0, functionDeclaration.name.byteLength),
+      exported,
+      packageVisible,
+      asynchronous,
+      offset: functionDeclaration.offset,
+      line: functionDeclaration.line,
+      column: functionDeclaration.column,
+      overloaded: functionDeclaration.overloaded,
+    });
+    program.declarations.push(declaration);
+    program.functions.push(functionDeclaration);
+  } else if (kind == TokenKind.structKeyword) {
+    if (asynchronous) throw fail(tokens[current], "a struct declaration cannot be async");
+    let aggregate = try parseAggregateDeclaration(
+      tokens,
+      inout current,
+      TokenKind.structKeyword,
+      DeclarationKind.structDeclaration,
+      nativeCModifier,
+      aggregateReadonly,
+      "a struct declaration",
+      inout errors
+    );
+    aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault && !nativeCModifier);
+    aggregate.nativeCName = copy attributes.abi.cName;
+    const declaration = Declaration({
+      kind: DeclarationKind.structDeclaration,
+      name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
+      exported,
+      packageVisible,
+      asynchronous: false,
+      offset: aggregate.offset,
+      line: aggregate.line,
+      column: aggregate.column,
+    });
+    program.declarations.push(declaration);
+    program.aggregates.push(aggregate);
+  } else if (kind == TokenKind.classKeyword) {
+    if (asynchronous) throw fail(tokens[current], "a class declaration cannot be async");
+    let aggregate = try parseAggregateDeclaration(
+      tokens,
+      inout current,
+      TokenKind.classKeyword,
+      DeclarationKind.classDeclaration,
+      false,
+      aggregateReadonly,
+      "a class declaration",
+      inout errors
+    );
+    aggregate.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
+    const declaration = Declaration({
+      kind: DeclarationKind.classDeclaration,
+      name: aggregate.name.copyBytes(0, aggregate.name.byteLength),
+      exported,
+      packageVisible,
+      asynchronous: false,
+      offset: aggregate.offset,
+      line: aggregate.line,
+      column: aggregate.column,
+    });
+    program.declarations.push(declaration);
+    program.aggregates.push(aggregate);
+  } else if (kind == TokenKind.traitKeyword) {
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
+    if (asynchronous) throw fail(tokens[current], "a trait declaration cannot be async");
+    let traitDeclaration = try parseTraitDeclaration(tokens, inout current, inout errors);
+    traitDeclaration.executorAffinity = attributedTypeAffinity(attributes.thread, fileDefault);
+    const declaration = Declaration({
+      kind: DeclarationKind.traitDeclaration,
+      name: traitDeclaration.name.copyBytes(0, traitDeclaration.name.byteLength),
+      exported,
+      packageVisible,
+      asynchronous: false,
+      offset: traitDeclaration.offset,
+      line: traitDeclaration.line,
+      column: traitDeclaration.column,
+    });
+    program.declarations.push(declaration);
+    program.traits.push(traitDeclaration);
+  } else if (kind == TokenKind.enumKeyword) {
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
+    if (asynchronous) throw fail(tokens[current], "an enum declaration cannot be async");
+    try rejectThreadAttribute(attributes.thread, "an enum");
+    let enumDeclaration = try parseEnumDeclaration(tokens, inout current, nativeCModifier);
+    enumDeclaration.nativeCName = copy attributes.abi.cName;
+    const declaration = Declaration({
+      kind: DeclarationKind.enumDeclaration,
+      name: enumDeclaration.name.copyBytes(0, enumDeclaration.name.byteLength),
+      exported,
+      packageVisible,
+      asynchronous: false,
+      offset: enumDeclaration.offset,
+      line: enumDeclaration.line,
+      column: enumDeclaration.column,
+    });
+    program.declarations.push(declaration);
+    program.enums.push(enumDeclaration);
+  } else {
+    if (aggregateReadonly) throw fail(tokens[current], "`readonly` can only modify a struct or class declaration");
+    throw fail(tokens[current], "expected an import, export, internal, const, type, function, struct, class, trait, enum, or test declaration");
+  }
 }
 
 export function expressionKindName(kind: ExpressionKind): String {

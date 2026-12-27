@@ -2896,7 +2896,8 @@ test("reports each error a check finds natively", () => {
         "bodies.zs:2:48: error: expected i32, found String",
       ],
     },
-    // The types in a body wait for those the declarations it can see give.
+    // An error in one declaration leaves the others, here and where they are
+    // imported, checked.
     "declared.zs": {
       source: ["export struct Broken { x: Missing; }", "export function fine(value: i32): i32 { return value; }"],
       expected: ["declared.zs:1:27: error: unknown type Missing"],
@@ -2910,6 +2911,7 @@ test("reports each error a check finds natively", () => {
         "}",
       ],
       expected: [
+        "uses-declared.zs:3:21: error: expected i32, found String",
         "uses-declared.zs:4:15: error: unknown name notHere",
         "declared.zs:1:27: error: unknown type Missing",
       ],
@@ -3025,34 +3027,395 @@ test("reports each error a check finds natively", () => {
         "syntax-branches.zs:4:31: error: unknown name missing",
       ],
     },
-    // What still stops the check does not hide one before it.
-    "syntax-import.zs": {
+    // Outside bodies: one per declaration, and none in what depends on one that
+    // failed, as `uses`, `Holder`, and the statements that name `Bad`.
+    "declarations.zs": {
       source: [
-        'import { x } from "./nowhere.zs";',
-        "function main(): i32 { const a = ; return 0; }",
+        'import console from "std/console";',
+        "type Alias = Nope;",
+        "struct Good { x: i32; }",
+        "struct Bad { x: ; }",
+        "function broken(value: : i32): i32 { return value; }",
+        "class Both {",
+        "  value: Unknown;",
+        "  function next(): i32 { return missing1; }",
+        "}",
+        "struct Holder { bad: Bad; both: Array<Both>; }",
+        "enum Shape { circle Radius, square }",
+        'const limit: i32 = "ten";',
+        "trait Named { function name(: String; }",
+        'class Person implements Named { function name(): String { return "x"; } }',
+        "function twice(): i32 { return 1; }",
+        "function twice(): i32 { return 2; }",
+        "function uses(shape: Shape, holder: Holder, alias: Alias): i32 { return 1; }",
+        "fnction misspelled(): i32 { return 1; }",
+        "function main(): i32 {",
+        "  const bad = Bad({ x: 1 });",
+        "  const holder = Holder({ bad, both: Array<Both>() });",
+        "  let shapes = Array<Shape>();",
+        "  const person = new Person();",
+        '  const good = Good({ x: "s" });',
+        "  const second: String = twice();",
+        "  console.log(`${limit} ${bad.x} ${person.name()} ${broken(1)} ${misspelled()}`);",
+        "  return missing2;",
+        "}",
       ],
       expected: [
-        "syntax-import.zs:2:34: error: expected a variable initializer",
+        "declarations.zs:2:14: error: unknown type Nope",
+        "declarations.zs:4:17: error: expected a type name, found ;",
+        "declarations.zs:5:24: error: expected a type name, found :",
+        "declarations.zs:7:10: error: unknown type Unknown",
+        "declarations.zs:8:33: error: unknown name missing1",
+        "declarations.zs:11:21: error: unknown type Radius",
+        "declarations.zs:12:1: error: module constant limit cannot initialize i32 from this literal",
+        "declarations.zs:13:29: error: expected a parameter name, found :",
+        "declarations.zs:16:1: error[Z0603]: duplicate module binding twice",
+        "declarations.zs:18:1: error: expected an import, export, internal, const, type, function, struct, class, trait, enum, or test declaration",
+        "declarations.zs:24:26: error: expected i32, found String",
+        "declarations.zs:25:31: error: expected String, found i32",
+        "declarations.zs:27:10: error: unknown name missing2",
       ],
     },
-    "syntax-condition.zs": {
+    "cycle.zs": {
+      source: [
+        "struct First { second: Option<Second>; }",
+        "struct Second { first: First; }",
+        "function read(in first: First): i32 { return 1; }",
+        'function main(): i32 { const x: i32 = "x"; return 0; }',
+      ],
+      expected: [
+        'cycle.zs:2:17: error: type "First" has a recursive value layout',
+        "cycle.zs:4:39: error: expected i32, found String",
+      ],
+    },
+    // A set of overloads is checked whole or not at all.
+    "overloads.zs": {
+      source: [
+        "overload function size(value: i32): i32 { return value; }",
+        "overload function size(value: Missing): i32 { return 1; }",
+        "function main(): i32 {",
+        '  const a = size("a");',
+        '  const b: i32 = "b";',
+        "  return size(1);",
+        "}",
+      ],
+      expected: [
+        "overloads.zs:2:31: error: unknown type Missing",
+        "overloads.zs:5:18: error: expected i32, found String",
+      ],
+    },
+    // A `}` that is missing shows where the next declaration begins.
+    "braces.zs": {
+      source: [
+        "function first(): i32 {",
+        "  if (true) {",
+        "    return missing1;",
+        "}",
+        "",
+        "class Meter {",
+        "  count: i32;",
+        "  function next(): i32 {",
+        "    return this.count;",
+        "",
+        "  function other(): i32 { return 1; }",
+        "}",
+        "",
+        "struct Point {",
+        "  x: i32;",
+        "",
+        "@thread(main)",
+        "function second(): i32 { return missing2; }",
+        "",
+        "class Gauge {",
+        "  level: i32;",
+        "",
+        "type Level = i32;",
+        "function level(value: Level): Level { return missing4; }",
+        "",
+        "function main(): i32 {",
+        "  const meter = new Meter({ count: 1 });",
+        "  const point = Point({ x: 1 });",
+        "  return first() + point.y + missing3;",
+        "}",
+      ],
+      expected: [
+        "braces.zs:6:1: error: expected `}` to end the body of first",
+        "braces.zs:11:3: error: expected `}` to end the body of next",
+        "braces.zs:17:1: error: expected `}` before this declaration",
+        "braces.zs:18:33: error: unknown name missing2",
+        "braces.zs:23:1: error: expected `}` before this declaration",
+        "braces.zs:24:46: error: unknown name missing4",
+      ],
+    },
+    // Text that is no token. A string ends with its line, less what ends the
+    // statement there.
+    "text.zs": {
+      source: [
+        'import console from "std/console";',
+        "function take(text: String): void {}",
+        "function show(): void {",
+        '  const a = "open;',
+        '  take("open);',
+        "  const b = \"odd \\q escape\";",
+        "  const c = `odd \\q escape`;",
+        "  const d = 0x;",
+        "  const e = 1__2;",
+        "  const f = 1 # 2;",
+        '  if (true) { take("open); }',
+        '  console.log("open, [take({ (1) })]);',
+        '  const g: i32 = "g";',
+        "}",
+        'const open: String = "open;',
+        "function main(): i32 { take(open); return missing; }",
+      ],
+      expected: [
+        "text.zs:4:13: error: unterminated string literal",
+        "text.zs:5:8: error: unterminated string literal",
+        "text.zs:6:18: error: unknown string escape",
+        "text.zs:7:18: error: unknown template escape",
+        "text.zs:8:13: error: a hexadecimal literal requires at least one digit",
+        "text.zs:9:13: error: a numeric separator must occur between digits",
+        "text.zs:10:15: error: unexpected source byte 35",
+        "text.zs:11:20: error: unterminated string literal",
+        "text.zs:12:15: error: unterminated string literal",
+        "text.zs:13:18: error: expected i32, found String",
+        "text.zs:15:22: error: unterminated string literal",
+        "text.zs:16:43: error: unknown name missing",
+      ],
+    },
+    "template.zs": {
+      source: [
+        "function main(): i32 {",
+        "  const a = `open ${1};",
+        '  const b: i32 = "b";',
+        "  return missing;",
+        "}",
+      ],
+      expected: [
+        "template.zs:2:13: error: unterminated template literal",
+        "template.zs:3:18: error: expected i32, found String",
+        "template.zs:4:10: error: unknown name missing",
+      ],
+    },
+    "comment.zs": {
+      source: [
+        "function first(): i32 { return missing; }",
+        "function second(): i32 {",
+        "  return 1;",
+        "/* open",
+        "}",
+        "function main(): i32 { return second(); }",
+      ],
+      expected: [
+        "comment.zs:1:32: error: unknown name missing",
+        "comment.zs:4:1: error: unterminated block comment",
+      ],
+    },
+    // In a module, and in the ones that import it.
+    "parts.zs": {
+      source: [
+        "export function good(value: i32): i32 { return value; }",
+        "export function bad(value: Missing): i32 { return 1; }",
+        "export struct Broken { x: ; }",
+        "export struct Fine { y: i32; }",
+      ],
+      expected: [
+        "parts.zs:2:28: error: unknown type Missing",
+        "parts.zs:3:27: error: expected a type name, found ;",
+      ],
+    },
+    "importer.zs": {
+      source: [
+        'import { good, bad, absent, Broken, Fine } from "./parts.zs";',
+        "function take(value: Broken): void {}",
+        "function main(): i32 {",
+        "  bad(1);",
+        "  absent();",
+        "  take(Broken({ x: 1 }));",
+        '  const fine = Fine({ y: "s" });',
+        '  good("s");',
+        "  return missing;",
+        "}",
+      ],
+      expected: [
+        "importer.zs:1:21: error: module ./parts.zs has no export absent",
+        "importer.zs:7:26: error: expected i32, found String",
+        "importer.zs:8:8: error: expected i32, found String",
+        "importer.zs:9:10: error: unknown name missing",
+        "parts.zs:2:28: error: unknown type Missing",
+        "parts.zs:3:27: error: expected a type name, found ;",
+      ],
+    },
+    "namespace.zs": {
+      source: [
+        'import parts from "./parts.zs";',
+        "function take(value: parts.Broken): void {}",
+        "function main(): i32 {",
+        "  parts.bad(1);",
+        "  parts.absent();",
+        "  const broken = parts.Broken({ x: 1 });",
+        "  take(broken);",
+        '  parts.good("s");',
+        "  return missing;",
+        "}",
+      ],
+      expected: [
+        'namespace.zs:5:9: error[Z0602]: module "parts" has no export "absent"',
+        "namespace.zs:8:14: error: expected i32, found String",
+        "namespace.zs:9:10: error: unknown name missing",
+        "parts.zs:2:28: error: unknown type Missing",
+        "parts.zs:3:27: error: expected a type name, found ;",
+      ],
+    },
+    "reexporter.zs": {
+      source: [
+        'export { bad, good, absent } from "./parts.zs";',
+        'export { nothing } from "./nowhere.zs";',
+      ],
+      expected: [
+        "reexporter.zs:1:21: error: module ./parts.zs has no export absent",
+        "reexporter.zs:2:1: error: could not find Z module ./nowhere.zs",
+        "parts.zs:2:28: error: unknown type Missing",
+        "parts.zs:3:27: error: expected a type name, found ;",
+      ],
+    },
+    "through.zs": {
+      source: [
+        'import { absent, bad, good, nothing } from "./reexporter.zs";',
+        "function main(): i32 {",
+        "  absent();",
+        "  nothing();",
+        "  bad(1);",
+        '  good("s");',
+        "  return missing;",
+        "}",
+      ],
+      expected: [
+        "through.zs:6:8: error: expected i32, found String",
+        "through.zs:7:10: error: unknown name missing",
+        "reexporter.zs:1:21: error: module ./parts.zs has no export absent",
+        "reexporter.zs:2:1: error: could not find Z module ./nowhere.zs",
+        "parts.zs:2:28: error: unknown type Missing",
+        "parts.zs:3:27: error: expected a type name, found ;",
+      ],
+    },
+    // Imports that cannot be loaded, each in its place.
+    "imports.zs": {
+      source: [
+        'import { x } from "./nowhere.zs";',
+        'import { y } from "std/nothing";',
+        'import { Map, Nap } from "std/collections";',
+        'import header from "./nowhere.h";',
+        'import { z } fro "./parts.zs";',
+        "function named(value: header.Thing): i32 { return 1; }",
+        "function main(): i32 {",
+        "  let map = Map<String, i32>();",
+        "  let nap = Nap<String>();",
+        "  x(); y(); z(); header.call();",
+        "  named(1);",
+        '  const number: i32 = "n";',
+        "  return missing;",
+        "}",
+      ],
+      expected: [
+        "imports.zs:1:1: error: could not find Z module ./nowhere.zs",
+        'imports.zs:2:1: error[Z0501]: unknown standard module "std/nothing"',
+        'imports.zs:3:15: error[Z0501]: std/collections has no export "Nap"; it exports `Map` and `Set`',
+        "imports.zs:4:1: error: could not import header \"./nowhere.h\": <built-in>:1:10: fatal error: './nowhere.h' file not found",
+        "imports.zs:5:14: error: expected `from`, found fro",
+        "imports.zs:12:23: error: expected i32, found String",
+        "imports.zs:13:10: error: unknown name missing",
+      ],
+    },
+    // Nor in what is inside a statement that has an error, as an arm of a match
+    // on what is not known, or a closure nothing is known to take.
+    "follows.zs": {
+      source: [
+        'import { Mutex, Once } from "std/nothing";',
+        'import { thread } from "std/nowhere";',
+        "struct Registry { count: usize; }",
+        "class Engine { readonly registry: Mutex<Registry>; }",
+        "const engine = Once<Engine>();",
+        "struct Request { generation: u64; control: Nope; }",
+        "function duplicate(in text: String): String { return copy text; }",
+        "function main(): i32 {",
+        "  const found: Option<Request> = Option<Request>.none;",
+        "  match (found) {",
+        '    some(value) => { const generation = value.generation; const wrong: i32 = "w"; }',
+        "    none => {}",
+        "  }",
+        '  const text = duplicate("a");',
+        '  const other = duplicate("b");',
+        "  const worker = thread.spawn(move (): String => { const sent: String = move text; return sent; });",
+        "  const caller = missing(move (): String => { const sent: String = move other; return sent; });",
+        "  return 0;",
+        "}",
+      ],
+      expected: [
+        'follows.zs:1:1: error[Z0501]: unknown standard module "std/nothing"',
+        'follows.zs:2:1: error[Z0501]: unknown standard module "std/nowhere"',
+        "follows.zs:6:44: error: unknown type Nope",
+        "follows.zs:11:78: error: expected i32, found String",
+        "follows.zs:17:18: error: unknown name missing",
+      ],
+    },
+    "exports.zs": {
+      source: [
+        'export { good } fro "./parts.zs";',
+        "export overload function size(value: i32): i32 { return value; }",
+        "export overload function size(value: ): i32 { return 1; }",
+      ],
+      expected: [
+        'exports.zs:1:17: error: a re-export names its module: `export { name } from "./module.zs";`',
+        "exports.zs:3:38: error: expected a type name, found )",
+      ],
+    },
+    "exports-user.zs": {
+      source: [
+        'import { good, size } from "./exports.zs";',
+        "function main(): i32 {",
+        '  good("s");',
+        "  const count: String = size(1);",
+        "  return missing;",
+        "}",
+      ],
+      expected: [
+        "exports-user.zs:5:10: error: unknown name missing",
+        'exports.zs:1:17: error: a re-export names its module: `export { name } from "./module.zs";`',
+        "exports.zs:3:38: error: expected a type name, found )",
+      ],
+    },
+    // Which declarations there are is unknown after a condition that failed.
+    "condition.zs": {
       source: [
         "@if(1 == 1)",
         "function other(): void { const a = ; }",
-        "function main(): i32 { return 0; }",
+        'function main(): i32 { other(); const number: i32 = "n"; return 0; }',
       ],
       expected: [
-        "syntax-condition.zs:2:36: error: expected a variable initializer",
+        "condition.zs:1:7: error[Z0620]: `@if` needs a condition known when the module loads, and this part is not: the condition may use only target facts, `true`, `false`, boolean module constants, `!`, `&&`, `||`, and parentheses",
+        "condition.zs:2:36: error: expected a variable initializer",
       ],
     },
-    "syntax-declaration.zs": {
+    "clash.zs": {
       source: [
-        "function first(): void { const a = ; }",
-        "function second(: void {}",
-        "function main(): i32 { return 0; }",
+        'import { good } from "./parts-good.zs";',
+        "function good(): i32 { return 1; }",
+        "function main(): i32 { const number: String = good(); return missing; }",
       ],
       expected: [
-        "syntax-declaration.zs:1:36: error: expected a variable initializer",
+        "clash.zs:1:10: error[Z0603]: duplicate module binding good",
+        "clash.zs:3:51: error: expected String, found i32",
+        "clash.zs:3:62: error: unknown name missing",
+        "parts-good.zs:1:48: error: unknown name value2",
+      ],
+    },
+    "parts-good.zs": {
+      source: [
+        "export function good(value: i32): i32 { return value2; }",
+      ],
+      expected: [
+        "parts-good.zs:1:48: error: unknown name value2",
       ],
     },
     "syntax-unclosed.zs": {
@@ -8178,18 +8541,37 @@ test("lists declarations without checking bodies under native metadata --declara
     { ...at(2, "Missing"), message: "unknown type Missing" },
   ]);
 
-  // So is a syntax error in a body.
-  const unparsed = metadata(["export function view(): i32 {", "  const a = ;", "  return a;", "}"], "--declarations");
+  // So are syntax errors, in a body or outside one, and imports that cannot be
+  // loaded. What did not parse is in no other list.
+  writeFileSync(resolve(project, "broken.h"), "int broken(int;\n");
+  const unparsed = metadata([
+    'import broken from "./broken.h";',
+    'import { gone } from "./gone.zs";',
+    "export function view(): i32 {",
+    "  const a = ;",
+    "  return a;",
+    "}",
+    "export function other(: i32 {",
+    "}",
+    "export function last(): i32 { return 0; }",
+  ], "--declarations");
   assert.equal(unparsed.status, 0, unparsed.stderr);
-  assert.deepEqual((JSON.parse(unparsed.stdout) as Document).diagnostics, [
-    { path: `${canonicalProject}/main.zs`, line: 2, column: 13, code: null, message: "expected a variable initializer" },
+  const partial = JSON.parse(unparsed.stdout) as Document;
+  assert.deepEqual(
+    partial.diagnostics.map(({ path, line, column, code }) => [path, line, column, code]),
+    [[4, 13], [7, 23], [1, 1], [2, 1]].map(([line, column]) => [`${canonicalProject}/main.zs`, line, column, null]),
+  );
+  assert.deepEqual(partial.diagnostics.slice(0, 2).map(({ message }) => message), [
+    "expected a variable initializer", "expected a parameter name, found :",
   ]);
+  assert.match(partial.diagnostics[2].message, /^could not import header "\.\/broken\.h": [^\n]*expected '\)'$/);
+  assert.equal(partial.diagnostics[3].message, "could not find Z module ./gone.zs");
+  assert.deepEqual(partial.modules[0].symbols.map(({ name }) => name), ["view", "last"]);
 
-  // The parse ends at any other, which writes nothing.
-  const parseError = metadata(["export function view(: i32 {", "}"], "--declarations");
-  assert.equal(parseError.status, 1);
-  assert.equal(parseError.stdout, "");
-  assert.match(parseError.stderr, /main\.zs:1:22: error: expected a parameter name/);
+  // Nothing is written when there is no program.
+  const missing = spawnSync(driver, ["metadata", resolve(project, "missing.zs"), "--declarations"], { encoding: "utf8" });
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
 }, 300_000);
 
 test("builds C export libraries through the standalone native driver", () => {
@@ -15797,28 +16179,34 @@ test("colors names from the native check through z lsp", async () => {
     assert.equal(classOf(partial, "pick", 2), "function/0");
     assert.equal(partial.length, colored.length + 2);
 
-    // While an edit ends the parse, names outside it keep their last colors,
-    // keywords come from the text, and the new names get none.
-    server.drain();
-    server.notify("textDocument/didChange", {
-      textDocument: { uri: mainUri, version: 3 }, contentChanges: [{ text: main }],
-    });
-    assert.deepEqual(await server.diagnosticsFor(mainUri), []);
-    assert.deepEqual(await tokensOf(mainUri, main), colored);
-    server.drain();
-    const ended = `${main}const fresh: = oops;\n`;
-    server.notify("textDocument/didChange", {
-      textDocument: { uri: mainUri, version: 4 }, contentChanges: [{ text: ended }],
-    });
-    assert.equal((await server.diagnosticsFor(mainUri)).length, 1);
-    const kept = await tokensOf(mainUri, ended);
-    assert.equal(classOf(kept, "fresh"), "none");
-    assert.equal(classOf(kept, "oops"), "none");
+    // So does a declaration, whatever does not parse in it. Names in it that
+    // no check reads now keep their last colors.
+    let version = 2;
+    const recolored = async (text: string, errors: number) => {
+      server.drain();
+      version += 1;
+      server.notify("textDocument/didChange", {
+        textDocument: { uri: mainUri, version }, contentChanges: [{ text }],
+      });
+      assert.equal((await server.diagnosticsFor(mainUri)).length, errors);
+      return tokensOf(mainUri, text);
+    };
+    for (const declaration of ["const fresh: = oops;", 'const fresh = "oops;', "const fresh = `oops;"]) {
+      assert.deepEqual(await recolored(main, 0), colored);
+      const added = await recolored(`${main}${declaration}\n`, 1);
+      assert.equal(classOf(added, "fresh"), "variable/3", declaration);
+      assert.equal(classOf(added, "oops"), "none", declaration);
+      assert.equal(classOf(added, "pick"), "function/1", declaration);
+      assert.equal(classOf(added, "local", 3), "variable/2", declaration);
+      assert.equal(added.length, colored.length + 2, declaration);
+    }
+    assert.deepEqual(await recolored(main, 0), colored);
+    const kept = await recolored(main.replace("function pick(mode: Mode)", "function pick(mode: )"), 1);
     assert.equal(classOf(kept, "pick"), "function/1");
     assert.equal(classOf(kept, "pick", 2), "function/0");
+    assert.equal(classOf(kept, "mode", 2), "parameter/0");
     assert.equal(classOf(kept, "local", 3), "variable/2");
-    assert.equal(classOf(kept, "const", 2), "keyword/0");
-    assert.equal(kept.length, colored.length + 1);
+    assert.equal(kept.length, colored.length - 1);
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());

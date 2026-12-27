@@ -42,6 +42,8 @@ export struct ParsedModule {
   targetMinimumVersion: String = "";
   packageSpecifiers: Array<String>;
   program: Program;
+  // The errors in what loading left out of the program.
+  loadErrors: Array<ModuleResolveError> = Array<ModuleResolveError>();
 }
 
 export readonly struct ParsedModuleBatch {
