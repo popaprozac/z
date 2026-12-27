@@ -11,6 +11,7 @@ import {
   declaredSpelling,
   handleSpelling,
   plainSpelling,
+  pointsToStruct,
   resolvedParameterSpelling,
   returnSpelling,
   setTypedef,
@@ -322,9 +323,10 @@ function namedType(in header: CHeader, in name: String, in path: String): usize 
 }
 
 // A type as a declaration in the namespace `path` spells it, with the names of
-// the header's own types complete.
+// the header's own types complete. A handle is one type with and without
+// nullability: its contract says whether it may be null.
 export function qualifiedSpelling(in header: CHeader, in spelling: String, in path: String): String {
-  const declared = declaredSpelling(spelling);
+  const declared = pointsToStruct(header.typedefs, spelling) ? plainSpelling(spelling) : declaredSpelling(spelling);
   if (!header.cPlusPlus) return declared;
   const plain = plainSpelling(spelling);
   const name = namedPart(plain);

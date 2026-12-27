@@ -6640,6 +6640,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     objectRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "seen 1\n4 5\nobject obj\n",
   );
+  // A handle a callback receives stays C's: the closure takes a reference only
+  // to keep it. The header's nullability marks change none of its types.
+  const lentRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-callback-shared-handles.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lentRun.status, 0, lentRun.stderr);
+  assert.equal(lentRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "called with 1", "called with 1", "ignored", "ignored", "named with 1", "after 1", "kept 2", "given 3", "still 2",
+    "closed during the call 0", "closed after it 0", "closed at the end 1", "true false", "",
+  ].join("\n"));
   // The borrowed handle lives for one invocation: it cannot be stored or
   // captured by an escaping closure.
   const callbackArgumentsHeader = resolve(projectRoot, "tests/fixtures/native-c-callback-arguments.h");

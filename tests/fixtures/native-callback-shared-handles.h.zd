@@ -1,0 +1,23 @@
+declare module "native-callback-shared-handles.h" {
+  export type ZChObject { share z_ch_ref; deinit z_ch_unref; }
+  export function z_ch_object(): _ { owned; }
+  export function z_ch_references(in object: _): _;
+  export function z_ch_parent(in object: _): _ | null { borrowed; }
+  export function z_ch_on(in object: _, move handler: _, data: _, release: _): _ {
+    callback handler { context data; deinit release; thread caller; invoked repeatedly; }
+  }
+  export function z_ch_on_erased(in object: ZChObject, move handler: _, data: _, release: _): _ {
+    callback handler {
+      context data;
+      deinit release;
+      thread caller;
+      invoked repeatedly;
+      type (in object: ZChObject, data: _) => void;
+    }
+  }
+  export function z_ch_open(): _ { deinit z_ch_close; }
+  export function z_ch_close(move file: _): _;
+  export function z_ch_visit(in file: _, in visit: _, data: _): _ {
+    callback visit { context data; invoked once; }
+  }
+}
