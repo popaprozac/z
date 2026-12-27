@@ -4038,6 +4038,37 @@ test("awaits channel sends natively", () => {
   }
 }, 600_000);
 
+test("checks calls to sleep and delay natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const imports = 'import console from "std/console";\nimport { sleep, sleep as nap, delay } from "std/time";\n';
+  const cases: [string, string][] = [
+    // `sleep` blocks its thread: there is nothing to await.
+    ["await sleep(1);", ":4:3: error: await requires an async call or Task value"],
+    ["await nap(1);", ":4:3: error: await requires an async call or Task value"],
+    ["match (attempt await sleep(1)) { success => {} failure(e) => {} }",
+      ":4:18: error: await requires an async call or Task value"],
+    ["delay(1);", ":4:8: error: async call requires `await` or `task`"],
+    ["sleep();", ":4:3: error: sleep expects 1 argument(s), received 0"],
+    ["await delay(1, 2);", ":4:9: error: delay expects 1 argument(s), received 2"],
+    ['sleep("soon");', ":4:9: error: expected u64, found String"],
+    ["sleep(-1);", ":4:9: error: integer literal -1 does not fit u64"],
+    ["const pause: i64 = 1; await delay(pause);", ":4:37: error: expected u64, found i64"],
+  ];
+  cases.forEach(([statement, expected], position) => {
+    const input = resolve(directory, `time-call-${position}.zs`);
+    writeFileSync(input, `${imports}async function main(): i32 {\n  ${statement}\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}${expected}`), check.stderr);
+  });
+  const input = resolve(directory, "time-calls.zs");
+  writeFileSync(input, `${imports}async function main(): i32 {\n  const pause: u64 = 1;\n  nap(pause);\n`
+    + "  sleep(pause * 2);\n  await delay(pause);\n  console.log(\"done\");\n  return 0;\n}\n");
+  const run = spawnSync(driver, ["run", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "done\n");
+});
+
 test("makes oneshot channels natively", () => {
   const { directory, driver } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");

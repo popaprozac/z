@@ -13,7 +13,7 @@ operation is consumed with `try await` or retained with `attempt await`.
 The synchronous `sleep` imported from `std/time` remains a blocking OS-thread
 operation even inside async code. `await delay(milliseconds)` is the explicit
 scheduler-aware alternative: it suspends the current task without blocking
-other ready tasks.
+other ready tasks. Both take a `u64`.
 
 ```z
 import { sleep, delay } from "std/time";
