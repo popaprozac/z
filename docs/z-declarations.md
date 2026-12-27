@@ -41,8 +41,8 @@ The `declare module "curl/curl.h"` string still identifies the exact header and
 prevents a same-basename contract from attaching to the wrong import.
 
 The enclosing `declare module` is already the authoring scope. No import is
-required inside the `.zd` file; the editor loads that header for completion,
-hover, and validation. `z check path/to/header.h.zd` performs the same ABI
+required inside the `.zd` file; the editor loads that header for completion
+and validation. `z check path/to/header.h.zd` performs the same ABI
 validation against the real header rather than checking grammar alone.
 Direct `.zd` checking currently uses the Stage 0 CLI (`bun run z check ...`);
 the standalone native driver checks contracts when importing their headers from

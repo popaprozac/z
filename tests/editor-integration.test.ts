@@ -36,6 +36,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   resolve,
   resolveForeignFunctionDeclarationStreams,
   rmSync,
@@ -962,7 +963,7 @@ test("leaves diagnostics to z lsp when the client asks", async () => {
 });
 
 // Loads the VS Code extension against just enough of the `vscode` API to
-// start its servers and reach the providers it registers.
+// start `z lsp` and reach the providers it registers.
 function loadExtension(settings: Record<string, string>, workspace: string) {
   const disposable = { dispose() {} };
   const listeners = new Map<string, ((value: any) => void)[]>();
@@ -970,10 +971,11 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
     listeners.set(name, [...(listeners.get(name) || []), listener]);
     return disposable;
   };
-  const warnings: string[] = [];
+  const errors: string[] = [];
   const textDocuments: unknown[] = [];
   const published: { uri: unknown; values: any[] }[] = [];
   let tokens: { provider: any; legend: any } | undefined;
+  let completion: any;
   class EventEmitter {
     listeners: ((value: unknown) => void)[] = [];
     event = (listener: (value: unknown) => void) => { this.listeners.push(listener); return disposable; };
@@ -989,15 +991,14 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
     Diagnostic: class { constructor(public range: unknown, public message: string, public severity: number) {} },
     DiagnosticRelatedInformation: class { constructor(public location: any, public message: string) {} },
     Location: class { constructor(public uri: any, public range: unknown) {} },
-    RelativePattern: class {},
+    CompletionItem: class { constructor(public label: string, public kind: number) {} },
+    CompletionList: class { constructor(public items: any[], public isIncomplete: boolean) {} },
     Uri: { parse: (value: string) => ({ toString: () => value }) },
     CompletionItemKind: {},
     DiagnosticSeverity: { Error: 0 },
-    ProgressLocation: { Window: 10 },
     window: {
       createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
-      showWarningMessage: async (message: string) => { warnings.push(message); },
-      withProgress: async () => {},
+      showErrorMessage: async (message: string) => { errors.push(message); },
     },
     languages: {
       createDiagnosticCollection: () => ({
@@ -1008,7 +1009,10 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
         tokens = { provider, legend };
         return disposable;
       },
-      registerCompletionItemProvider: () => disposable,
+      registerCompletionItemProvider: (_language: string, provider: any) => {
+        completion = provider;
+        return disposable;
+      },
       registerHoverProvider: () => disposable,
       registerDefinitionProvider: () => disposable,
     },
@@ -1016,7 +1020,6 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
       getConfiguration: () => ({ get: (key: string, fallback: string) => settings[key] ?? fallback }),
       workspaceFolders: [{ uri: { fsPath: workspace, toString: () => `file://${workspace}` } }],
       textDocuments,
-      createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
       onDidOpenTextDocument: on("open"),
       onDidChangeTextDocument: on("change"),
       onDidSaveTextDocument: on("save"),
@@ -1029,13 +1032,19 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
   load((name: string) => name === "vscode" ? vscode : require(name), module, module.exports);
   const context = { extensionPath: resolve(projectRoot, "editors/vscode"), subscriptions: [] as { dispose(): void }[] };
   return {
-    extension: module.exports as { activate(context: unknown): Promise<void>; deactivate(): Promise<void> },
+    extension: module.exports as { activate(context: unknown): Promise<void> },
+    // As VS Code does when the window closes.
+    close: async () => {
+      await module.exports.deactivate();
+      for (const subscription of context.subscriptions) subscription.dispose();
+    },
     context,
-    warnings,
+    errors,
     // Each set of diagnostics the extension gave VS Code.
     published,
     tokens: () => tokens!,
-    // Opens a document, as the editor does, for running and restarted servers.
+    complete: (document: unknown) => completion.provideCompletionItems(document, { line: 0, character: 0 }),
+    // Opens a document, as the editor does, for a running and a restarted server.
     open: (document: unknown) => {
       textDocuments.push(document);
       for (const listener of listeners.get("open") || []) listener(document);
@@ -1043,91 +1052,129 @@ function loadExtension(settings: Record<string, string>, workspace: string) {
   };
 }
 
-test("colors from z lsp while it runs and from Stage 0 after it exits", async () => {
-  const directory = realpathSync(mkdtempSync("/tmp/z-lsp-tokens-"));
-  const previousBun = process.env.Z_BUN_PATH;
-  process.env.Z_BUN_PATH = process.execPath;
+// Writes a `z` whose `lsp` answers from `body`, which sees each `message` and
+// can `send`.
+function writeFakeCompiler(directory: string, body: string) {
+  const fake = resolve(directory, `fake-lsp-${Math.random()}.ts`);
+  writeFileSync(fake, `
+    let buffer = Buffer.alloc(0);
+    const send = (message) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", ...message });
+      process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
+    };
+    process.stdin.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
+        if (headerEnd < 0) return;
+        const length = Number(/Content-Length: (\\d+)/.exec(buffer.subarray(0, headerEnd).toString())[1]);
+        if (buffer.length < headerEnd + 4 + length) return;
+        const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
+        buffer = buffer.subarray(headerEnd + 4 + length);
+        if (message.method === "exit") process.exit(0);
+        ${body}
+      }
+    });
+  `);
+  const compiler = resolve(directory, "z");
+  // Replaces the old one in one step, as a bootstrap does.
+  writeFileSync(`${compiler}.pending`, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
+  renameSync(`${compiler}.pending`, compiler);
+  return compiler;
+}
+
+// A `z lsp` that names itself in its one completion, colors nothing until a
+// file is open, and crashes when it is asked to complete `crashing` text.
+function namedCompiler(directory: string, name: string) {
+  return writeFakeCompiler(directory, `
+    if (message.method === "textDocument/didOpen") globalThis.opened = message.params.textDocument.text;
+    if (message.id === undefined) continue;
+    if (message.method === "textDocument/completion" && globalThis.opened === "crashing") process.kill(process.pid, "SIGKILL");
+    send({ id: message.id, result: message.method === "initialize"
+      ? { capabilities: { semanticTokensProvider: { legend: { tokenTypes: ["function"], tokenModifiers: [] }, full: true } } }
+      : message.method === "textDocument/completion" ? { isIncomplete: true, items: [{ label: ${JSON.stringify(name)}, kind: 3 }] }
+      : message.method === "textDocument/semanticTokens/full" ? { data: globalThis.opened ? [0, 0, 8, 0, 0] : [] } : null });
+  `);
+}
+
+async function eventually(condition: () => unknown) {
+  for (let wait = 0; wait < 200; wait += 1) {
+    if (await condition()) return true;
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  return false;
+}
+
+test("completes and colors from z lsp and starts it again when it ends or z changes", async () => {
+  const directory = realpathSync(mkdtempSync("/tmp/z-lsp-restart-"));
+  const compiler = namedCompiler(directory, "first");
+  const editor = loadExtension({ compilerPath: compiler }, directory);
   try {
-    // A `z lsp` that colors every document with one token, so its answers are
-    // told apart from Stage 0's.
-    const pidPath = resolve(directory, "pid");
-    const fake = resolve(directory, "fake-lsp.ts");
-    writeFileSync(fake, `
-      import { writeFileSync } from "node:fs";
-      writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
-      const legend = ${JSON.stringify({ tokenTypes: [...semanticTokenTypes], tokenModifiers: ["declaration", "readonly", "defaultLibrary"] })};
-      let buffer = Buffer.alloc(0);
-      const send = (message) => {
-        const body = JSON.stringify({ jsonrpc: "2.0", ...message });
-        process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
-      };
-      process.stdin.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (true) {
-          const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
-          if (headerEnd < 0) return;
-          const length = Number(/Content-Length: (\\d+)/.exec(buffer.subarray(0, headerEnd).toString())[1]);
-          if (buffer.length < headerEnd + 4 + length) return;
-          const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
-          buffer = buffer.subarray(headerEnd + 4 + length);
-          if (message.method === "exit") process.exit(0);
-          if (message.id === undefined) continue;
-          const result = message.method === "initialize"
-            ? { capabilities: { semanticTokensProvider: { legend, full: true } } }
-            : message.method === "textDocument/semanticTokens/full" ? { data: [0, 0, 8, 11, 0] } : null;
-          send({ id: message.id, result });
-        }
-      });
-    `);
-    const compiler = resolve(directory, "z");
-    writeFileSync(compiler, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
-    const file = resolve(directory, "main.zs");
-    const text = "function main(): i32 {\n  return 0;\n}\n";
-    writeFileSync(file, text);
-    const document = { uri: { toString: () => `file://${file}` }, languageId: "z", version: 1, getText: () => text };
-
-    const editor = loadExtension({ compilerPath: compiler }, directory);
     await editor.extension.activate(editor.context);
-    const { provider, legend } = editor.tokens();
-    assert.deepEqual(legend.tokenTypes, [...semanticTokenTypes]);
-    let refreshes = 0;
-    provider.onDidChangeSemanticTokens(() => { refreshes += 1; });
-    editor.open(document);
-    const native = await provider.provideDocumentSemanticTokens(document);
-    assert.deepEqual([...native.data], [0, 0, 8, 11, 0]);
-
-    process.kill(Number(readFileSync(pidPath, "utf8")), "SIGKILL");
-    for (let wait = 0; editor.warnings.length === 0 && wait < 100; wait += 1) {
-      await new Promise((done) => setTimeout(done, 50));
-    }
-    assert.match(editor.warnings[0] ?? "", /lsp` exited/);
-    assert.ok(refreshes > 0, "the editor is told to ask for colors again");
-    // Stage 0 restarts and colors: `main` is a function declaration.
-    let stage0: number[] = [];
-    for (let wait = 0; wait < 100; wait += 1) {
+    const document = (name: string, text: string) => (
+      { uri: { toString: () => `file://${directory}/${name}` }, languageId: "z", version: 1, getText: () => text }
+    );
+    const main = document("main.zs", "function main(): i32 { return 0; }");
+    editor.open(main);
+    const labels = async () => {
       try {
-        stage0 = [...(await provider.provideDocumentSemanticTokens(document)).data];
-        if (stage0.length > 0) break;
-      } catch {}
-      await new Promise((done) => setTimeout(done, 100));
+        return (await editor.complete(main)).items.map((item: any) => item.label).join();
+      } catch (error) {
+        return String(error);
+      }
+    };
+    const colors = async () => [...(await editor.tokens().provider.provideDocumentSemanticTokens(main)).data];
+    assert.equal(await labels(), "first");
+    assert.deepEqual(editor.tokens().legend.tokenTypes, ["function"]);
+    assert.deepEqual(await colors(), [0, 0, 8, 0, 0]);
+
+    // A rebuilt z takes over, with the open files.
+    namedCompiler(directory, "second");
+    assert.ok(await eventually(async () => await labels() === "second"), await labels());
+    assert.deepEqual(await colors(), [0, 0, 8, 0, 0]);
+
+    // One that crashes is started again, until it has five times in a row.
+    const crashing = document("crashing.zs", "crashing");
+    editor.open(crashing);
+    for (let crash = 1; crash <= 5; crash += 1) {
+      assert.deepEqual(editor.errors, []);
+      assert.ok(await eventually(async () => await labels() === "Error: Z language server stopped"), `crash ${crash}`);
     }
-    assert.deepEqual(stage0.slice(0, 5), [0, 9, 4, semanticTokenTypes.indexOf("function"), 1]);
-    await editor.extension.deactivate();
+    assert.ok(await eventually(() => editor.errors.length > 0));
+    assert.match(editor.errors.join("\n"), /^Z: `.*z lsp` ended 5 times in 3 minutes, last with SIGKILL\. Reload/);
+    assert.equal(await labels(), "");
+    assert.deepEqual(await colors(), []);
+
+    // A new z gets a new try.
+    crashing.getText = () => "fine";
+    namedCompiler(directory, "third");
+    assert.ok(await eventually(async () => await labels() === "third"), await labels());
+    assert.equal(editor.errors.length, 1);
   } finally {
-    if (previousBun === undefined) delete process.env.Z_BUN_PATH;
-    else process.env.Z_BUN_PATH = previousBun;
+    await editor.close();
     rmSync(directory, { recursive: true, force: true });
   }
 }, 60_000);
 
+test("says once that the editor has no z", async () => {
+  const directory = realpathSync(mkdtempSync("/tmp/z-lsp-missing-"));
+  const editor = loadExtension({ compilerPath: resolve(directory, "z") }, directory);
+  try {
+    await editor.extension.activate(editor.context);
+    assert.equal(editor.errors.length, 1);
+    assert.match(editor.errors[0], /^Z: `.*z lsp` did not start \(.*ENOENT.*\)\.$/);
+    assert.deepEqual((await editor.complete({ uri: "file:///main.zs" })).items, []);
+  } finally {
+    await editor.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("gives VS Code a native diagnostic's related information", async () => {
   const directory = realpathSync(mkdtempSync("/tmp/z-lsp-related-"));
-  const previousBun = process.env.Z_BUN_PATH;
-  process.env.Z_BUN_PATH = process.execPath;
   try {
     const file = resolve(directory, "main.zs");
     const text = "function main(): i32 {\n  return 0;\n}\n";
-    writeFileSync(file, text);
     const uri = `file://${file}`;
     const range = (line: number, start: number, end: number) => ({ start: { line, character: start }, end: { line, character: end } });
     const diagnostic = {
@@ -1135,40 +1182,18 @@ test("gives VS Code a native diagnostic's related information", async () => {
       relatedInformation: [{ location: { uri, range: range(0, 9, 13) }, message: '"x" was moved here' }],
     };
     // A `z lsp` that reports one diagnostic on each file opened.
-    const fake = resolve(directory, "fake-lsp.ts");
-    writeFileSync(fake, `
-      let buffer = Buffer.alloc(0);
-      const send = (message) => {
-        const body = JSON.stringify({ jsonrpc: "2.0", ...message });
-        process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
-      };
-      process.stdin.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (true) {
-          const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
-          if (headerEnd < 0) return;
-          const length = Number(/Content-Length: (\\d+)/.exec(buffer.subarray(0, headerEnd).toString())[1]);
-          if (buffer.length < headerEnd + 4 + length) return;
-          const message = JSON.parse(buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString());
-          buffer = buffer.subarray(headerEnd + 4 + length);
-          if (message.method === "exit") process.exit(0);
-          if (message.method === "textDocument/didOpen") {
-            send({ method: "textDocument/publishDiagnostics", params: {
-              uri: message.params.textDocument.uri, diagnostics: [${JSON.stringify(diagnostic)}],
-            } });
-          }
-          if (message.id !== undefined) send({ id: message.id, result: message.method === "initialize" ? { capabilities: {} } : null });
-        }
-      });
+    const compiler = writeFakeCompiler(directory, `
+      if (message.method === "textDocument/didOpen") {
+        send({ method: "textDocument/publishDiagnostics", params: {
+          uri: message.params.textDocument.uri, diagnostics: [${JSON.stringify(diagnostic)}],
+        } });
+      }
+      if (message.id !== undefined) send({ id: message.id, result: message.method === "initialize" ? { capabilities: {} } : null });
     `);
-    const compiler = resolve(directory, "z");
-    writeFileSync(compiler, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o755 });
     const editor = loadExtension({ compilerPath: compiler }, directory);
     await editor.extension.activate(editor.context);
     editor.open({ uri: { toString: () => uri }, languageId: "z", version: 1, getText: () => text });
-    for (let wait = 0; editor.published.length === 0 && wait < 100; wait += 1) {
-      await new Promise((done) => setTimeout(done, 50));
-    }
+    assert.ok(await eventually(() => editor.published.length > 0));
     const [shown] = editor.published[0]?.values ?? [];
     assert.equal(shown?.code, "Z0201");
     assert.equal(shown.relatedInformation.length, 1);
@@ -1176,10 +1201,8 @@ test("gives VS Code a native diagnostic's related information", async () => {
     assert.equal(related.message, '"x" was moved here');
     assert.equal(related.location.uri.toString(), uri);
     assert.deepEqual({ ...related.location.range }, { startLine: 0, startCharacter: 9, endLine: 0, endCharacter: 13 });
-    await editor.extension.deactivate();
+    await editor.close();
   } finally {
-    if (previousBun === undefined) delete process.env.Z_BUN_PATH;
-    else process.env.Z_BUN_PATH = previousBun;
     rmSync(directory, { recursive: true, force: true });
   }
 }, 60_000);

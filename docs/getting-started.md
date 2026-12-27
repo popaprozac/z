@@ -7,8 +7,8 @@ versioned compiler distribution or package manager.
 ## Requirements
 
 - [Bun](https://bun.sh/) matching the repository's `packageManager` version as
-  closely as practical for development, tests, the editor server, and the
-  local bootstrap ceremony;
+  closely as practical for development, tests, and the local bootstrap
+  ceremony;
 - Clang on `PATH` for native C-family compilation;
 - macOS plus Xcode Command Line Tools for AppKit, Objective-C, and Swift probes.
 
@@ -510,55 +510,35 @@ Install the repository's development extension:
 ```
 
 Reload VS Code or Cursor, then open a `.zs` source or `.zd` declaration file.
-The extension provides TextMate highlighting immediately and starts the
-compiler-backed language server. Z source receives diagnostics, semantic
-highlighting, hover, completion, and definitions. Completion is contextual:
-selective imports suggest exported Z, standard-library, or native symbols;
-typed object construction suggests remaining fields as `field: value`; and
-enum payload destructuring suggests remaining field bindings. Value-struct
-declaration and `for...of` object patterns suggest fields while they are typed,
-then provide semantic highlighting, binding hover, and local completion. `.zd` files receive
-declaration-aware highlighting and diagnostics, plus header-backed completion
-for native functions, parameter names, and `deinit` targets. Hovering a native
-declaration, parameter, inferred `_` type, or `deinit` target shows the resolved
-Clang type or signature.
-Project `z.json` files receive schema-backed field and value completion,
-descriptions, required-field diagnostics, and primitive shape validation.
-Definitions include Z modules plus imported project, SDK, and generated native
-headers when the toolchain reports a concrete declaration location.
+The extension provides TextMate highlighting immediately. Everything else in
+those files comes from `z lsp`, the native compiler's language server, which
+the extension starts from the `z.compilerPath` setting, then `z` on `PATH`, then
+the repository's `.z-cache/bootstrap/z`, so build that one first with
+`bun run bootstrap`. Project `z.json` files receive schema-backed field and
+value completion, descriptions, required-field diagnostics, and primitive shape
+validation.
 
-Hover, definitions, diagnostics, and semantic highlighting come from `z lsp`, the native compiler's
-language server, which the extension starts from the `z.compilerPath` setting,
-then `z` on `PATH`, then the repository's `.z-cache/bootstrap/z`. `z lsp`
-checks the editor's unsaved text: once edits pause for 200 ms, it re-checks
-the open modules the edit reaches and reports each error on the file that
-has it, which may be an imported module. Hover shows a binding's checked type,
-or a declaration's signature with its attributes and the comment above it;
+`z lsp` checks the editor's unsaved text: once edits pause for 200 ms, it
+re-checks the open modules the edit reaches and reports each error on the file
+that has it, which may be an imported module. Hover shows a binding's checked
+type, or a declaration's signature with its attributes and the comment above it;
 definitions go to Z declarations in any module or package, and to `.zd`
 declarations of header imports. Both work in a file with errors, outside the
 statements and declarations that have one. Highlighting colors each name by
-what the check resolved it to, with Stage 0's token legend: types, classes,
-traits, enums and their members, functions, methods, fields, parameters,
-locals, type parameters, namespaces, and compiler attributes. A name the check
-did not resolve gets no token, so the TextMate grammar colors it. Before an
-edit's check finishes, and for names a check with errors leaves out, keywords
-and attributes are colored from the text and names keep their earlier colors
-outside the text edited since; each finished check refreshes them. The
-extension's completion still comes from Stage 0, so code that only the native
-compiler accepts can lose it. When `z lsp` cannot start, the extension says so once
-and Stage 0 answers everything: diagnostics then come from `z check` when a
-file opens or saves, or, without a native `z`, from the Stage 0 checker as you
-type. A `z check` can take several seconds: the status bar shows it while it
-runs, and a save during a check lets it finish, then checks the latest saved
-text once more. Saving unchanged text reuses the last result unless another
-file was saved since.
+what the check resolved it to: types, classes, traits, enums and their members,
+functions, methods, fields, parameters, locals, type parameters, namespaces, and
+compiler attributes. A name the check did not resolve gets no token, so the
+TextMate grammar colors it. Before an edit's check finishes, and for names a
+check with errors leaves out, keywords and attributes are colored from the text
+and names keep their earlier colors outside the text edited since; each finished
+check refreshes them.
 
-`z lsp` answers completion too, for any client that asks it: the members after
-a `.`, the names in scope, what an import can name, argument labels, the
-fields a struct literal or a pattern has yet to name, attributes after `@`,
-and, in a `.zd`, the header's own names and what each block takes. It leaves
-out names the file cannot use, such as another type's private fields. One
-answer holds at most 2,500 items, and typing more of a name asks again.
+Completion offers the members after a `.`, the names in scope, what an import
+can name, argument labels, the fields a struct literal or a pattern has yet to
+name, attributes after `@`, and, in a `.zd`, the header's own names and what
+each block takes. It leaves out names the file cannot use, such as another
+type's private fields. One answer holds at most 2,500 items, and typing more of
+a name asks again.
 
 A long check does not hold up an answer. When the last check took at most
 150 ms, `z lsp` checks the edited text before it answers; otherwise it answers
@@ -568,25 +548,16 @@ next pause. Hover and definitions wait for a full check only when the file
 itself changed since the last one. On Windows a check that has started runs to
 its end first.
 
-Stage 0's editor information is error-tolerant. A semantic diagnostic does not
-erase the rest of the document: Z keeps syntax-derived highlighting and local
-declaration hover available. A name whose kind needs analysis, such as a
-member, or a local name once parsing fails, gets no semantic token, so the
-TextMate grammar colors it. An unchanged document retains its last successful
-rich semantic information when one of its dependencies becomes invalid. The diagnostic remains authoritative; fallback editor information is
-never treated as proof that the program compiles.
+The extension restarts `z lsp` when the `z` it runs is rebuilt, and when
+`z lsp` ends by itself. After the fifth time in three minutes it reports the
+reason and stops, until that `z` changes or the window reloads. Its log is the
+"Z Language Server" output channel. Grammar or extension changes still require
+an editor reload.
 
-The extension watches `compiler/src` and restarts its language server after
-compiler changes. Grammar or extension-host changes still require an editor
-reload. Bun must be discoverable on the editor's `PATH`; the extension also
-checks the standard `~/.bun/bin/bun` installation and supports the `z.bunPath`
-setting.
-
-Another LSP client can start either server directly:
+Another LSP client can start the server directly:
 
 ```sh
-z lsp        # hover, definitions, completion, diagnostics, and semantic highlighting
-bun run lsp  # Stage 0
+z lsp
 ```
 
 ## Where to continue

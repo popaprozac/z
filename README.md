@@ -237,9 +237,8 @@ are ordinary top-level declarations and may live beside the source they cover.
 
 `bun run bootstrap` additionally produces `.z-cache/bootstrap/z`. That native
 toolchain runs its supported `check`, `test`, `emit`, `build`, and cached `run`
-paths without Bun on `PATH`; Bun remains the trusted local seed and powers the
-development language server until versioned native toolchain artifacts are
-distributed.
+paths without Bun on `PATH`, and its `z lsp` powers the editor; Bun remains the
+trusted local seed until versioned native toolchain artifacts are distributed.
 
 Install the development editor extension for VS Code and Cursor:
 
@@ -248,8 +247,9 @@ Install the development editor extension for VS Code and Cursor:
 ```
 
 Then reload the editor window and open a `.zs` source or `.zd` declaration file.
-The extension starts the Bun-based language server automatically and provides
-schema-backed completion and validation in project `z.json` files.
+The extension starts `z lsp`, from the `z` on `PATH` or the one
+`bun run bootstrap` built, and provides schema-backed completion and validation
+in project `z.json` files.
 
 Continue with [Getting started](docs/getting-started.md), then use the
 [examples guide](docs/examples.md) to explore the implemented language in small

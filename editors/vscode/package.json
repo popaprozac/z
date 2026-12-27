@@ -32,15 +32,10 @@
     "configuration": {
       "title": "Z Lang",
       "properties": {
-        "z.bunPath": {
-          "type": "string",
-          "default": "bun",
-          "description": "Path to the Bun executable that runs the Stage 0 language server, which completes and highlights Z (and hovers, goes to definitions, and reports diagnostics when `z lsp` cannot start)."
-        },
         "z.compilerPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the native z executable whose `z lsp` hovers, goes to definitions, and reports diagnostics. Empty uses `z` on PATH, then the repository's `.z-cache/bootstrap/z`."
+          "description": "Path to the z executable whose `z lsp` completes, hovers, goes to definitions, reports diagnostics, and colors names. Empty uses `z` on PATH, then the repository's `.z-cache/bootstrap/z`."
         }
       }
     },
