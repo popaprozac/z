@@ -6985,6 +6985,9 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-objc-block-threads.zs",
         "56000\nlabel 7\nonce 7\ncaller 3\nhere 13\nfree 3\nsent back\nreleased 6\nreleased 13\nreleased 3\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
+      // Objects a method returns as `id` or `id<Protocol>`, owned by an array.
+      ["tests/fixtures/native-objc-object-arrays.zs",
+        "released 1\nholds 4\nholds 2\nholds 3\ntook 3\nreleased 3\nleft 2\nreleased 2\nreleased 4\nkept 1\nreleased 5\ndone\n"],
       // `instanceof` narrows a local stored as a typed superclass, also for
       // the rest of a loop body after a negated check that continues or
       // breaks. Stage 0 emits the read uncast, which clang rejects.
