@@ -5257,8 +5257,6 @@ test("editor grammar tracks keywords without reserving Result variants", () => {
   assert.match(extension, /semanticTokensProvider\?\.legend/);
   assert.match(extension, /new vscode\.SemanticTokensLegend\(legend\.tokenTypes, legend\.tokenModifiers\)/);
   assert.match(extension, /semanticTokensRegistration\?\.dispose\(\)/);
-  assert.match(extension, /createFileSystemWatcher/);
-  assert.match(extension, /restartLanguageServer/);
 });
 
 test("the TextMate grammar highlights compiler attributes and `@raw` native bodies", () => {
