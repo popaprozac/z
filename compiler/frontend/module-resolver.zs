@@ -9700,21 +9700,21 @@ function inferSignatureCallType(
   // So does one given to a C function that calls it during the call, or whose
   // contract says `thread caller`: it runs and is released on this thread.
   if (
-    callerExecutor.byteLength > 0
-    && targetModuleIndex < modules.length
+    targetModuleIndex < modules.length
     && targetSymbolIndex < modules[targetModuleIndex].symbols.length
     && modules[targetModuleIndex].symbols[targetSymbolIndex].foreignHeader.byteLength > 0
   ) {
     for (const argument of modules[targetModuleIndex].symbols[targetSymbolIndex].foreignArguments) {
       if (argument.source >= argumentNodes.length || argument.source >= signature.parameterModes.length) continue;
+      const closure = view tree.nodes[argumentNodes[argument.source]];
+      if (closure.kind != ExpressionKind.closureExpression) continue;
       const staysHere = argument.kind == "callbackAdapter"
         ? argument.thread == "caller"
         : argument.kind == "callbackDirect" && signature.parameterModes[argument.source] == "in";
-      if (staysHere && tree.nodes[argumentNodes[argument.source]].kind == ExpressionKind.closureExpression) {
-        addValueBinding(inout bindings,
-          `__z_native_inherited_callback_executor_${tree.nodes[argumentNodes[argument.source]].offset}`,
-          callerExecutor);
+      if (staysHere && callerExecutor.byteLength > 0) {
+        addValueBinding(inout bindings, `__z_native_inherited_callback_executor_${closure.offset}`, callerExecutor);
       }
+      if (argument.calledOnce) addValueBinding(inout bindings, `__z_native_called_once_${closure.offset}`, "true");
     }
   }
   // And one that a COM call wraps in an object, which only this thread may use.
@@ -14528,13 +14528,17 @@ function inferExpressionNodeKind(
         closureBindings,
         captureModeName
       );
-      if (objectiveCCallbackExecutor.byteLength > 0 && mode != "in") {
-        const blockThreads = valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`);
-        if (blockThreads == "any") {
+      if (mode != "in") {
+        // One call can't overlap itself: a worker's body, or a callback C or
+        // Objective-C promises to call one time.
+        const calledOnce = runsOnce
+          || valueBindingType(bindings, `__z_native_called_once_${node.offset}`) == "true"
+          || valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`) == "once";
+        if (closureSignature.threadContract == "thread.any" && !calledOnce) {
           throw resolutionError(
             ModuleResolveErrorKind.typeMismatch,
             module.path,
-            `this block changes "${capture}", but several threads may call it at once; keep the value in a Mutex`,
+            `this closure changes "${capture}", but several threads may call it at once; keep the value in a Mutex`,
             node.line,
             node.column
           );

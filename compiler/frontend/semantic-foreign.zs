@@ -905,6 +905,7 @@ function foreignArgumentPlan(
     let mode = parameter.abiMode.copyBytes(0, parameter.abiMode.byteLength);
     let thread = "";
     let adapter = "";
+    let calledOnce = false;
     if (parameter.abiMode == "callback") {
       kind = "callbackAdapter";
       value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
@@ -914,6 +915,7 @@ function foreignArgumentPlan(
           mode = callback.lifetime.copyBytes(0, callback.lifetime.byteLength);
           thread = callback.thread.copyBytes(0, callback.thread.byteLength);
           adapter = callback.adapter.copyBytes(0, callback.adapter.byteLength);
+          calledOnce = callback.cardinality == "once";
           break;
         }
       }
@@ -928,6 +930,7 @@ function foreignArgumentPlan(
       mode,
       thread,
       adapter,
+      calledOnce,
       literal: parameter.literal.copyBytes(0, parameter.literal.byteLength),
       cxxType: copy parameter.cxxType,
     }));

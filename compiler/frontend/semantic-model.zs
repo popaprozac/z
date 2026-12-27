@@ -569,6 +569,8 @@ export struct ModuleForeignArgument {
   thread: String;
   // A C callback adapter's native signature (NativeForeignCallbackContract).
   adapter: String = "";
+  // C calls this callback exactly one time.
+  calledOnce: boolean = false;
   // The string argument that chooses this declaration of the function.
   literal: String = "";
   // The C++ integer type the call gives this argument, when it must say so.
