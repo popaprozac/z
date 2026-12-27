@@ -223,6 +223,30 @@ export function reportUnresolved(error: ModuleResolveError, inout report: ErrorR
   if (!error.dependent) report.errors.push(error);
 }
 
+// A local, parameter, or `this` in scope, its type empty when unknown.
+export struct CompletionName {
+  name: String;
+  typeName: String;
+  mutableBinding: boolean;
+}
+
+// What the type check knows where an editor asks to complete a name: `marker`
+// stands there in the source it checks.
+export struct CompletionProbe {
+  marker: String = "";
+  offset: usize = 0;
+  reached: boolean = false;
+  names: Array<CompletionName> = Array<CompletionName>();
+  // Before the marker's dot, if it has one: the value's type, and the name
+  // written there, which may be a type's or a namespace's.
+  member: boolean = false;
+  optionalAccess: boolean = false;
+  receiverType: String = "";
+  receiverName: String = "";
+  // What bounds the type when it is a type parameter.
+  receiverTraits: Array<String> = Array<String>();
+}
+
 export struct ModuleSemanticEvidence {
   callResolutions: Array<ModuleCallResolution>;
   // Derived lookup state; callResolutions remains the protocol truth.
@@ -298,6 +322,8 @@ export struct ModuleSemanticEvidence {
   // body is checked.
   loopExits: Array<NativeLoopExit> = Array<NativeLoopExit>();
   report: ErrorReport = ErrorReport({});
+  // Set only to answer an editor's completion request.
+  completion: CompletionProbe = CompletionProbe({});
 }
 
 // Source-owned native classes are not Z ARC aggregates or protocol adapters.

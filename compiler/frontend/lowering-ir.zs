@@ -5,6 +5,7 @@
 // construction is no longer a call-shaped syntax node. Cleanup plans will join
 // this representation when ownership-bearing aggregates land.
 
+import { checkInterrupted } from "./check-interrupt.zs";
 import {
   nameOverloadDeclarations,
   overloadMemberName,
@@ -36623,6 +36624,7 @@ function lowerFunction(
   receiverKind: LoweredTypeKind,
   receiverSourceMode: ReceiverMode
 ): LoweredFunction throws String {
+  if (checkInterrupted()) throw "interrupted";
   let delayCount: usize = 0;
   let lastDelayPosition: usize = 0;
   let hasMainDelayIf = false;

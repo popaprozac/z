@@ -16,6 +16,7 @@ import {
   TypeParameter,
   TypeReference,
 } from "./parser.zs";
+import { checkInterrupted } from "./check-interrupt.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
@@ -5445,6 +5446,7 @@ function validateNormalizedNativeFunction(
   in ownerTypeParameters: Array<String>,
   mainAffine: boolean
 ): void throws ModuleResolveError {
+  if (checkInterrupted()) throw loweringBoundary(path, "", "interrupted", 1, 1, 1);
   const threadNames = mainPlacementThreadNames(program);
   const nestedTask = nestedClosureMainTask(declaration.body, threadNames);
   if (nestedTask < declaration.body.nodes.length) {

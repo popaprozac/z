@@ -7936,6 +7936,22 @@ test("validates generated dispatch and foreign declaration streams through the s
     assert.equal(inspection.status, 1, facts);
     assert.match(inspection.stderr, message);
   }
+  // A contract being typed ends inside whichever block is open.
+  for (const open of [
+    "", "  export type A {", "  export type A { thread {", "  export function f(a: _ {",
+    "  export function f(a: _): _ {", "  export function f(a: _): void throws _ {",
+    "  export function f(a: _): _ { callback a {", "  export function f(a: _): _ { async a(b) {",
+  ]) {
+    const contract = resolve(directory, "unfinished.zd");
+    writeFileSync(contract, `declare module "foreign-functions-only.h" {\n${open}\n`);
+    const inspection = spawnSync(
+      driver,
+      ["foreign-contract-inspect", foreignAdapterStream, "foreign-functions-only.h", contract],
+      { encoding: "utf8" },
+    );
+    assert.equal(inspection.status, 1, `${open}: ${inspection.signal}`);
+    assert.match(inspection.stderr, /unfinished\.zd:3:1: error\[Z0801\]: /, open);
+  }
 }, 300_000);
 
 test("lowers native callback contexts through the standalone native driver", () => {
@@ -12423,6 +12439,10 @@ test("hops from a worker spawned inside a closure scheduled on thread.main nativ
     assert.ok(check.stderr.includes(`${program}:32:${column}: error[Z0710]: TaskScope.schedule currently requires thread.main`),
       `${to}: ${check.stderr}`);
   }
+  writeFileSync(program, source.replace(`${scheduled}async move ()`, `${scheduled}async move (extra)`));
+  const extra = spawnSync(driver, ["check", program], { encoding: "utf8" });
+  assert.equal(extra.status, 1, extra.stderr);
+  assert.ok(extra.stderr.includes("expected 0 closure parameter(s), found 1"), extra.stderr);
   writeFileSync(program, source.replace("import { thread }", "import { thread as threads }").replaceAll("thread.", "threads."));
   const aliased = spawnSync(driver, ["check", program], { encoding: "utf8" });
   assert.equal(aliased.status, 0, aliased.stderr);
@@ -15906,7 +15926,10 @@ test("hovers and goes to annotated locals and parameters through z lsp", async (
     "",
     "function shifted(): usize {",
     "  const shift = (by: usize): usize => by + 1;",
-    "  return shift(2);",
+    "  let sum = shift(2);",
+    '  const word = "é";',
+    "  sum = sum + word.byteLength;",
+    "  return sum;",
     "}",
     "",
   ].join("\n");
@@ -15933,6 +15956,8 @@ test("hovers and goes to annotated locals and parameters through z lsp", async (
     assert.equal(await hoverAt("start", 1), "```z\nstart: usize\n```");
     assert.equal(await hoverAt("start", 2), "```z\nstart: usize\n```");
     assert.equal(await hoverAt("by +", 1), "```z\nby: usize\n```");
+    // A character of several bytes just before the name.
+    assert.equal(await hoverAt("sum =", 2), "```z\nlet sum: usize\n```");
     const definitionAt = async (needle: string) => (await server.request("textDocument/definition", {
       textDocument: { uri }, position: lspPosition(main, needle, 1),
     })).result?.range.start;
@@ -16207,6 +16232,152 @@ test("colors names from the native check through z lsp", async () => {
     assert.equal(classOf(kept, "mode", 2), "parameter/0");
     assert.equal(classOf(kept, "local", 3), "variable/2");
     assert.equal(kept.length, colored.length - 1);
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("completes names, members, imports, and contracts through z lsp", async () => {
+  const { directory, driver } = standaloneDriver();
+  rmSync(resolve(directory, "language-server-completion"), { recursive: true, force: true });
+  mkdirSync(resolve(directory, "language-server-completion"), { recursive: true });
+  const project = realpathSync(resolve(directory, "language-server-completion"));
+  for (const name of ["value-resource.h", "value-resource.h.zd"]) {
+    copyFileSync(resolve(projectRoot, "tests/fixtures", name), resolve(project, name));
+  }
+  writeFileSync(resolve(project, "shapes.zs"), [
+    "// A place.",
+    "export struct Point { value: i32; other: i32; private hidden: i32 = 0; }",
+    "export class Counter {",
+    "  private count: i32;",
+    "  constructor() { this.count = 0; }",
+    "  static function shared(): Counter { return new Counter(); }",
+    "  function add(inout this, amount: i32): void { this.count = this.count + amount; }",
+    "}",
+    "export enum Shape { empty, circle i32 }",
+    "export trait Named { function name(): String; }",
+    "function unexported(): void {}",
+    "",
+  ].join("\n"));
+  const mainPath = resolve(project, "main.zs");
+  const contractPath = resolve(project, "value-resource.h.zd");
+  writeFileSync(mainPath, "function main(): i32 { return 0; }\n");
+  const server = startLanguageServer(driver);
+  // The items at `|` in `text`, which replaces the document.
+  const complete = async (path: string, text: string): Promise<any[]> => {
+    const at = text.indexOf("|");
+    const source = text.slice(0, at) + text.slice(at + 1);
+    const uri = `file://${path}`;
+    server.notify("textDocument/didChange", { textDocument: { uri, version: 2 }, contentChanges: [{ text: source }] });
+    const answer = await server.request("textDocument/completion", {
+      textDocument: { uri }, position: lspPosition(text, "|"),
+    });
+    assert.equal(answer.result?.isIncomplete, true, JSON.stringify(answer));
+    return answer.result.items;
+  };
+  const labels = async (text: string) => (await complete(mainPath, text)).map((item) => item.label);
+  const contractLabels = async (text: string) => (await complete(contractPath, text)).map((item) => item.label);
+  const inMain = (body: string, imports = 'import { Counter, Named, Point, Shape } from "./shapes.zs";') =>
+    `${imports}\nfunction main(): i32 {\n  let point = Point({ value: 1, other: 2 });\n  let counter = new Counter();\n  ${body}\n  return 0;\n}\n`;
+  try {
+    const initialized = await server.request("initialize", { processId: null, capabilities: {} });
+    assert.ok(initialized.result.capabilities.completionProvider.triggerCharacters.includes("."));
+    for (const path of [mainPath, contractPath]) {
+      server.notify("textDocument/didOpen", {
+        textDocument: { uri: `file://${path}`, languageId: "z", version: 1, text: readFileSync(path, "utf8") },
+      });
+    }
+
+    // Members, which leave out what this module cannot name.
+    const members = await complete(mainPath, inMain("point.|"));
+    assert.deepEqual(members.map((item) => [item.label, item.detail]), [["value", "value: i32"], ["other", "other: i32"]]);
+    assert.deepEqual(await labels(inMain("point.| = 3;")), ["value", "other"]);
+    assert.deepEqual(await labels(inMain("if (point.ot|) {")), ["other"]);
+    assert.deepEqual(await labels(inMain("counter.|")), ["add"]);
+    assert.deepEqual(await labels(inMain("Counter.|")), ["shared"]);
+    assert.deepEqual(await labels(inMain("const shape = Shape.|;")), ["empty", "circle"]);
+    const text = await labels(inMain('const text = "a"; text.|;'));
+    assert.ok(text.includes("byteLength") && text.includes("startsWith"), text.join(", "));
+    const bounded = 'import { Named } from "./shapes.zs";\nfunction show<T: Named>(in value: T): void { value.|; }\n';
+    assert.deepEqual(await labels(bounded), ["name"]);
+    // Nothing stands before the brace, and a string is no type's name.
+    assert.ok(Array.isArray(await labels("{|")));
+    assert.deepEqual(await labels('const size = "é".byteL.|;\n'), []);
+
+    // Names: what is in scope before the cursor, then imports and keywords.
+    const names = await labels(inMain("const after = |; const later = 1;"));
+    for (const name of ["point", "counter", "Point", "Shape", "main", "return"]) assert.ok(names.includes(name), name);
+    assert.ok(!names.includes("later"), names.join(", "));
+    assert.deepEqual((await labels(inMain("cou|"))).filter((name) => name.startsWith("cou")), ["counter"]);
+
+    // Fields a literal or a pattern still needs, and argument labels.
+    assert.deepEqual(await labels(inMain("point = Point({ value: 1, | });")), ["other"]);
+    assert.deepEqual(await labels(inMain("const { other, | } = point;")), ["value"]);
+
+    // Imports, from a project module and a standard one.
+    assert.deepEqual((await labels('import { Point, | } from "./shapes.zs";\nfunction main(): i32 { return 0; }\n')).sort(),
+      ["Counter", "Named", "Shape"]);
+    assert.ok((await labels('import { | } from "std/collections";\nfunction main(): i32 { return 0; }\n')).includes("Map"));
+    assert.ok((await labels("@th|\nfunction main(): i32 { return 0; }\n")).some((label) => label.startsWith("thread")));
+
+    // Nothing is offered in text or in a comment.
+    assert.deepEqual(await labels(inMain('const text = "point.|";')), []);
+    assert.deepEqual(await labels(inMain("// point.|")), []);
+
+    // A contract: the header's own names, and what each block takes.
+    const contract = (body: string) => `declare module "value-resource.h" {\n${body}\n}\n`;
+    assert.deepEqual(await contractLabels(contract("  export type ZImage;\n  export type Z|")), ["ZTexture", "ZTexture2D", "ZTextureCubemap"]);
+    const functions = await contractLabels(contract("  export function z_image_drop(move image: _): _;\n  export function z_image_|"));
+    assert.ok(functions.includes("z_image_make") && !functions.includes("z_image_drop"), functions.join(", "));
+    const releases = await contractLabels(contract("  export type ZImage {\n    move;\n    deinit z_image_|\n  }"));
+    assert.ok(releases.includes("z_image_drop"), releases.join(", "));
+    assert.deepEqual(await contractLabels(contract("  export function z_image_width(in |: _): _;")), ["image"]);
+    assert.deepEqual(await contractLabels(contract("  export function z_image_make(width: _): _ {\n    ow|\n  }")), ["owned"]);
+    assert.deepEqual(await contractLabels(contract("  export type ZImage {\n    de|\n  }")), ["deinit"]);
+
+    await server.request("shutdown", null);
+    server.notify("exit", null);
+    assert.equal(await server.exited, 0, server.stderr());
+  } finally {
+    server.kill();
+  }
+}, 300_000);
+
+test("answers completion while a long check runs through z lsp", async () => {
+  // The server on Windows cannot see input that arrives during a check.
+  if (process.platform === "win32") return;
+  const { directory, driver } = standaloneDriver();
+  const path = resolve(realpathSync(directory), "language-server-long-check.zs");
+  const steps = Array.from({ length: 7000 }, (_, index) =>
+    `function step${index}(value: i32): i32 { const next = value + ${index}; const twice = next * 2; return twice - value; }`);
+  const program = (line: string) => [...steps, "function main(): i32 {", "  const total = step0(1);", line, "  return total;", "}", ""].join("\n");
+  const text = program("");
+  writeFileSync(path, text);
+  const uri = `file://${path}`;
+  const server = startLanguageServer(driver);
+  try {
+    await server.request("initialize", { processId: null, capabilities: {} });
+    server.notify("textDocument/didOpen", { textDocument: { uri, languageId: "z", version: 1, text } });
+    assert.deepEqual(await server.diagnosticsFor(uri), []);
+    const edited = program("  tot");
+    server.notify("textDocument/didChange", { textDocument: { uri, version: 2 }, contentChanges: [{ text: edited }] });
+    let checked = false;
+    const diagnostics = server.diagnosticsFor(uri).then((published) => {
+      checked = true;
+      return published;
+    });
+    // The pause that starts the check, and the start of the check.
+    await new Promise((done) => setTimeout(done, 400));
+    const answer = await server.request("textDocument/completion", {
+      textDocument: { uri }, position: lspPosition(edited, "  tot\n", 1, 5),
+    });
+    assert.equal(checked, false, "the check finished before the answer");
+    assert.deepEqual(answer.result.items.map((item: any) => [item.label, item.detail]), [["total", "const total: i32"]]);
+    // The stopped check starts over.
+    assert.equal((await diagnostics)[0].message, "expected `;`, found return");
     await server.request("shutdown", null);
     server.notify("exit", null);
     assert.equal(await server.exited, 0, server.stderr());

@@ -1,4 +1,5 @@
 import { dependentDeclarations, hasFailedName, leaveOut, placeOfError } from "./failed-declarations.zs";
+import { checkInterrupted } from "./check-interrupt.zs";
 import { TextBuffer } from "std/text";
 import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { validateWrappingShiftCount } from "./semantic-numeric-constants.zs";
@@ -259,6 +260,7 @@ import {
   methodCallableSignature,
   objectiveCClassPropertyShape,
   rebaseModuleFunctionSignature,
+  typeParameterConstraintTraits,
   typeExpressionName,
 } from "./semantic-member-lookups.zs";
 import {
@@ -354,6 +356,8 @@ import {
   typeContainsMoveOnlyNative,
 } from "./semantic-type-ownership.zs";
 import {
+  CompletionName,
+  CompletionProbe,
   DeclarationFailure,
   ErrorReport,
   ModuleCallResolution,
@@ -412,6 +416,7 @@ import {
   TypeParameter,
   TypeReference,
   Visibility,
+  Program,
 } from "./parser.zs";
 
 function resolutionError(
@@ -11328,6 +11333,62 @@ function hopArgumentCrosses(in modules: Array<ResolvedModule>, moduleIndex: usiz
   return !typeHoldsThreadBoundStorage(modules, moduleIndex, actual, visiting);
 }
 
+// The node the completion marker names in the call, member, or name at
+// `index`, or the node count.
+function markedNode(in tree: ExpressionTree, index: usize, in marker: String): usize {
+  let at = index;
+  while (at < tree.nodes.length) {
+    const kind = tree.nodes[at].kind;
+    const named = kind == ExpressionKind.memberExpression || kind == ExpressionKind.identifierExpression
+      || kind == ExpressionKind.argumentBindingExpression;
+    if (named && identifierLookupName(tree.nodes[at].value) == marker) return at;
+    if (kind != ExpressionKind.memberExpression && kind != ExpressionKind.callExpression) return tree.nodes.length;
+    if (tree.nodes[at].children.length == 0) return tree.nodes.length;
+    at = tree.nodes[at].children[0];
+  }
+  return tree.nodes.length;
+}
+
+// Records what is known at the completion marker, the node at `index`. An
+// expression may be checked more than once; what a later check does not know
+// keeps what an earlier one did.
+function recordCompletion(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  evidence.completion.reached = true;
+  let names = Array<CompletionName>();
+  for (const binding of bindings) {
+    if (stringStartsWith(binding.name, "__z_")) continue;
+    names.push(CompletionName({
+      name: copy binding.name,
+      typeName: copy binding.typeName,
+      mutableBinding: binding.mutableBinding,
+    }));
+  }
+  evidence.completion.names = names;
+  if (tree.nodes[index].kind != ExpressionKind.memberExpression) return;
+  const receiver = tree.nodes[index].children[0];
+  const receiverName = typeExpressionName(tree, receiver);
+  evidence.completion.member = true;
+  evidence.completion.optionalAccess = tree.nodes[index].optionalAccess;
+  evidence.completion.receiverName = copy receiverName;
+  // One that moved, or is not set yet, still has its declared type.
+  const receiverLookup = identifierLookupName(receiverName);
+  const declared = valueBindingType(bindings, receiverLookup);
+  if (declared.byteLength > 0) evidence.completion.receiverType = declared;
+  const typeName = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, receiver,
+    inout bindings, inout evidence);
+  if (typeName.byteLength > 0) evidence.completion.receiverType = typeName;
+  evidence.completion.receiverTraits = typeParameterConstraintTraits(bindings, evidence.completion.receiverType);
+}
+
 function inferExpressionNodeKind(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -11343,6 +11404,13 @@ function inferExpressionNodeKind(
   const value = view node.value;
   const valueLength = value.byteLength;
   const children = view node.children;
+  if (evidence.completion.marker.byteLength > 0) {
+    const marked = markedNode(tree, index, evidence.completion.marker);
+    if (marked < tree.nodes.length) {
+      try recordCompletion(module, modules, moduleIndex, arena, tree, marked, inout bindings, inout evidence);
+      return "";
+    }
+  }
   if (kind == ExpressionKind.numberExpression) return numberLiteralType(value);
   if (kind == ExpressionKind.stringExpression) return "String";
   // A left-off argument added after checking; a generic body met again for
@@ -16556,19 +16624,9 @@ function inferExpressionNodeKind(
             // and an async one as a child frame.
             const asyncOperation = tree.nodes[closureIndex].labels.length > 3
               && tree.nodes[closureIndex].labels[3] == "async";
-            const parameterModes = Array<String>();
-            const parameterTypes = Array<String>();
-            const contextualType = nativeClosureFunctionType(
-              tree,
-              closureIndex,
-              parameterModes,
-              parameterTypes,
-              "void",
-              "",
-              "",
-              asyncOperation,
-              false
-            );
+            const contextualType = asyncOperation
+              ? "__z_native_function:async () => void"
+              : "__z_native_function:() => void";
             let taskScopeBindings = copyValueBindings(bindings);
             addValueBinding(
               inout taskScopeBindings,
@@ -21129,6 +21187,8 @@ function inferStatementSequence(
   while (position < indices.length) {
     releaseUnusedViewBindings(arena, indices, position, 0, inout bindings);
     const index = indices[position];
+    // A completion needs nothing after the statement it is in.
+    if (evidence.completion.marker.byteLength > 0 && arena.nodes[index].offset > evidence.completion.offset) return true;
     // A view this sequence uses after the statement stays live through it,
     // including inside the blocks it nests, whose own sequences see only
     // their statements.
@@ -22266,6 +22326,7 @@ function checkFunction(
   in memberName: String,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
+  if (checkInterrupted()) return;
   try requireOptimizationMarkRules(module, declaration, ownerType.byteLength > 0);
   const firstCall = evidence.callResolutions.length;
   const firstFailure = evidence.report.failures;
@@ -22406,6 +22467,113 @@ function validateExpressionTypesAndLocals(
   }
 }
 
+// Where the function, method, constructor, deinit, field, or test that holds
+// `offset` starts.
+function enclosingDeclarationStart(in program: Program, offset: usize): usize {
+  let start: usize = 0;
+  for (const declaration of program.functions) {
+    if (declaration.offset <= offset && declaration.offset > start) start = declaration.offset;
+  }
+  for (const aggregate of program.aggregates) {
+    for (const field of aggregate.fields) {
+      if (field.offset <= offset && field.offset > start) start = field.offset;
+    }
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset <= offset && initializer.offset > start) start = initializer.offset;
+    }
+    for (const method of aggregate.methods) {
+      if (method.offset <= offset && method.offset > start) start = method.offset;
+    }
+    match (in aggregate.deinitializer) {
+      some(deinitializer) => {
+        if (deinitializer.offset <= offset && deinitializer.offset > start) start = deinitializer.offset;
+      }
+      none => {}
+    }
+  }
+  return start;
+}
+
+function inferDeclarationAt(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  start: usize,
+  inout evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const noTypeParameters = Array<TypeParameter>();
+  const noInstance = Array<NativeValueBinding>();
+  for (const declaration of module.program.functions) {
+    if (declaration.offset != start) continue;
+    const defaults = attempt inferParameterDefaults(module, modules, moduleIndex, declaration, "", noTypeParameters,
+      inout evidence);
+    try reportOutcome(defaults, inout evidence);
+    try inferFunctionExpressions(module, modules, moduleIndex, declaration, "", "", noTypeParameters, noInstance,
+      inout evidence);
+    return;
+  }
+  for (const aggregate of module.program.aggregates) {
+    const affinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
+    for (const field of aggregate.fields) {
+      if (field.offset != start) continue;
+      try inferFieldDefault(module, modules, moduleIndex, affinity, aggregate.typeParameters, field, inout evidence);
+      return;
+    }
+    const base = nativeObjCSubclassBase(modules, moduleIndex, aggregate.name);
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset != start) continue;
+      if (base.byteLength > 0) {
+        try inferNativeObjCSubclassBodies(module, modules, moduleIndex, aggregate, aggregate.name, noInstance,
+          inout evidence);
+      } else {
+        try inferAggregateConstructor(module, modules, moduleIndex, aggregate, initializer, aggregate.name,
+          aggregate.typeParameters, noInstance, inout evidence);
+      }
+      return;
+    }
+    for (const method of aggregate.methods) {
+      if (method.offset != start) continue;
+      const defaults = attempt inferParameterDefaults(module, modules, moduleIndex, method, aggregate.executorAffinity,
+        aggregate.typeParameters, inout evidence);
+      try reportOutcome(defaults, inout evidence);
+      try inferFunctionExpressions(module, modules, moduleIndex, method, aggregate.name, aggregate.executorAffinity,
+        aggregate.typeParameters, noInstance, inout evidence);
+      return;
+    }
+    match (in aggregate.deinitializer) {
+      some(deinitializer) => {
+        if (deinitializer.offset == start) {
+          try inferAggregateDeinit(module, modules, moduleIndex, aggregate, deinitializer, aggregate.name,
+            aggregate.typeParameters, noInstance, inout evidence);
+        }
+      }
+      none => {}
+    }
+  }
+}
+
+// What the type check knows at `marker`, which stands at `offset` in `module`.
+// The module's text may be newer than `modules`, the last check of its
+// project; only the declaration holding the marker is checked.
+export function completionAt(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in marker: String,
+  offset: usize
+): CompletionProbe {
+  let evidence = emptySemanticEvidence();
+  evidence.report.collects = true;
+  evidence.completion.marker = copy marker;
+  evidence.completion.offset = offset;
+  const start = enclosingDeclarationStart(module.program, offset);
+  match (attempt inferDeclarationAt(module, modules, moduleIndex, start, inout evidence)) {
+    success => {}
+    failure(_) => {}
+  }
+  return copy evidence.completion;
+}
+
 // Uses the ordinary expression/call/loan checker, but never the ordinary Z
 // record constructor path. The returned facts remain behind the native
 // subclass execution gate until availability and lowering are complete.
@@ -22463,6 +22631,7 @@ function inferNativeObjCSubclassBodies(
     const alias = localClassAliasIdentity(initializer.offset);
     setValueBindingClassAlias(inout bindings, "this", alias);
     setValueBindingClassAlias(inout bindings, "super", alias);
+    if (initializer.body.roots.length == 0) continue;
     const first = view initializer.body.nodes[initializer.body.roots[0]];
     match (in first.expression) {
       some(expression) => match (in expression.tree) {
@@ -23128,6 +23297,7 @@ function checkDeclarations(
   if (!round.failed) {
     index = 0;
     while (index < parsed.length) {
+      if (checkInterrupted()) throw resolutionError(ModuleResolveErrorKind.typeMismatch, "", "interrupted", 1, 1);
       let report = copy reports[index];
       const failures = moduleTypeFailures(parsed[index], modules, index, inout report);
       try validateModuleNames(parsed[index], modules[index].symbols, inout report);
@@ -23236,6 +23406,8 @@ function checkBodies(
     modules[index].semanticEvidence = evidence;
     index = index + 1;
   }
+  // Its evidence is not whole: an error keeps every later step from reading it.
+  if (checkInterrupted()) errors.push(resolutionError(ModuleResolveErrorKind.typeMismatch, "", "interrupted", 1, 1));
   const dependencyOrder = match (attempt resolveModuleOrder(parsed, modules, entry)) {
     success(order) => order;
     failure(error) => {

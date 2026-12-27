@@ -4,6 +4,7 @@ import { Map, Set } from "std/collections";
 import { TextBuffer } from "std/text";
 import {
   decodeRawForeignDeclarations,
+  RawForeignModuleDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
 import {
   ContractPlace,
@@ -55,6 +56,13 @@ export struct CachedContract {
   contract: NativeForeignModuleContract;
 }
 
+// What a header itself declares, under the identity and stamp it was read with.
+export struct CachedHeader {
+  identity: String;
+  stamp: String;
+  declarations: RawForeignModuleDeclarations;
+}
+
 // A module's parse and the input it was parsed from.
 export struct CachedParse {
   input: ModuleSource;
@@ -82,6 +90,8 @@ export struct SourceCache {
   sdkDirectory: String = "";
   headerProject: String = "";
   unsharedEntries: Set<String> = Set<String>();
+  // The header of the contract being completed.
+  header: Option<CachedHeader> = Option<CachedHeader>.none;
 }
 
 export function setOverlay(inout cache: SourceCache, in path: String, in text: String): void {
@@ -1511,6 +1521,54 @@ export function loadForeignModuleContract(
     `the contract for "${header}" was removed each time it was about to be read`,
     moduleSource
   );
+}
+
+// Keeps in `cache.header` what the header of the contract at `contractPath`
+// declares, whatever the contract says: it is read as an import beside the
+// contract with none.
+export function keepHeader(
+  in contractPath: String,
+  in header: String,
+  in config: NativeProjectConfig,
+  inout cache: SourceCache
+): void throws String {
+  const moduleName = "header";
+  const identity = cacheIdentity(contractPath, header, "", "", config);
+  const artifactPath = normalizedModulePath(`${config.directory}/.z-cache/foreign/${identity}.zfdcl`);
+  const compilerPath = compilerProgram();
+  forgetStamps(inout cache);
+  let stamp = dependencyStamp(inout cache, artifactPath, moduleName, compilerPath, "", "");
+  match (in cache.header) {
+    some(kept) => if (kept.identity == identity && stamp.byteLength > 0 && kept.stamp == stamp) return;
+    none => {}
+  }
+  cache.header = Option<CachedHeader>.none;
+  if (!artifactIsCurrent(artifactPath, stamp)) {
+    let resolvedHeader = resolvedForeignHeader(contractPath, header, config);
+    if (!fs.exists(resolvedHeader)) resolvedHeader = "";
+    const language = headerLanguage(header, resolvedHeader, inout cache.sdkDirectory);
+    const marker = `${artifactPath}.started`;
+    const started = filesystemTime(marker);
+    const contracts = inferredForeignContracts(header);
+    const read = attempt readHeader(language, compilerPath, contractPath, "", moduleName, header, resolvedHeader,
+      1, 1, config, contracts, "", "", "", artifactPath);
+    compilerRemoveFile(marker);
+    match (read) {
+      success => {}
+      failure(message) => throw message;
+    }
+    stamp = started.byteLength > 0
+      ? dependencyStamp(inout cache, artifactPath, moduleName, compilerPath, "", started)
+      : "";
+    // Unwritten, it only means the header is read again next time.
+    match (attempt writeStamp(artifactPath, stamp)) {
+      success => {}
+      failure(_) => {}
+    }
+  }
+  const source = try fs.readText(artifactPath);
+  const declarations = try decodeRawForeignDeclarations(source);
+  cache.header = Option.some(CachedHeader({ identity, stamp, declarations }));
 }
 
 // The import's contract, or none when its artifact was removed or replaced
