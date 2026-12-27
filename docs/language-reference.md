@@ -4968,6 +4968,8 @@ operating system rejects creation. `fs.realPath(path)` returns an owned
 canonical absolute path, resolving relative components and filesystem links,
 or throws a typed `String` OS failure. Returned paths and text contents must be
 valid UTF-8; `readBytes` deliberately accepts arbitrary file bytes.
+Both reads go on until the file ends, whatever size the system reports, so a
+pipe or a file under Linux's `/proc` is read whole.
 `fs.lock(path)` blocks the current OS thread until it owns an exclusive
 interprocess lock associated with that file. Its move-only `fs.Lock` result
 releases the operating-system lock deterministically on scope exit, including

@@ -3597,6 +3597,39 @@ test("replaces files that are open elsewhere natively", () => {
   ].join("\n"));
 }, 300_000);
 
+test("reads a file until it ends, whatever size the system reports", () => {
+  const { directory, driver } = standaloneDriver();
+  const work = realpathSync(mkdtempSync(resolve(directory, "fs-read-")));
+  const program = resolve(work, "fixture");
+  const built = spawnSync(driver, ["build", resolve(projectRoot, "tests/fixtures/native-fs-read-to-end.zs"), program], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const read = (command: string, args: string[]) => {
+    const run = spawnSync(command, args, { cwd: work, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  };
+  for (const size of [0, 1, 4095, 4096, 4097, 100_000]) {
+    writeFileSync(resolve(work, "file"), "a".repeat(size));
+    assert.equal(read(program, ["text", "file", "bytes", "file"]), `text ${size}\nbytes ${size}\n`);
+  }
+  assert.match(read(program, ["text", "missing", "bytes", "missing"]), /^text failed: .+\nbytes failed: .+\n$/);
+  if (process.platform === "win32") return;
+  // A directory opens and has a size, but it can't be read.
+  assert.match(read(program, ["text", ".", "bytes", "."]), /^text failed: .+\nbytes failed: .+\n$/);
+  // A pipe has no size, and gives its bytes a part at a time.
+  for (const kind of ["text", "bytes"]) {
+    const pipe = `head -c 100000 /dev/zero | tr '\\0' a | "$0" ${kind} /dev/stdin`;
+    assert.equal(read("sh", ["-c", pipe, program]), `${kind} 100000\n`);
+  }
+  if (process.platform !== "linux") return;
+  // Linux reports 0 for every file under /proc.
+  const size = Buffer.byteLength(readFileSync("/proc/version"));
+  assert.ok(size > 0);
+  assert.equal(read(program, ["text", "/proc/version", "bytes", "/proc/version"]), `text ${size}\nbytes ${size}\n`);
+}, 300_000);
+
 test("lists and deletes files and directories natively", () => {
   const { directory, driver } = standaloneDriver();
   const strict = ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror"];
