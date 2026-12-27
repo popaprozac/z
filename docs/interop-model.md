@@ -606,15 +606,15 @@ Native pointer identity and ownership remain compiler facts behind the readable
 type name.
 
 The enclosing `declare module "vendor.h"` already establishes the native
-authoring scope. No import is needed inside the `.zd` file to complete
-`vendor_close`; imports are reserved for a future need to reuse Z declaration
-abstractions across contract files.
+authoring scope. No import is needed inside the `.zd` file to complete, hover,
+or navigate `vendor_close`; imports are reserved for a future need to reuse Z
+declaration abstractions across contract files.
 
 The language server reads the same header while editing a `.zd` file. It can
-complete native function and parameter names, and filter result and
-out-parameter `deinit` candidates by the produced native type. These are
-authored contracts with native context rather than a second, manually
-synchronized copy of the header surface.
+complete native function and parameter names, filter result and out-parameter
+`deinit` candidates by the produced native type, and show the native type
+behind each `_` on hover. These are authored contracts with native context
+rather than a second, manually synchronized copy of the header surface.
 
 Imported nullable references use the same one-pointer representation as their
 native ABI. A Z null check is an ordinary pointer comparison and narrows the

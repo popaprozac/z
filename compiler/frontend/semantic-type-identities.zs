@@ -360,7 +360,16 @@ export function sourceTypeDisplayName(
       modules[location.moduleIndex].symbols[location.symbolIndex]
         .name.byteLength
     );
-    none => name.copyBytes(0, name.byteLength);
+    none => {
+      // `import { WKWebView } from "WebKit/WebKit.h"` names no module: its
+      // other types show without the one the parser made up.
+      let start: usize = 0;
+      if (stringStartsWith(name, "__z_selective_import_")) {
+        while (start < name.byteLength && name.byteAt(start) != 46) { start = start + 1; }
+        start = start < name.byteLength ? start + 1 : 0;
+      }
+      select name.copyBytes(start, name.byteLength);
+    }
   };
 }
 

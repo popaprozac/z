@@ -9,7 +9,7 @@ import io from "std/io";
 import json from "std/json";
 import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
-import { parseForeignContracts } from "../frontend/foreign-contracts.zs";
+import { NativeForeignContractSet, parseForeignContracts } from "../frontend/foreign-contracts.zs";
 import { Token, TokenKind, keywordKind, tokenizeAll } from "../frontend/lexer.zs";
 import { beginInterruptibleCheck, endInterruptibleCheck, inputReadyWithin } from "../frontend/check-interrupt.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
@@ -26,7 +26,7 @@ import {
 import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
 import { CompletionItem, sourceCompletions, textCompletions } from "./completion.zs";
-import { contractCompletions, contractSpecifier } from "./contract-completion.zs";
+import { ContractWord, contractCompletions, contractSpecifier, contractWord } from "./contract-completion.zs";
 import {
   SymbolTarget, byteIndexAt, declarationText, declaredSymbol, enclosingBrackets, isIdentifierByte, isSpaceByte,
   lineStartByte, moduleIndexForPath, parameterList, sourceOf, symbolAt, tokenStarts, utf16Between, utf16Units,
@@ -1306,15 +1306,33 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
   return Option.some(typedAnswer(graph, moduleIndex, word, expressionType, "", Option<SourceSite>.none));
 }
 
-// The signature a check resolved for a name a `.zd` declares.
+// Whether a check read the contract at `contractModulePath` for the header
+// import at `foreignIndex`.
+function readsContract(in project: NativeProject, foreignIndex: usize, in contractModulePath: String): boolean {
+  const foreign = view project.foreignModules[foreignIndex];
+  return match (existingForeignContract(foreign.modulePath, foreign.contracts.moduleSpecifier, project.config)) {
+    some(contractPath) => normalizedModulePath(contractPath) == contractModulePath;
+    none => false;
+  };
+}
+
+function declarationCount(in contracts: NativeForeignContractSet, in name: String): usize {
+  let count: usize = 0;
+  for (const declared of contracts.functions) { if (declared.name == name) count = count + 1; }
+  for (const declared of contracts.types) { if (declared.name == name) count = count + 1; }
+  return count;
+}
+
+// The signature a check resolved for a name a `.zd` declares once. A contract
+// spells its types itself, so any module of the graph displays them.
 function contractSignature(in project: NativeProject, in contractModulePath: String, in name: String): String {
-  for (const foreign of project.foreignModules) {
-    let reads = false;
-    match (existingForeignContract(foreign.modulePath, foreign.contracts.moduleSpecifier, project.config)) {
-      some(contractPath) => reads = normalizedModulePath(contractPath) == contractModulePath;
-      none => {}
-    }
-    if (!reads) continue;
+  const graph = view project.graph;
+  let index: usize = 0;
+  while (index < project.foreignModules.length) {
+    const foreign = view project.foreignModules[index];
+    index = index + 1;
+    if (!readsContract(project, index - 1, contractModulePath)) continue;
+    if (declarationCount(foreign.contracts, name) != 1) continue;
     for (const declared of foreign.contracts.functions) {
       if (declared.name != name) continue;
       let modes = Array<String>();
@@ -1325,8 +1343,6 @@ function contractSignature(in project: NativeProject, in contractModulePath: Str
         names.push(copy parameter.name);
         types.push(copy parameter.typeName);
       }
-      // A contract spells its types itself, so any module of the graph displays them.
-      const graph = view project.graph;
       let signature = `function ${declared.name}(${parameterList(graph, graph.entry, modes, names, types)}): ${sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType)}`;
       match (in declared.errorType) {
         some(error) => signature = `${signature} throws ${sourceTypeDisplayName(graph.modules, graph.entry, error)}`;
@@ -1341,31 +1357,120 @@ function contractSignature(in project: NativeProject, in contractModulePath: Str
   return "";
 }
 
-// A name in an open `.zd`: its declaration there, with the signature a check
-// that read this contract resolved for it.
-function contractAnswer(in state: ServerState, in document: OpenDocument, in word: Word): Option<Answer> {
-  const parsed = match (attempt parseForeignContracts(copy document.text, document.path)) {
-    success(contracts) => contracts;
-    failure(_) => return Option<Answer>.none;
-  };
-  let site = Option<SourceSite>.none;
-  for (const declared of parsed.functions) {
-    if (declared.name == word.text) site = Option.some(nameSite(document.text, document.path, declared.line, declared.column, word.text));
+// The type a check resolved for a parameter of a `.zd` function, or for the
+// result and the error after them.
+function contractPartType(in project: NativeProject, in contractModulePath: String, in name: String, part: usize): String {
+  const graph = view project.graph;
+  let index: usize = 0;
+  while (index < project.foreignModules.length) {
+    const foreign = view project.foreignModules[index];
+    index = index + 1;
+    if (!readsContract(project, index - 1, contractModulePath)) continue;
+    if (declarationCount(foreign.contracts, name) != 1) continue;
+    for (const declared of foreign.contracts.functions) {
+      if (declared.name != name) continue;
+      if (part < declared.parameters.length) return sourceTypeDisplayName(graph.modules, graph.entry, declared.parameters[part].typeName);
+      if (part == declared.parameters.length) return sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType);
+      return match (in declared.errorType) {
+        some(error) => sourceTypeDisplayName(graph.modules, graph.entry, error);
+        none => "";
+      };
+    }
   }
-  for (const declared of parsed.types) {
-    if (declared.name == word.text) site = Option.some(nameSite(document.text, document.path, declared.line, declared.column, word.text));
+  return "";
+}
+
+// `ns.Type` for `Type`, as a contract names what it declares.
+function dottedWord(in text: String, in word: Word): String {
+  let start = word.startByte;
+  while (start > 1 && text.byteAt(start - 1) == 46 && isIdentifierByte(text.byteAt(start - 2))) {
+    start = start - 1;
+    while (start > 0 && isIdentifierByte(text.byteAt(start - 1))) { start = start - 1; }
   }
-  let markdown = "";
+  return text.copyBytes(start, word.endByte);
+}
+
+function paragraph(in markdown: String, in text: String): String {
+  return markdown.byteLength > 0 ? `${markdown}\n\n${text}` : copy text;
+}
+
+// A parameter, the result, or the error of an open `.zd`'s function.
+function contractPartAnswer(in state: ServerState, in document: OpenDocument, in word: Word, in meaning: ContractWord): Answer {
+  let type = "";
   for (const entry of state.entries) {
-    if (markdown.byteLength > 0 || !coversContract(entry, document.modulePath)) continue;
+    if (type.byteLength > 0 || !coversContract(entry, document.modulePath)) continue;
     match (in entry.project) {
-      some(project) => markdown = contractSignature(project, document.modulePath, word.text);
+      some(project) => type = contractPartType(project, document.modulePath, meaning.owner, meaning.part);
       none => {}
     }
   }
+  if (type.byteLength == 0) type = copy meaning.type;
+  let markdown = codeMarkdown(`${meaning.code}${type}`);
+  if (meaning.native.byteLength > 0) markdown = paragraph(markdown, `Native \`${meaning.native}\``);
+  let definition = Option<SourceSite>.none;
+  // Its name, unless the word is its mode or its type.
+  if (meaning.name == word.text) {
+    definition = Option.some(nameSite(document.text, document.path, meaning.line, meaning.column, word.text));
+  }
+  return Answer({ markdown, definition });
+}
+
+// A word in an open `.zd`: the signature a check that read this contract
+// resolved for a name it declares, and what the header says of any. A
+// declaration leads to the header's; other names lead to their declaration
+// here, if they have one.
+function contractAnswer(in state: ServerState, in document: OpenDocument, in word: Word): Option<Answer> {
+  const found = contractWord(state.cache.header, document.text, word.text, word.endByte);
+  match (in found) {
+    some(meaning) => if (meaning.type.byteLength > 0) return Option.some(contractPartAnswer(state, document, word, meaning));
+    none => {}
+  }
+  const name = dottedWord(document.text, word);
+  let site = Option<SourceSite>.none;
+  let declaredIt = false;
+  match (attempt parseForeignContracts(copy document.text, document.path)) {
+    success(parsed) => {
+      // One it declares again answers for itself.
+      for (const declared of parsed.functions) {
+        if (declared.name == name && (!declaredIt || declared.line == word.line)) {
+          declaredIt = true;
+          site = Option.some(nameSite(document.text, document.path, declared.line, declared.column, word.text));
+        }
+      }
+      for (const declared of parsed.types) {
+        if (declared.name == name) site = Option.some(nameSite(document.text, document.path, declared.line, declared.column, word.text));
+      }
+    }
+    failure(_) => {}
+  }
+  let markdown = "";
+  let checked = false;
+  let declaredElsewhere = false;
   match (in site) {
-    some(found) => {
-      if (markdown.byteLength == 0) markdown = declarationMarkdown(document.text, found.line, found.column, false);
+    some(declared) => {
+      declaredElsewhere = declared.line != word.line || declared.column != word.column;
+      for (const entry of state.entries) {
+        if (markdown.byteLength > 0 || !coversContract(entry, document.modulePath)) continue;
+        match (in entry.project) {
+          some(project) => markdown = contractSignature(project, document.modulePath, name);
+          none => {}
+        }
+      }
+      checked = markdown.byteLength > 0;
+      if (!checked) markdown = declarationMarkdown(document.text, declared.line, declared.column, false);
+    }
+    none => {}
+  }
+  match (in found) {
+    some(meaning) => {
+      if (markdown.byteLength == 0 && meaning.code.byteLength > 0) markdown = codeMarkdown(meaning.code);
+      // A checked type has said its native name.
+      if (meaning.native.byteLength > 0 && (!checked || meaning.callable)) markdown = paragraph(markdown, `Native \`${meaning.native}\``);
+      if (meaning.note.byteLength > 0) markdown = paragraph(markdown, meaning.note);
+      if (meaning.headerFile.byteLength > 0 && !declaredElsewhere) {
+        const header = sourceOf(state.cache, meaning.headerFile);
+        site = Option.some(nameSite(header, meaning.headerFile, meaning.headerLine, meaning.headerColumn, word.text));
+      }
     }
     none => {}
   }
@@ -3032,8 +3137,8 @@ function documentCompletions(in state: ServerState, in document: OpenDocument, a
   return textCompletions(document.text, at);
 }
 
-// The items for a `.zd`, with what its header declares when it can be read.
-function openContractCompletions(inout state: ServerState, in document: OpenDocument, at: usize): Array<CompletionItem> {
+// Reads what the header of an open `.zd` declares, when it can be read.
+function keepContractHeader(inout state: ServerState, in document: OpenDocument, at: usize): void {
   const specifier = contractSpecifier(document.text, at);
   match (attempt loadProjectConfig(document.path)) {
     success(config) => match (attempt keepHeader(document.path, specifier, config, inout state.cache)) {
@@ -3042,7 +3147,6 @@ function openContractCompletions(inout state: ServerState, in document: OpenDocu
     }
     failure(_) => {}
   }
-  return contractCompletions(state.cache.header, document.text, at);
 }
 
 function completionJson(in items: Array<CompletionItem>): String {
@@ -3077,7 +3181,8 @@ function completionResult(inout state: ServerState, in body: String): String thr
   const column = usize(message.params.position.character) + 1;
   const byte = byteIndexAt(document.text, line, column);
   if (document.contract) {
-    const items = openContractCompletions(inout state, document, byte);
+    keepContractHeader(inout state, document, byte);
+    const items = contractCompletions(state.cache.header, document.text, byte);
     return completionJson(items);
   }
   try checkIfQuick(inout state);
@@ -3110,6 +3215,7 @@ function positionResult(inout state: ServerState, in body: String, hover: boolea
     some(found) => found;
     none => return "null";
   };
+  if (document.contract) keepContractHeader(inout state, document, word.endByte);
   match (documentAnswer(state, document, word)) {
     some(found) => {
       if (hover) return hoverResult(found, word);
