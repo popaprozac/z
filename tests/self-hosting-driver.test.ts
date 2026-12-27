@@ -13169,6 +13169,23 @@ test("shares reference-counted handles natively", () => {
   }
 }, 300_000);
 
+test("asks a loop condition that can throw before every pass natively", () => {
+  const { driver } = standaloneDriver();
+  const run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/throwing-loop-conditions.zs")], {
+    encoding: "utf8", timeout: 60_000,
+  });
+  assert.equal(run.status, 0, run.stderr || `${run.signal}`);
+  assert.deepEqual(run.stdout.split("\n").filter((line) => !line.startsWith("compiled ")), [
+    "count 2", "count past the end", "found 103", "found past the end",
+    // The condition's temporary is released before the pass it asked for.
+    "released 1", "pass 1", "released 2", "pass 2", "released 3", "tagged 3",
+    "released 4", "pass 4", "tagged past the end",
+    // `continue`, `break`, and `select` release what their `if` asked about.
+    "released 1", "released 2", "released 12", "released 3", "released 13", "released 23", "left 31",
+    "nested 6", "",
+  ]);
+}, 120_000);
+
 test("owns typedef handles with untyped releases and keyword-named native parameters natively", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "typedef-handle-project");

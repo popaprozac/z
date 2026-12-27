@@ -8130,6 +8130,14 @@ function planCleanupStatement(
     let finalLive = Array<LoweredCleanup>();
     appendCleanupCopies(inout finalLive, live);
     appendCleanupCopies(inout finalLive, finalTemporaryCleanups);
+    // A `break`, a `continue`, or a `select` in the statement leaves the
+    // temporaries behind as a `return` does.
+    let finalLoopCleanups = Array<LoweredCleanup>();
+    appendCleanupCopies(inout finalLoopCleanups, loopCleanups);
+    if (insideLoop) appendCleanupCopies(inout finalLoopCleanups, finalTemporaryCleanups);
+    let finalValueCleanups = Array<LoweredCleanup>();
+    appendCleanupCopies(inout finalValueCleanups, valueCleanups);
+    if (insideValue) appendCleanupCopies(inout finalValueCleanups, finalTemporaryCleanups);
     const finalStatement = statements[loweredIndex].children[
       statements[loweredIndex].children.length - 1
     ];
@@ -8148,9 +8156,9 @@ function planCleanupStatement(
       inout liveFlags,
       forceMoveLiveGuards,
       insideLoop,
-      loopCleanups,
+      finalLoopCleanups,
       insideValue,
-      valueCleanups
+      finalValueCleanups
     );
     if (loweredSequenceFallsThrough(
       statements,
@@ -32653,6 +32661,7 @@ function loopValueArena(in arena: StatementArena, in tree: ExpressionTree): Stat
   }));
   const exhausted = tree.nodes[root].children[tree.nodes[root].children.length - 1];
   extended.nodes.push(valueBlockStatement(tree, exhausted));
+  repeatThrowingConditions(inout extended);
   return extended;
 }
 
@@ -44897,6 +44906,197 @@ export function prepareCheckedModules(
   blockPlacingWorkers(inout modules);
   try validateNativeLowerability(modules, graph);
   fillDefaultArguments(inout modules, graph);
+  repeatModuleConditions(inout modules);
+}
+
+// A `try` runs ahead of the statement that holds it. Ahead of a loop it would
+// run once, so a `while` whose condition can throw asks inside the loop:
+// `while (true) { if (condition) {} else { break; } ... }`.
+function repeatThrowingConditions(inout arena: StatementArena): void {
+  const count = arena.nodes.length;
+  let index: usize = 0;
+  while (index < count) {
+    if (throwingLoop(arena, index)) {
+      const asked = arena.nodes.length;
+      let ask = conditionStatement(StatementKind.ifStatement, arena.nodes[index]);
+      ask.expression = copy arena.nodes[index].expression;
+      ask.children.push(asked + 1);
+      ask.children.push(asked + 2);
+      const enter = conditionStatement(StatementKind.blockStatement, arena.nodes[index]);
+      let leave = conditionStatement(StatementKind.blockStatement, arena.nodes[index]);
+      leave.children.push(asked + 3);
+      const stop = conditionStatement(StatementKind.breakStatement, arena.nodes[index]);
+      const always = alwaysTrue(arena.nodes[index]);
+      arena.nodes.push(ask);
+      arena.nodes.push(enter);
+      arena.nodes.push(leave);
+      arena.nodes.push(stop);
+      arena.nodes[index].expression = Option.some(always);
+      const body = arena.nodes[index].children[0];
+      let children = Array<usize>();
+      children.push(asked);
+      for (const child of arena.nodes[body].children) {
+        children.push(child);
+      }
+      arena.nodes[body].children = children;
+    }
+    index = index + 1;
+  }
+}
+
+function throwingLoop(in arena: StatementArena, index: usize): boolean {
+  return arena.nodes[index].kind == StatementKind.whileStatement && arena.nodes[index].children.length == 1
+    && statementExpressionContainsTry(arena, index);
+}
+
+function holdsThrowingLoop(in arena: StatementArena): boolean {
+  let index: usize = 0;
+  while (index < arena.nodes.length) {
+    if (throwingLoop(arena, index)) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
+// Every body a module holds, and the closures its defaults hold.
+function repeatModuleConditions(inout modules: Array<ParsedModule>): void {
+  let moduleIndex: usize = 0;
+  while (moduleIndex < modules.length) {
+    let index: usize = 0;
+    while (index < modules[moduleIndex].program.functions.length) {
+      if (functionHoldsThrowingLoop(modules[moduleIndex].program.functions[index])) {
+        let declaration = copy modules[moduleIndex].program.functions[index];
+        repeatFunctionConditions(inout declaration);
+        modules[moduleIndex].program.functions[index] = declaration;
+      }
+      index = index + 1;
+    }
+    index = 0;
+    while (index < modules[moduleIndex].program.aggregates.length) {
+      if (aggregateHoldsThrowingLoop(modules[moduleIndex].program.aggregates[index])) {
+        let aggregate = copy modules[moduleIndex].program.aggregates[index];
+        repeatAggregateConditions(inout aggregate);
+        modules[moduleIndex].program.aggregates[index] = aggregate;
+      }
+      index = index + 1;
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+}
+
+function functionHoldsThrowingLoop(in declaration: FunctionDeclaration): boolean {
+  if (holdsThrowingLoop(declaration.body)) return true;
+  for (const parameter of declaration.parameters) {
+    if (holdsThrowingLoop(parameter.defaultStatements)) return true;
+  }
+  return false;
+}
+
+function repeatFunctionConditions(inout declaration: FunctionDeclaration): void {
+  let body = copy declaration.body;
+  repeatThrowingConditions(inout body);
+  declaration.body = body;
+  let index: usize = 0;
+  while (index < declaration.parameters.length) {
+    let statements = copy declaration.parameters[index].defaultStatements;
+    repeatThrowingConditions(inout statements);
+    declaration.parameters[index].defaultStatements = statements;
+    index = index + 1;
+  }
+}
+
+function aggregateHoldsThrowingLoop(in aggregate: AggregateDeclaration): boolean {
+  for (const field of aggregate.fields) {
+    if (holdsThrowingLoop(field.defaultStatements)) return true;
+  }
+  for (const initializer of aggregate.constructors) {
+    if (holdsThrowingLoop(initializer.body)) return true;
+  }
+  for (const method of aggregate.methods) {
+    if (functionHoldsThrowingLoop(method)) return true;
+  }
+  return match (in aggregate.deinitializer) {
+    some(deinitializer) => holdsThrowingLoop(deinitializer.body);
+    none => false;
+  };
+}
+
+function repeatAggregateConditions(inout aggregate: AggregateDeclaration): void {
+  let index: usize = 0;
+  while (index < aggregate.fields.length) {
+    let statements = copy aggregate.fields[index].defaultStatements;
+    repeatThrowingConditions(inout statements);
+    aggregate.fields[index].defaultStatements = statements;
+    index = index + 1;
+  }
+  index = 0;
+  while (index < aggregate.constructors.length) {
+    let body = copy aggregate.constructors[index].body;
+    repeatThrowingConditions(inout body);
+    aggregate.constructors[index].body = body;
+    index = index + 1;
+  }
+  index = 0;
+  while (index < aggregate.methods.length) {
+    let method = copy aggregate.methods[index];
+    repeatFunctionConditions(inout method);
+    aggregate.methods[index] = method;
+    index = index + 1;
+  }
+  let deinitializer = copy aggregate.deinitializer;
+  match (deinitializer) {
+    some(source) => {
+      let changed = copy source;
+      let body = copy changed.body;
+      repeatThrowingConditions(inout body);
+      changed.body = body;
+      aggregate.deinitializer = Option.some(changed);
+    }
+    none => {}
+  }
+}
+
+function conditionStatement(kind: StatementKind, in loop: Statement): Statement {
+  return Statement({
+    kind,
+    mutableBinding: false,
+    name: "",
+    nameOffset: 0,
+    nameLine: 0,
+    nameColumn: 0,
+    typeAnnotation: Option<TypeReference>.none,
+    expression: Option<ExpressionSyntax>.none,
+    secondExpression: Option<ExpressionSyntax>.none,
+    objectBindings: Array<ObjectBinding>(),
+    children: Array<usize>(),
+    offset: loop.offset,
+    line: loop.line,
+    column: loop.column,
+  });
+}
+
+function alwaysTrue(in loop: Statement): ExpressionSyntax {
+  let nodes = Array<ExpressionNode>();
+  nodes.push(ExpressionNode({
+    kind: ExpressionKind.booleanExpression,
+    value: "true",
+    optionalAccess: false,
+    children: Array<usize>(),
+    statements: Array<usize>(),
+    labels: Array<String>(),
+    typeReferences: Array<TypeReference>(),
+    offset: loop.offset,
+    line: loop.line,
+    column: loop.column,
+  }));
+  return ExpressionSyntax({
+    tokens: "true",
+    assignment: false,
+    tree: Option.some(ExpressionTree({ nodes, root: 0 })),
+    offset: loop.offset,
+    line: loop.line,
+    column: loop.column,
+  });
 }
 
 function fillProgramDefaultArguments(
