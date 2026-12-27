@@ -722,7 +722,8 @@ These are semantic mappings, not textual rewrites:
 | --- | --- | --- |
 | C `const T *` input | `in value: _` | Read-only call borrow |
 | C mutable `T *` input | `inout value: _` | Exclusive mutable call borrow |
-| C `T **` output | `out value: _` plus optional `deinit` | Definitely initialized owned result |
+| C `T **` output, or a typedef of one (Windows' `PHANDLE` shape) | `out value: _` plus optional `deinit` | Definitely initialized owned result |
+| C number output (`int *`, `unsigned long *`, or a typedef of one) | `out value: _` | The integer type as wide as C's; a call that leaves a `long` or `long long` unwritten gives 0 |
 | C opaque returned handle | Return `_ \| null { deinit close; }` | Nullable owned handle with deterministic cleanup |
 | C reference-counted object (GObject) | `export type T { share ref; claim ref_sink; deinit unref; }` plus `owned;`, `borrowed;`, or `unclaimed;` results | Copyable owned handle: each copy takes a reference, each owner releases one |
 | C object that starts with another (GTK widgets, CoreFoundation types, libuv handles) | `export type Child extends Parent { when is_child(this); }` | The child goes where the parent is wanted; `value instanceof Child` asks the object |
@@ -731,7 +732,7 @@ These are semantic mappings, not textual rewrites:
 | C child pointer borrowed from a handle | Return `_ \| null { borrowed from owner; }` | Owner-provenanced nullable view; it may be forwarded as `Option<view T>`, while the owner remains immovable and live for every use |
 | Pointer-bearing discriminated-union payload | `lifetime storage;`, an `export type` field `project ... { borrowed from storage; }`, and `invalidates storage;` on replacing calls | View-only native payload: safe fields plus the contracted borrowed text projection are readable without allocation; raw pointers and by-value use remain unavailable |
 | C record carrying resource identity | `export type T { move; deinit release; }` plus `owned;`/`borrowed;` producer results and `in`/`inout`/`move` parameters | Exact native by-value ABI, unique-owner checking, reverse-order cleanup, and conservative borrowed non-escape |
-| C integer or integer-backed enum status | `void throws _ { success N; }` or `success CONSTANT;` | `try`/`attempt` and `Result<void, E>`; enum failures preserve their native enum type |
+| C integer or integer-backed enum status, or a typedef of one | `void throws _ { success N; }` or `success CONSTANT;` | `try`/`attempt` and `Result<void, E>`; enum failures preserve their native enum type |
 | C variadic function selected by an enum option | Repeated contracts with `option: ENUM_MEMBER` and explicit trailing types | Closed, type-checked Z overloads that still lower to the original C call |
 | C variadic `long` | Declaration-only `clong` | Target-width integer checking at the Z surface plus exact `long` ABI lowering |
 | C sentinel/policy argument | Parameter `{ fixed CONSTANT; }` | Argument omitted from the Z call |

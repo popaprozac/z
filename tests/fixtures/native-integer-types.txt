@@ -1,0 +1,9 @@
+read 4: 7
+read 1: 7
+status 6, count 0
+not open: 5
+nothing to read
+half 1 6
+half 0 0
+twice 12 1
+checked

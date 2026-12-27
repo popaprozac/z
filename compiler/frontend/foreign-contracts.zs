@@ -188,6 +188,8 @@ export struct NativeForeignParameterContract {
   // for the length, the pointer's position.
   bufferType: String = "";
   bufferIndex: usize = 0;
+  // For a pointer to one of C's `long` types: that type (distinctPointeeType).
+  pointeeType: String = "";
 }
 
 export struct NativeForeignFunctionContract {
@@ -3501,7 +3503,8 @@ function foreignObjCValueTypeNameWithCanonical(
 
 function statusScalarTypeName(
   in declarations: RawForeignModuleDeclarations,
-  in nativeType: String
+  in nativeType: String,
+  in canonicalNativeType: Option<String>
 ): String throws String {
   match (foreignEnumTypeIndex(declarations, nativeType)) {
     some(index) => {
@@ -3513,7 +3516,7 @@ function statusScalarTypeName(
         declarations.types[index].underlyingType.byteLength
       );
     }
-    none => return try targetScalarTypeName(declarations, nativeType);
+    none => return try scalarTypeNameWithCanonical(declarations, nativeType, canonicalNativeType);
   }
 }
 
@@ -3988,6 +3991,29 @@ function scalarPointerShape(
     }));
     failure(_) => return Option<NativeScalarPointerShape>.none;
   }
+}
+
+// C's `long` and `long long` are as wide as one of Z's integers, but which one
+// is Z's own C type depends on the platform, and C can't write one through a
+// pointer to the other. So a call always gives C a number of the type named
+// here. Empty for every other type.
+function distinctPointeeType(in native: RawForeignParameter, in typeName: String): String {
+  if (typeName != "i32" && typeName != "u32" && typeName != "i64" && typeName != "u64") return "";
+  const written = pointedNumber(native.nativeType);
+  if (written == "int32_t" || written == "uint32_t" || written == "int64_t" || written == "uint64_t") return "";
+  const resolved = callbackRawResolvedType(native);
+  const number = pointedNumber(resolved);
+  return number == "long" || number == "unsigned long" || number == "long long" || number == "unsigned long long"
+    ? number
+    : "";
+}
+
+function pointedNumber(in pointer: String): String {
+  const pointee = match (attempt removeTrailingPointer(pointer)) {
+    success(found) => found;
+    failure(_) => "";
+  };
+  return withoutLeadingConst(pointee);
 }
 
 function resolvedScalarPointerShape(
@@ -4692,6 +4718,18 @@ function releasedHandleSpelling(
   canonicalNativeType = copy canonical;
 }
 
+// An output whose pointer type has a name, as Windows' `PHANDLE` does, spelled
+// `Handle *` like any other.
+function spellOutNamedOutput(
+  in raw: RawForeignParameter,
+  inout nativeType: String,
+  inout canonicalNativeType: String
+): void {
+  if (pointerStarCount(nativeType) != 0 || pointerStarCount(canonicalNativeType) != 1) return;
+  nativeType = copy canonicalNativeType;
+  canonicalNativeType = callbackRawResolvedType(raw);
+}
+
 function collectOwnedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
@@ -4745,13 +4783,15 @@ function collectOwnedHandleTypes(
         const raw = view declarations.parameters[
           overload.parameterStart + parameterIndex
         ];
-        const rawCanonical = optionalNativeType(raw.canonicalNativeType);
-        const typedefOutput = pointerStarCount(raw.nativeType) == 1
+        let rawType = copy raw.nativeType;
+        let rawCanonical = optionalNativeType(raw.canonicalNativeType);
+        spellOutNamedOutput(raw, inout rawType, inout rawCanonical);
+        const typedefOutput = pointerStarCount(rawType) == 1
           && pointerStarCount(rawCanonical) == 2;
-        if (pointerStarCount(raw.nativeType) != 2 && !typedefOutput) {
+        if (pointerStarCount(rawType) != 2 && !typedefOutput) {
           throw `owned native handle output "${parameter.name}" requires a C pointer-to-pointer`;
         }
-        let producedType = try removeTrailingPointer(raw.nativeType);
+        let producedType = try removeTrailingPointer(rawType);
         let producedCanonical = "";
         if (rawCanonical.byteLength > 0) {
           producedCanonical = try removeTrailingPointer(rawCanonical);
@@ -7308,6 +7348,7 @@ export function normalizeForeignContractsAt(
               ),
               nullOnly: false,
               fixedValue: "",
+              pointeeType: distinctPointeeType(declarations.parameters[rawParameterIndex], shape.typeName),
             }));
             parameterIndex = parameterIndex + 1;
             continue;
@@ -7315,12 +7356,20 @@ export function normalizeForeignContractsAt(
         }
         none => {}
       }
-      const parameterCanonical = optionalNativeType(
+      let parameterNative = copy declarations.parameters[rawParameterIndex].nativeType;
+      let parameterCanonical = optionalNativeType(
         declarations.parameters[rawParameterIndex].canonicalNativeType
       );
+      if (contract.parameters[parameterIndex].release.byteLength > 0) {
+        spellOutNamedOutput(
+          declarations.parameters[rawParameterIndex],
+          inout parameterNative,
+          inout parameterCanonical
+        );
+      }
       const handleParameter = try normalizedHandleParameter(
         contract.parameters[parameterIndex],
-        declarations.parameters[rawParameterIndex].nativeType,
+        parameterNative,
         parameterCanonical,
         types
       );
@@ -7570,7 +7619,8 @@ export function normalizeForeignContractsAt(
     if (contract.returnKind == "status") {
       nativeReturnType = try statusScalarTypeName(
         declarations,
-        declarations.overloads[overloadIndex].returnNativeType
+        declarations.overloads[overloadIndex].returnNativeType,
+        declarations.overloads[overloadIndex].returnCanonicalNativeType
       );
     } else if (contract.returnKind == "view-cstring") {
       if (!isCharacterPointerReturn(
