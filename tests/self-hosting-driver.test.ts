@@ -6805,6 +6805,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
         "array 3 param 3 field 4\nfixed 2 slice 2 kept 3\nsame true false\n"],
       ["tests/fixtures/objc-blocks.zs", "event value=42\nreleased event state 42\n"],
       ["tests/fixtures/objc-nested-blocks.zs", "outer=42\nnested=84\ntoken\nrealm\nreleased=84\n"],
+      // What a block may hold depends on the threads that may call it, and a
+      // block made on main cleans up there when another thread lets go of it.
+      ["tests/fixtures/native-objc-block-threads.zs",
+        "56000\nlabel 7\nonce 7\ncaller 3\nhere 13\nfree 3\nsent back\nreleased 6\nreleased 13\nreleased 3\n"],
       ["tests/fixtures/objc-block-runtime-entry.zs", ""],
       // `instanceof` narrows a local stored as a typed superclass, also for
       // the rest of a loop body after a negated check that continues or
@@ -6982,6 +6986,82 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       });
       assert.equal(blockRun.status, 0, `${fixture}: ${blockRun.stderr}`);
       assert.equal(blockRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected, fixture);
+    }
+    // A block that holds something another thread may not use, or that uses
+    // main-thread state, stops the program when one calls or drops it.
+    const blockThreads = resolve(directory, "block-threads");
+    mkdirSync(blockThreads);
+    for (const suffix of [".h", ".h.zd"]) copyFileSync(
+      resolve(projectRoot, `tests/fixtures/native-objc-block-threads${suffix}`),
+      resolve(blockThreads, `native-objc-block-threads${suffix}`),
+    );
+    const blockProgram = (body: string) => {
+      writeFileSync(resolve(blockThreads, "main.zs"), `import console from "std/console";
+import objc from "std/objc";
+import { thread } from "std/thread";
+import native from "./native-objc-block-threads.h";
+class Total { value: i32; }
+function keep(): void {
+  const total = new Total({ value: 0 });
+  native.ZBT.keep(move (value: i32): void => { total.value = value; });
+}
+async function main(): i32 {
+  ${body}
+  console.log("not reached");
+  return 0;
+}
+`);
+      return resolve(blockThreads, "main.zs");
+    };
+    for (const [body, method, use] of [
+      ["const total = new Total({ value: 0 });\n  native.ZBT.elsewhere(move (value: i32): void => { total.value = value; });", "elsewhere", "called"],
+      ["let calls: i32 = 0;\n  native.ZBT.elsewhere(move (value: i32): void => { calls = value; });", "elsewhere", "called"],
+      ["native.ZBT.elsewhere(move (value: i32): void => { const main = native.ZBTMainOnly.value(); });", "elsewhere", "called"],
+      ["native.ZBT.callerElsewhere(move (value: i32): void => {});", "callerElsewhere", "called"],
+      ["const worker = thread.spawn(move (): void => { objc.pool((): void => { keep(); }); native.ZBT.dropElsewhere(); });\n  await worker;", "keep", "released"],
+    ] as const) {
+      const stopped = spawnSync(driver, ["run", blockProgram(body)], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.notEqual(stopped.status, 0, body);
+      assert.ok(stopped.stderr.includes(
+        `Z runtime error: the closure given to ZBT.${method} was ${use} on another thread than the one that gave it`,
+      ), `${body}: ${stopped.stderr}`);
+      assert.doesNotMatch(stopped.stdout, /not reached/, body);
+    }
+    // `thread any` settles it when the program is built instead.
+    for (const [body, message] of [
+      ["const total = new Total({ value: 0 });\n  native.ZBT.everywhere(1, move (value: i32): void => { total.value = value; });",
+        'capture "total" of type "Total" is not shareable across arbitrary threads'],
+      ["const plain = new Total({ value: 0 });\n  native.ZBT.onceElsewhere(move (value: i32): void => { plain.value = value; });",
+        'capture "plain" of type "Total" is not shareable across arbitrary threads'],
+      ["const plain = native.ZBTPlain.alloc().init();\n  native.ZBT.everywhere(1, move (value: i32): void => { const read = plain.value; });",
+        'capture "plain" of type "native.ZBTPlain" is not shareable across arbitrary threads'],
+      ["let calls: i32 = 0;\n  native.ZBT.everywhere(1, move (value: i32): void => { calls = calls + value; });",
+        'this block changes "calls", but several threads may call it at once; keep the value in a Mutex'],
+      ["native.ZBT.everywhere(1, move (value: i32): void => { const main = native.ZBTMainOnly.value(); });",
+        'error[Z0711]: method "native.ZBTMainOnly.value" requires thread.main executor context'],
+    ] as const) {
+      const refused = spawnSync(driver, ["check", blockProgram(body)], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, `${body}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(message), `${body}: ${refused.stderr}`);
+    }
+    // A class's own `thread` line: only `share`, and not on a main-only class.
+    const blockContract = readFileSync(resolve(blockThreads, "native-objc-block-threads.h.zd"), "utf8");
+    for (const [line, message] of [
+      ["ZBTPlain { thread { transfer; } }", 'Objective-C class "ZBTPlain" takes only `thread { share; }`: any thread may already let go of its objects'],
+      ["ZBTMainOnly { thread { share; } }", 'Objective-C class "ZBTMainOnly" belongs to the main thread, so its objects cannot be shared across threads'],
+      ["ZBTMissing { thread { share; } }", 'declaration names unknown foreign type "ZBTMissing"'],
+    ] as const) {
+      writeFileSync(resolve(blockThreads, "native-objc-block-threads.h.zd"),
+        blockContract.replace("ZBTPromised { thread { share; } }", line));
+      const refused = spawnSync(driver, ["check", blockProgram("")], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, `${line}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(message), `${line}: ${refused.stderr}`);
     }
     // A block parameter the header does not declare `_Nullable` still takes
     // no `null`.
@@ -9886,7 +9966,9 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   // Windows spells a path either way, and only the length is recorded.
   const spelled = (text: string) => text.replaceAll("\\", "/");
   const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
-    const text = spelled(readFileSync(resolve(foreign, name), "utf8"));
+    // Only the native reader says which classes any thread may use.
+    const text = spelled(readFileSync(resolve(foreign, name), "utf8"))
+      .replace(/^(I.*)10{15}3any/gm, (_, line: string) => `${line}0`);
     return [/(header\d+)\./.exec(text)?.[1], text];
   }));
   assert.equal(read.size, headers.length);

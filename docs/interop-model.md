@@ -149,8 +149,9 @@ The outer `move` and `deinit` describe ordinary value lifetime. Inside
 native facts: Z verifies their shape and enforces them, but cannot prove a
 vendor library's thread guarantees from its ABI. The first executable tier
 requires both facts and supports move-only C++ RAII values plus owned C handles.
-`share` inside `thread` is reserved and parsed for native identity shared
-across threads; it is rejected at `thread.spawn`. A type-level `share` (Shared
+`share` inside `thread` says any thread may use the object at the same time. On
+an Objective-C class it lets a `thread any` block hold one; for other types it
+is reserved and parsed, and it is rejected at `thread.spawn`. A type-level `share` (Shared
 handles in `docs/z-declarations.md`) counts references on one thread.
 
 The move-only tier covers direct synchronous locals, owned parameters and
@@ -893,6 +894,40 @@ declare module "ZSwiftTaskScope-Swift.h" {
   }
 }
 ```
+
+A header doesn't say which threads call a block, and most blocks have no `.zd`
+entry. Without a `thread` line, natively, Z decides from the closure:
+
+- One that holds only values any thread may share, and uses no main-thread
+  state, may be called from any thread.
+- Any other belongs to the thread that made it. Z compares the thread on each
+  call and stops the program on another one, in release builds too:
+
+```text
+Z runtime error: the closure given to NSURLSession.dataTaskWithURL was called on another thread than the one that gave it
+```
+
+A `thread caller;` line always asks for that check, and `thread any;` has Z
+check the captures when the program is built, so nothing is left to stop. A
+framework may let go of a block on any thread. When the closure was made on the
+main thread, Z sends its cleanup back there; when it was made on another thread,
+the program stops, as it does for a C callback. Several threads may call a
+`thread any; invoked repeatedly;` block at once, so it can't change a captured
+variable; keep the value in a `Mutex<T>`.
+
+An Objective-C object counts as shared only when its class is marked
+`NS_SWIFT_SENDABLE` in the header, as `NSURL`, `NSError` and `NSDate` are, or
+when a `.zd` entry says so:
+
+```z
+declare module "UserNotifications/UserNotifications.h" {
+  export type UNNotificationRequest { thread { share; } }
+}
+```
+
+The mark covers the class that has it, not its subclasses. Apple leaves
+`NSString`, `NSArray` and `NSData` unmarked, because each has a mutable
+subclass; capture a Z `String` instead. Stage 0 has none of these rules.
 
 The class, static selector, parameter names, and block ABI remain Clang-derived.
 The callback contract makes a raw closure environment atomic and checks its

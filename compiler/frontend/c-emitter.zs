@@ -17574,6 +17574,35 @@ function appendObjCBlockArgumentRuntime(inout output: TextBuffer): void {
   output.append("@implementation ZStage1ObjCClosureBox\n- (instancetype)initConsumingContext:(void *)context releaseFunction:(void (*)(void *context))releaseFunction {\n  self = [super init];\n  if (self != nil) {\n    _z_context = context;\n    _z_release = releaseFunction;\n  }\n  return self;\n}\n\n- (void)dealloc {\n  if (_z_release != NULL) _z_release(_z_context);\n}\n@end\n\n");
 }
 
+// A closure that belongs to the thread that made it. Frameworks let go of a
+// block on any thread: what a block made on main holds goes back to main.
+function appendObjCThreadBlockRuntime(inout output: TextBuffer): void {
+  output.append(`static __attribute__((unused)) void z_objc_block_here(uint64_t thread, const char *method, const char *use) {
+  if (thread == z_this_thread()) return;
+  fprintf(stderr, "Z runtime error: the closure given to %s was %s on another thread than the one that gave it\\n", method, use);
+  abort();
+}
+
+@interface ZStage1ObjCThreadClosureBox : ZStage1ObjCClosureBox {
+@public
+  uint64_t _z_thread;
+  bool _z_main;
+  const char *_z_method;
+}
+@end
+
+@implementation ZStage1ObjCThreadClosureBox
+- (void)dealloc {
+  if (_z_release == NULL || _z_thread == z_this_thread()) return;
+  if (!_z_main) z_objc_block_here(_z_thread, _z_method, "released");
+  dispatch_async_f(dispatch_get_main_queue(), _z_context, _z_release);
+  _z_release = NULL;
+}
+@end
+
+`);
+}
+
 function appendObjCReceivedBlockRuntime(inout output: TextBuffer): void {
   output.append("@interface ZStage1ObjCReceivedBlockBox : NSObject {\n@public\n  id _z_block;\n}\n- (instancetype)initWithBlock:(id)block;\n@end\n\n");
   output.append("@implementation ZStage1ObjCReceivedBlockBox\n- (instancetype)initWithBlock:(id)block {\n  self = [super init];\n  if (self != nil) _z_block = [block copy];\n  return self;\n}\n@end\n\n");
@@ -17649,7 +17678,13 @@ function appendObjCBlockArgumentHelpers(
         expressionIndex = expressionIndex + 1;
         continue;
       }
-      output.append(" value) {\n  ZStage1ObjCClosureBox *box = [[ZStage1ObjCClosureBox alloc] initConsumingContext:value.context releaseFunction:value.release];\n  return ^");
+      const box = expression.objectiveCBlockThread == 2 ? "ZStage1ObjCThreadClosureBox" : "ZStage1ObjCClosureBox";
+      output.append(` value) {\n  ${box} *box = [[${box} alloc] initConsumingContext:value.context releaseFunction:value.release];\n`);
+      if (expression.objectiveCBlockThread > 0) output.append("  const uint64_t thread = z_this_thread();\n");
+      if (expression.objectiveCBlockThread == 2) {
+        output.append(`  box->_z_thread = thread;\n  box->_z_main = pthread_main_np() != 0;\n  box->_z_method = "${expression.objectiveCBlockMethod}";\n`);
+      }
+      output.append("  return ^");
       // A scalar is spelled as the header spells it: the block's type must
       // match the parameter's exactly, and `NSModalResponse` (a `long`) is
       // not Z's i64 (`int64_t`, a `long long`).
@@ -17683,6 +17718,9 @@ function appendObjCBlockArgumentHelpers(
       }
       if (functionType.parameters.length == 0) output.append("void");
       output.append(") { ");
+      if (expression.objectiveCBlockThread > 0) {
+        output.append(`z_objc_block_here(thread, "${expression.objectiveCBlockMethod}", "called"); `);
+      }
       appendAsyncNativeEntry(inout output, program);
       if (functionType.returnType.kind != LoweredTypeKind.voidType) {
         output.append("return ");
@@ -27877,9 +27915,19 @@ function appendAsyncNativeEntry(inout output: TextBuffer, in program: LoweredPro
   output.append("Z_AsyncNativeEntry _z_native_entry __attribute__((cleanup(z_stage1_async_native_leave))) = z_stage1_async_native_enter();\n  ");
 }
 
+// Whether a block belongs to the thread that made it.
+function programUsesThreadBoundBlocks(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.objectiveCBlockThread > 0) return true;
+    }
+  }
+  return false;
+}
+
 // Whether C holds a closure that only the thread that gave it may use.
 function programUsesThreadBoundForeignCallbacks(in program: LoweredProgram): boolean {
-  if (comCallsUseHandlers(program.foreignFunctions)) return true;
+  if (comCallsUseHandlers(program.foreignFunctions) || programUsesThreadBoundBlocks(program)) return true;
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.kind == LoweredExpressionKind.foreignCallbackValue && !foreignCallbackIsAnyThread(expression)) return true;
@@ -33895,11 +33943,13 @@ function emitLoweredC(
     || usesThreads
     || usesObjectiveCAsyncCompletion
     || programUsesExecutorHop(program)
+    || programUsesThreadBoundBlocks(program)
   ) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n");
   }
   if (usesTaskScope || usesObjectiveCAsyncCompletion || programUsesAsyncThreadAwait(program)
-    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "")) {
+    || programUsesExecutorHop(program) || programAwaitsChannel(program, "", "")
+    || programUsesThreadBoundBlocks(program)) {
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
   if (usesSleep || usesMainDelay) {
@@ -34509,6 +34559,7 @@ function emitLoweredC(
   try appendMemoryReplaceHelpers(inout output, program);
   if (programUsesObjectiveCBlockArguments(program)) {
     appendObjCBlockArgumentRuntime(inout output);
+    if (programUsesThreadBoundBlocks(program)) appendObjCThreadBlockRuntime(inout output);
   }
   if (programUsesObjectiveCProtocolBlocks(program)) {
     appendObjCReceivedBlockRuntime(inout output);

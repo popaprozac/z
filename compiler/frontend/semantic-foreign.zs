@@ -272,6 +272,7 @@ function objcMethodSignature(
   let parameterNativeTypes = Array<String>();
   let parameterProtocols = Array<ModuleObjCParameterProtocolSignature>();
   let consumedParameters = Array<usize>();
+  let blockThreads = Array<String>();
   let parameterIndex: usize = 0;
   while (parameterIndex < method.parameters.length) {
     const parameter = view method.parameters[parameterIndex];
@@ -282,6 +283,8 @@ function objcMethodSignature(
       none => {}
     }
     if (!projectedCallback) {
+      const anyOnce = parameter.blockThread == "any" && parameter.blockOnce;
+      blockThreads.push(anyOnce ? "once" : copy parameter.blockThread);
       parameterModes.push(parameter.capability.copyBytes(
         0,
         parameter.capability.byteLength
@@ -402,6 +405,7 @@ function objcMethodSignature(
     ),
     objectiveCParameterNativeTypes: parameterNativeTypes,
     objectiveCParameterProtocols: parameterProtocols,
+    objectiveCBlockThreads: blockThreads,
     objectiveCRequired: method.required,
     objectiveCReturnsInstanceType: method.returnsInstanceType,
     objectiveCDesignatedInitializer: method.designatedInitializer,
@@ -576,6 +580,7 @@ function objcInterfaceTypeSignature(
     foreignHandleTest: "",
     foreignObjCSuperName: superName,
     foreignObjCSubclassingRestricted: interface_.subclassingRestricted,
+    foreignObjCThreadShare: interface_.threadShare,
     foreignObjCAvailability: availability,
     foreignObjCUnrepresentableMethods: unrepresentableMethods,
     deinitThreadAny: false,
@@ -669,6 +674,7 @@ function objcProtocolTypeSignature(
     foreignFallbackVariant: "",
     foreignObjCSuperName: "",
     foreignObjCSubclassingRestricted: false,
+    foreignObjCThreadShare: false,
     foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
     foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
   });
@@ -1412,6 +1418,7 @@ function foreignTypeSignature(
     constructorVisibility: "public",
     foreignObjCSuperName: "",
     foreignObjCSubclassingRestricted: false,
+    foreignObjCThreadShare: false,
     foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
     foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
     foreignObjCProtocolName: "",

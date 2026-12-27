@@ -2079,9 +2079,10 @@ function requireMainExecutorContext(
   index: usize,
   in bindings: Array<NativeValueBinding>,
   in requiredAffinity: String,
-  in subject: String
+  in subject: String,
+  inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
-  try requireMainExecutor(module, tree, index, bindings, requiredAffinity, subject, false);
+  try requireMainExecutor(module, tree, index, bindings, requiredAffinity, subject, false, inout evidence);
 }
 
 // The callee path a main-only call spells, such as `window.measure`, or empty.
@@ -2132,13 +2133,14 @@ function requireMainExecutor(
   in bindings: Array<NativeValueBinding>,
   in requiredAffinity: String,
   in subject: String,
-  callHint: boolean
+  callHint: boolean,
+  inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
-  if (
-    requiredAffinity.byteLength == 0
-    || requiredAffinity != "thread.main"
-    || currentExecutorContext(bindings) == "thread.main"
-  ) return;
+  if (requiredAffinity != "thread.main") return;
+  if (currentExecutorContext(bindings) == "thread.main") {
+    evidence.mainThreadUses = evidence.mainThreadUses + 1;
+    return;
+  }
   // The call an `await` or `task` is trying (awaitedCallHops): its callee
   // needing thread.main makes it a hop, not an error. Once it is one, its
   // callee runs there while the rest is checked here (inferPlacedCallType).
@@ -3222,7 +3224,8 @@ function inferContextualObjectExpressionNode(
     index,
     bindings,
     constructionAffinity,
-    `construction of "${expectedType}"`
+    `construction of "${expectedType}"`,
+    inout evidence
   );
   let genericParameters = Array<String>();
   if (!construction.genericInstance) {
@@ -4637,7 +4640,8 @@ function objcRegistrationCall(
     callIndex,
     bindings,
     requiredAffinity,
-    `Objective-C registration method "${method.ownerName}.${method.objectiveCSelector}"`
+    `Objective-C registration method "${method.ownerName}.${method.objectiveCSelector}"`,
+    inout evidence
   );
   const receiverPath = expressionDirectFieldPath(tree, receiverIndex);
   if (receiverPath.byteLength == 0) throw objcRegistrationError(
@@ -5357,7 +5361,8 @@ function inferObjCAdapter(
     callIndex,
     bindings,
     requiredAffinity,
-    `Objective-C protocol adapter for ${protocolType}`
+    `Objective-C protocol adapter for ${protocolType}`,
+    inout evidence
   );
   evidence.objectiveCAdapters.push(ModuleObjCAdapterResolution({
     moduleIndex,
@@ -9450,7 +9455,8 @@ function inferSignatureCallType(
     bindings,
     requiredExecutor,
     `function "${functionName}"`,
-    true
+    true,
+    inout evidence
   );
   const argumentCount = argumentNodes.length;
   // A COM method lends its arguments to C as a header's function does.
@@ -10783,7 +10789,7 @@ function inferFunctionValueType(
       }
       match (callableSymbolTypeName(modules, moduleIndex, location)) {
         some(callableType) => {
-          try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType);
+          try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType, inout evidence);
           evidence.functionValueReads.add(offset);
           return Option.some(move callableType);
         }
@@ -10802,12 +10808,13 @@ function requireFunctionValueContext(
   index: usize,
   in bindings: Array<NativeValueBinding>,
   in spelled: String,
-  in callableType: String
+  in callableType: String,
+  inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   match (nativeFunctionSignature(callableType)) {
     some(signature) => {
       const requiredExecutor = signature.threadContract == "thread.main" ? "thread.main" : "";
-      try requireMainExecutorContext(module, tree, index, bindings, requiredExecutor, `function value "${spelled}"`);
+      try requireMainExecutorContext(module, tree, index, bindings, requiredExecutor, `function value "${spelled}"`, inout evidence);
     }
     none => {}
   }
@@ -10961,7 +10968,7 @@ function inferStaticMethodValueType(
     chosen = try selectOverloadValue(module, modules, moduleIndex, tree, index, bindings, spelled, members);
   }
   const callableType = functionValueTypeName(members[chosen].callable);
-  try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType);
+  try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType, inout evidence);
   const method = view methods[places[chosen]];
   evidence.functionValueReads.add(offset);
   evidence.staticMethodValues.push(ModuleStaticMethodValue({
@@ -11665,7 +11672,8 @@ function inferExpressionNodeKind(
       index,
       bindings,
       weakAffinity,
-      `weak reference construction for "${target}"`
+      `weak reference construction for "${target}"`,
+      inout evidence
     );
     // Preserve the checked operand identity for lowering. In particular, an
     // inline `weak this` has no local binding annotation to recover it from.
@@ -12272,7 +12280,8 @@ function inferExpressionNodeKind(
           index,
           bindings,
           constructionAffinity,
-          `construction of class "${value}"`
+          `construction of class "${value}"`,
+          inout evidence
         );
         match (
           in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature
@@ -12650,7 +12659,8 @@ function inferExpressionNodeKind(
             index,
             bindings,
             requiredAffinity,
-            `Objective-C class property "${candidateType}.${memberName}"`
+            `Objective-C class property "${candidateType}.${memberName}"`,
+            inout evidence
           );
           recordExpressionResolution(
             modules,
@@ -12898,7 +12908,8 @@ function inferExpressionNodeKind(
           index,
           bindings,
           requiredAffinity,
-          `field "${field.ownerName}.${field.name}"`
+          `field "${field.ownerName}.${field.name}"`,
+          inout evidence
         );
         let fieldType = field.typeName.copyBytes(
           0,
@@ -14225,7 +14236,8 @@ function inferExpressionNodeKind(
         index,
         bindings,
         "thread.main",
-        "thread.main function value construction"
+        "thread.main function value construction",
+        inout evidence
       );
     }
     addValueBinding(
@@ -14266,6 +14278,10 @@ function inferExpressionNodeKind(
         classMutationAccess
       );
     }
+    // Whether the thread that made the closure must be the one to use, and to
+    // let go of, what it holds.
+    let holdsThread = false;
+    let changesCapture = false;
     for (const capture of captures) {
       const initialization = valueBindingInitialization(bindings, capture);
       if (initialization != NativeInitializationState.initialized) {
@@ -14295,8 +14311,15 @@ function inferExpressionNodeKind(
           `capturing Slice value "${capture}" requires an explicit lifetime contract`,
           node.line, node.column);
       }
+      // A `move` closure takes its own reference to a class object, `this` too.
+      const borrowed = valueBindingIsBorrowed(bindings, capture)
+        && !(value == "move" && typeIsClassReference(module, modules, moduleIndex, captureType));
+      if (objectiveCCallbackExecutor.byteLength > 0
+        && (borrowed || !typeIsThreadShareable(modules, moduleIndex, captureType))) {
+        holdsThread = true;
+      }
       if (closureSignature.threadContract == "thread.any") {
-        if (valueBindingIsBorrowed(bindings, capture)) {
+        if (borrowed) {
           throw resolutionError(
             ModuleResolveErrorKind.typeMismatch,
             module.path,
@@ -14439,6 +14462,7 @@ function inferExpressionNodeKind(
         closureSignature.errorType
       );
     }
+    const mainThreadUses = evidence.mainThreadUses;
     if (bodyKind == "block") {
       const statements = copyIndices(node.statements);
       try inferStatementSequence(
@@ -14504,6 +14528,19 @@ function inferExpressionNodeKind(
         closureBindings,
         captureModeName
       );
+      if (objectiveCCallbackExecutor.byteLength > 0 && mode != "in") {
+        const blockThreads = valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`);
+        if (blockThreads == "any") {
+          throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            module.path,
+            `this block changes "${capture}", but several threads may call it at once; keep the value in a Mutex`,
+            node.line,
+            node.column
+          );
+        }
+        changesCapture = true;
+      }
       const evidenceName = closureCaptureEvidenceBindingName(
         node.offset,
         capture
@@ -14514,6 +14551,16 @@ function inferExpressionNodeKind(
       } else {
         addValueBinding(inout bindings, evidenceName, mode);
       }
+    }
+    if (objectiveCCallbackExecutor.byteLength > 0) {
+      const blockThreads = valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`);
+      const usesMain = evidence.mainThreadUses > mainThreadUses;
+      let thread: usize = 0;
+      if (blockThreads == "" || blockThreads == "caller") {
+        if (holdsThread) thread = 2;
+        else if (usesMain || changesCapture || blockThreads == "caller") thread = 1;
+      }
+      evidence.blockThreads.set(node.offset, thread);
     }
     return nativeClosureFunctionType(
       tree,
@@ -18318,7 +18365,8 @@ function inferExpressionNodeKind(
               bindings,
               requiredAffinity,
               `method "${method.ownerName}.${method.name}"`,
-              true
+              true,
+              inout evidence
             );
             let callableSignature = methodCallableSignature(method);
             if (method.overloadMember.byteLength > 0) {
@@ -18382,12 +18430,19 @@ function inferExpressionNodeKind(
               // inline closure so it cannot grant affinity to nested values.
               const callerExecutor = currentExecutorContext(bindings);
               const callbackExecutor = callerExecutor.byteLength > 0 ? callerExecutor : "unknown";
+              let blockArgument: usize = 0;
               for (const argumentNode of argumentNodes) {
                 if (tree.nodes[argumentNode].kind == ExpressionKind.closureExpression) {
                   addValueBinding(inout bindings,
                     `__z_native_objc_callback_executor_${tree.nodes[argumentNode].offset}`,
                     callbackExecutor);
+                  if (blockArgument < method.objectiveCBlockThreads.length) {
+                    addValueBinding(inout bindings,
+                      `__z_native_objc_block_threads_${tree.nodes[argumentNode].offset}`,
+                      method.objectiveCBlockThreads[blockArgument]);
+                  }
                 }
+                blockArgument = blockArgument + 1;
               }
             }
             const callType = try inferSignatureCallType(

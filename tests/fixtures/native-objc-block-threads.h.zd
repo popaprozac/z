@@ -1,0 +1,16 @@
+declare module "native-objc-block-threads.h" {
+  export type ZBTPromised { thread { share; } }
+
+  export function ZBT.everywhere(times: _, move handler: _): _ {
+    callback handler { thread any; invoked repeatedly; }
+  }
+  export function ZBT.onceElsewhere(move handler: _): _ {
+    callback handler { thread any; invoked once; }
+  }
+  export function ZBT.callerHere(move handler: _): _ {
+    callback handler { thread caller; invoked repeatedly; }
+  }
+  export function ZBT.callerElsewhere(move handler: _): _ {
+    callback handler { thread caller; invoked repeatedly; }
+  }
+}

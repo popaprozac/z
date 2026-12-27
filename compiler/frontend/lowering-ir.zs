@@ -576,6 +576,9 @@ export struct LoweredExpression {
   // These lexical bindings are not enclosing function locals or parameters.
   closureCaptureSourceModes: Array<String> = Array<String>();
   objectiveCBlockNativeType: String = "";
+  // The method that takes the block, and ModuleSemanticEvidence.blockThreads.
+  objectiveCBlockMethod: String = "";
+  objectiveCBlockThread: usize = 0;
   // A read of a local that `instanceof` narrowed: the proved class, which
   // the read is cast to. The local's storage keeps its declared type.
   objectiveCNarrowedClass: String = "";
@@ -10488,6 +10491,27 @@ function resolvedObjectiveCSelector(
   );
 }
 
+// The method an Objective-C call names, as a message shows it: "NSTimer.fire".
+function resolvedObjectiveCMethodName(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize
+): String {
+  const resolutionIndex = resolvedCallResolutionIndex(evidence, tree, index);
+  if (resolutionIndex >= evidence.callResolutions.length) return "";
+  const name = view evidence.callResolutions[resolutionIndex].targetName;
+  let dots: usize = 0;
+  let start = name.byteLength;
+  while (start > 0) {
+    if (name.byteAt(start - 1) == 46) {
+      dots = dots + 1;
+      if (dots == 2) break;
+    }
+    start = start - 1;
+  }
+  return name.copyBytes(start, name.byteLength);
+}
+
 // How a method receiver is passed: a class or Objective-C handle as is, a
 // struct by address, and a struct view (already a pointer, such as a
 // borrowed Option or Map payload) as is.
@@ -10630,6 +10654,17 @@ function resolvedObjectiveCParameterNativeTypes(
     types.push(typeName.copyBytes(0, typeName.byteLength));
   }
   return types;
+}
+
+// As ModuleSemanticEvidence.blockThreads. A named function holds nothing;
+// what a closure from elsewhere holds isn't known here.
+function blockThread(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, argument: usize): usize {
+  if (evidence.functionValueReads.has(tree.nodes[argument].offset)) return 0;
+  const known = evidence.blockThreads.get(tree.nodes[argument].offset);
+  return match (in known) {
+    some(thread) => thread;
+    none => 2;
+  };
 }
 
 function nativeTypeIsObjectiveCBlock(in typeName: String): boolean {
@@ -10780,6 +10815,8 @@ function lowerObjectiveCMessageCall(
           0,
           parameterNativeTypes[argument - 1].byteLength
         );
+      output[value].objectiveCBlockMethod = resolvedObjectiveCMethodName(evidence, tree, index);
+      output[value].objectiveCBlockThread = blockThread(evidence, tree, argumentInput);
     }
     if (
       parameterModes.length >= argument
@@ -21442,6 +21479,8 @@ function lowerExpressionNode(
               0,
               parameterNativeTypes[argument - 1].byteLength
             );
+          output[value].objectiveCBlockMethod = resolvedObjectiveCMethodName(evidence, tree, index);
+          output[value].objectiveCBlockThread = blockThread(evidence, tree, argumentInput);
         }
         if (
           parameterModes.length >= argument

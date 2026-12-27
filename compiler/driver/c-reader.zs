@@ -367,6 +367,9 @@ function headerDeclarations(
 ): String throws String {
   const included = resolved.byteLength > 0 ? copy resolved : copy header;
   let macroArguments = clangArguments(modulePath, included, language, config);
+  // Apple's headers say which classes any thread may use only when asked. Only
+  // here: clang spells and places other declarations differently with it.
+  if (language.objectiveC) macroArguments.push("-D__SWIFT_ATTR_SUPPORTS_SENDABLE_DECLS=1");
   const macroOptions = Array<String>("-E", "-dD", "-MD", "-MF", copy rulePath, "-");
   for (const option of macroOptions) {
     macroArguments.push(copy option);
@@ -394,6 +397,7 @@ function headerDeclarations(
     pointerWidth: macros.pointerWidth,
     moduleName: copy moduleName,
   });
+  declared.sharedClasses = copy macros.sharedClasses;
   declared.children = childTypes(contracts);
   let output = TextBuffer();
   if (language.cPlusPlus) {

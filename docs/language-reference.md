@@ -1826,7 +1826,8 @@ is a semantic promise that the callable may be invoked concurrently wherever
 its owner is valid. Z therefore uses atomic ownership for a capturing closure's
 environment and recursively checks every capture. The first tier accepts
 primitives, immutable owned snapshots, frozen collections, deeply readonly ARC
-classes, `Mutex<T>`, and other values already proven shareable. Mutable,
+classes, `Mutex<T>`, Objective-C objects whose class is marked safe to share, and
+other values already proven shareable. Mutable,
 borrowed, view, weak, native-without-contract, and main-thread-bound captures
 are rejected.
 
