@@ -222,6 +222,15 @@ export function resolvedParameterSpelling(
   return resolvedSpelling(typedefs, spelling);
 }
 
+// Whether a type is a pointer to a C struct, through any typedef. An
+// Objective-C object is one too, but its nullability is part of its Z type.
+export function pointsToStruct(in typedefs: Typedefs, in spelling: String): boolean {
+  const plain = plainSpelling(spelling);
+  const resolved = resolvedSpelling(typedefs, plain);
+  const target = withoutQualifiers(resolved);
+  return target.startsWith("struct ") && target.endsWith(" *") && !target.startsWith("struct objc_");
+}
+
 // C text behind a pointer to a typedef of `char`, such as `const gchar *`.
 // Clang resolves a typedef only when nothing stands around it.
 export function textSpelling(in typedefs: Typedefs, in spelling: String): Option<String> {

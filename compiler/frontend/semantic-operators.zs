@@ -330,7 +330,12 @@ export function binaryOperatorType(
   if (
     unresolvedOperatorType(modules, moduleIndex, left)
     || unresolvedOperatorType(modules, moduleIndex, right)
-  ) return "";
+  ) {
+    // Comparing gives a boolean whatever the header's types are.
+    const compares = operator == "==" || operator == "!=" || operator == "<" || operator == "<="
+      || operator == ">" || operator == ">=";
+    return compares ? "boolean" : "";
+  }
   if (operator == "&&" || operator == "||") {
     if (left == "boolean" && right == "boolean") return "boolean";
     throw invalidOperator(

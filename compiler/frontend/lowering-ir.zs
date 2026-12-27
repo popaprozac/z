@@ -544,6 +544,8 @@ export struct LoweredExpression {
   closureParameterCount: usize = 0;
   closureParameterModes: Array<String> = Array<String>();
   closureParameterTypes: Array<LoweredType> = Array<LoweredType>();
+  // Whether each parameter is a `view`, whose owner is the caller.
+  closureParameterViews: Array<boolean> = Array<boolean>();
   closureParameterLiveFlags: Array<String> = Array<String>();
   // A block closure written in expression-bodied closures: their parameters,
   // outermost first, with their modes. The block may capture them, though no
@@ -23621,6 +23623,7 @@ function lowerExpressionExpected(
             output[closure].closureParameterTypes.push(
               try lowerModuleTypeName(program, importedTypes, parameterType)
             );
+            output[closure].closureParameterViews.push(stringStartsWith(parameterType, "view "));
           }
           // A worker carrying a `@thread(main)` closure opaquely retains and
           // releases it off main too.
@@ -23728,7 +23731,8 @@ function lowerExpressionExpected(
         if (!closureAsynchronous || asyncSuspension.byteLength == 0) {
           let owned: usize = 0;
           while (owned < parameterNames.length) {
-            if (signature.parameterModes[owned] == "value") {
+            if (signature.parameterModes[owned] == "value"
+              && !stringStartsWith(signature.parameterTypes[owned], "view ")) {
               const ownedType = try lowerModuleTypeName(program, importedTypes, signature.parameterTypes[owned]);
               if (moduleTypeNeedsCleanup(program, importedTypes, ownedType)) {
                 parameterFlags.push(LoweredLiveFlag({
@@ -28183,7 +28187,8 @@ function completeClosureBlockBody(
   let parameterIndex: usize = 0;
   while (parameterIndex < expressions[expressionIndex].closureParameterCount) {
     const type = copy expressions[expressionIndex].closureParameterTypes[parameterIndex];
-    const owned = moduleTypeNeedsCleanup(program, importedTypes, type);
+    const owned = !expressions[expressionIndex].closureParameterViews[parameterIndex]
+      && moduleTypeNeedsCleanup(program, importedTypes, type);
     parameters.push(LoweredClosureCapture({
       name: copy expressions[expressionIndex].labels[3 + parameterIndex],
       type, owned,
@@ -28344,6 +28349,7 @@ function completeClosureBlockBody(
       name: copy expressions[expressionIndex].closureParameterTypes[parameter].name,
     });
     if (expressions[expressionIndex].closureParameterModes[parameter] == "value"
+      && !expressions[expressionIndex].closureParameterViews[parameter]
       && moduleTypeNeedsCleanup(program, importedTypes, parameterType)) {
       const name = copy parameterNames[parameter];
       const guard = ownerLiveFlag(name);

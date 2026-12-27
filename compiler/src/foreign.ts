@@ -510,16 +510,23 @@ function readHeader(
     const resolved = parameters.map(resolvedTypedefSpelling);
     return `${resolvedTypedefSpelling(returnType)} (*)(${resolved.length > 0 ? resolved.join(", ") : "void"})`;
   };
-  // The compiler's own reader spells C text behind a typedef of `char` as text.
-  // The tests compare the two readers, so the stream does as well; this
-  // compiler keeps Clang's spelling.
+  // The compiler's own reader spells C text behind a typedef of `char` as text,
+  // and a pointer to a C struct without nullability. The tests compare the two
+  // readers, so the stream does as well; this compiler keeps Clang's spelling.
   const textSpelling = (spelling: string): string | undefined => {
     const resolved = resolvedTypedefSpelling(spelling);
     return resolved !== spelling && /^(?:const )?char \*$/.test(resolved) ? resolved : undefined;
   };
+  const handleSpelling = (spelling: string): string => {
+    if (!/\b(?:_Nullable|_Nonnull|_Null_unspecified)\b/.test(spelling)) return spelling;
+    const plain = normalizeCType(spelling);
+    const target = stripValueQualifiers(resolvedTypedefSpelling(plain));
+    return /^struct (?!objc_).* \*$/.test(target) ? plain : spelling;
+  };
   const readerSpelling = (type: ForeignTypeSpelling): ForeignTypeSpelling => {
-    const { nativeName } = type;
-    const canonicalNativeName = textSpelling(type.canonicalNativeName ?? nativeName) ?? type.canonicalNativeName;
+    const nativeName = handleSpelling(type.nativeName);
+    const canonicalNativeName = textSpelling(type.canonicalNativeName ?? type.nativeName)
+      ?? (type.canonicalNativeName === undefined ? undefined : handleSpelling(type.canonicalNativeName));
     const written = canonicalNativeName ?? nativeName;
     const resolved = resolvedCallbackSpelling(written) ?? resolvedTypedefSpelling(written);
     return resolved === nativeName
