@@ -4953,6 +4953,35 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(run.stdout, "ok 3 fail 6 ok 5 fail 7\nd4 fail 9 n5 fail -1\n"
       + "ok 8 fail 11 ok 11 fail 13 ok 21\nok 2 fail 6 ok 2 fail 5 ok 0\n");
   }
+  // A `try` in the arguments of a statement's own `try` runs ahead of it, and
+  // what it made is released once the statement ends, failed or not.
+  const tryArgumentsProgram = resolve(directory, "try-arguments");
+  const tryArgumentsBuild = spawnSync(driver, ["build",
+    resolve(projectRoot, "tests/fixtures/native-nested-try-arguments.zs"), tryArgumentsProgram],
+  { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(tryArgumentsBuild.status, 0, tryArgumentsBuild.stderr);
+  const sanitizedTryArguments = resolve(directory, "try-arguments-sanitized");
+  const sanitizedTryArgumentsBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all", `${tryArgumentsProgram}.c`, "-o", sanitizedTryArguments,
+  ], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(sanitizedTryArgumentsBuild.status, 0, sanitizedTryArgumentsBuild.stderr);
+  for (const program of [tryArgumentsProgram, sanitizedTryArguments]) {
+    const run = spawnSync(program, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.trimEnd().replaceAll("\n", " | "), [
+      "drop local | measured 3 | local 3 | drop local | local failed 100 | local failed -1",
+      "drop return | return 3 | drop return | return failed 100 | return failed -1",
+      "drop statement | statement 1 | drop statement | statement failed 100 | statement failed -1",
+      "drop assignment | assignment 30 | drop assignment | assignment 0 | assignment failed -1",
+      "drop deeper+ | drop deeper | deeper 4 | drop deeper+ | drop deeper | deeper 1 | deeper failed -1",
+      "drop method | method 8 | drop method | method 5 | method failed -1",
+      "step 1 | step 2 | drop order | order 6 | step 1 | drop order | order failed 100 | step 1 | order failed -1",
+      "drop field | field 23 | drop field | field failed 100 | field failed -1",
+      "drop closure | closure 3 | drop closure | closure failed 100 | closure failed -1",
+      "drop loaded | lent 3 | drop stored | stored 33 | drop loaded | lent failed 100 | drop stored | stored failed 200 | lent failed -1 | stored failed -1",
+    ].join(" | "));
+  }
   // Closures capture `this` as a parameter named `this` with the method's
   // receiver mode (native lowering stopped with an internal error at each
   // closure form before). Stage 0 refuses every `this` capture.
