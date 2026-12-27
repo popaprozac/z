@@ -6688,6 +6688,33 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.match(stopped.stderr, message, body);
     assert.doesNotMatch(stopped.stdout, /not reached/, body);
   }
+  // Several threads may call a `@thread(any)` closure at once, so it can't
+  // change what it captured, in C's hands or Z's. One call can't overlap itself.
+  const anyThreadProgram = (body: string): string => {
+    writeFileSync(resolve(threadProject, "main.zs"),
+      `import native from "./native-callback-threads.h";\nfunction main(): i32 {\n  let calls: i32 = 0;\n  ${body}\n  return 0;\n}\n`);
+    return resolve(threadProject, "main.zs");
+  };
+  const changesCalls = "native.z_ct_on_any_event(move (value: i32): i32 => { calls = calls + value; return calls; });";
+  for (const body of [
+    changesCalls,
+    "const work: @thread(any) () => void = move (): void => { calls = calls + 1; };\n  work();",
+  ]) {
+    const refused = spawnSync(driver, ["check", anyThreadProgram(body)], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(refused.status, 1, `${body}: ${refused.stderr}`);
+    assert.ok(refused.stderr.includes(
+      'this closure changes "calls", but several threads may call it at once; keep the value in a Mutex',
+    ), `${body}: ${refused.stderr}`);
+  }
+  const threadContract = readFileSync(`${callbackThreads}.h.zd`, "utf8");
+  writeFileSync(resolve(threadProject, "native-callback-threads.h.zd"),
+    threadContract.replace("thread any;\n      invoked repeatedly;", "thread any;\n      invoked once;"));
+  const calledOnce = spawnSync(driver, ["check", anyThreadProgram(changesCalls)], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(calledOnce.status, 0, calledOnce.stderr);
   // A C callback with a context receives opaque handles as borrowed views,
   // enums, and its context anywhere, including through a typedef such as
   // GLib's gpointer; the adapter takes the header's exact signature.
@@ -7124,7 +7151,7 @@ async function main(): i32 {
       ["const plain = native.ZBTPlain.alloc().init();\n  native.ZBT.everywhere(1, move (value: i32): void => { const read = plain.value; });",
         'capture "plain" of type "native.ZBTPlain" is not shareable across arbitrary threads'],
       ["let calls: i32 = 0;\n  native.ZBT.everywhere(1, move (value: i32): void => { calls = calls + value; });",
-        'this block changes "calls", but several threads may call it at once; keep the value in a Mutex'],
+        'this closure changes "calls", but several threads may call it at once; keep the value in a Mutex'],
       ["native.ZBT.everywhere(1, move (value: i32): void => { const main = native.ZBTMainOnly.value(); });",
         'error[Z0711]: method "native.ZBTMainOnly.value" requires thread.main executor context'],
     ] as const) {

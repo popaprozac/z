@@ -855,7 +855,8 @@ atomic closure-environment ownership and accepts only captures proven safe for
 concurrent read-only sharing. The first tier includes primitives, owned
 immutable `String` snapshots, and deeply readonly Z ARC identity. Mutable or
 borrowed captures, `Weak<T>`, views, slices, and native values without a
-compatible sharing contract are rejected.
+compatible sharing contract are rejected. Only `invoked once;` lets the closure
+change a variable it captured, because one call can't overlap itself.
 
 A callback whose native ABI returns a status can opt into typed Z failure:
 
