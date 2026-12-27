@@ -10362,12 +10362,22 @@ function wrapOwnedStorageZType(
   return wrapImplicitOwnedTransfer(tree, input, value, inout output);
 }
 
+// Whether C is given a slice as a pointer and a length: a generated function
+// takes the slice once and checks that the length fits C's type.
+function givesByteBuffer(in resolution: ModuleCallResolution): boolean {
+  for (const argument of resolution.foreignArguments) {
+    if (argument.kind == "bufferLength") return true;
+  }
+  return false;
+}
+
 // The generated function that makes a header call whose result isn't what C
 // returns, or "" for a direct call. An interface's methods share its symbol.
 function foreignWrapperName(in resolution: ModuleCallResolution): String {
   if (
     resolution.kind != "foreign"
-    || (resolution.foreignSuccessValues.length == 0 && !followsComRules(resolution.comCall))
+    || (resolution.foreignSuccessValues.length == 0 && !followsComRules(resolution.comCall)
+      && !givesByteBuffer(resolution))
   ) return "";
   const name = `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
   return resolution.comCall.slot.byteLength > 0 ? `${name}_${resolution.comCall.slot}` : copy name;
@@ -11199,7 +11209,10 @@ function collectForeignLowering(
     if (resolution.objectiveCSelector.byteLength > 0) continue;
     const wrapperName = foreignWrapperName(resolution);
     if (wrapperName.byteLength == 0 || containsForeignWrapper(functions, wrapperName)) continue;
-    if (resolution.errorType.byteLength == 0 && !resolution.comCall.status && followsComRules(resolution.comCall)) {
+    if (
+      resolution.errorType.byteLength == 0
+      && (givesByteBuffer(resolution) || (!resolution.comCall.status && followsComRules(resolution.comCall)))
+    ) {
       let types = Array<LoweredType>();
       for (const parameterType of resolution.parameterTypes) {
         types.push(try lowerModuleTypeName(program, importedTypes, parameterType));
@@ -11213,7 +11226,7 @@ function collectForeignLowering(
         errorType: copy returned,
         parameterTypes: types,
         parameterModes: copy resolution.parameterModes,
-        arguments: Array<ModuleForeignArgument>(),
+        arguments: copy resolution.foreignArguments,
         successValues: Array<String>(),
         comCall: copy resolution.comCall,
         returnType: Option.some(returned),

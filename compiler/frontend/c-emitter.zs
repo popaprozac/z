@@ -7,6 +7,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, 
   LoweredExpression,
   LoweredExpressionKind,
   LoweredEnum,
+  LoweredForeignFunction,
   LoweredFunction,
   LoweredFunctionType,
   LoweredObjCAdapterFactory,
@@ -42,6 +43,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, 
 import { ParsedModule } from "./module-symbols.zs";
 import { Program } from "./parser.zs";
 import {
+  ModuleForeignArgument,
   ModuleGraph,
   ModuleObjCSubclassEntry,
   ModuleObjCSubclassPlan,
@@ -31542,6 +31544,39 @@ function integerMaximumMacro(in name: String): String throws String {
   throw `native numeric conversion does not support integer type ${name}`;
 }
 
+function isByteBufferPart(in argument: ModuleForeignArgument): boolean {
+  return argument.kind == "bufferData" || argument.kind == "bufferLength";
+}
+
+// C's pointer or length, from the slice the generated function was given.
+function appendByteBufferPart(inout output: TextBuffer, in argument: ModuleForeignArgument): void throws String {
+  const member = argument.mode == "inout" ? "->" : ".";
+  if (argument.kind == "bufferData") {
+    // The contract says these are bytes, and that C only reads the ones it was
+    // not lent as `inout`, whatever the header's spelling.
+    output.append(`(${argument.value})parameter_${argument.source}${member}data`);
+    return;
+  }
+  const lengthType = argument.cxxType.byteLength > 0
+    ? copy argument.cxxType
+    : try integerCType(argument.value);
+  output.append(`(${lengthType})parameter_${argument.source}${member}length`);
+}
+
+// C would be told a shorter length than the slice has.
+function appendByteBufferChecks(inout output: TextBuffer, in foreign: LoweredForeignFunction): void throws String {
+  for (const argument of foreign.arguments) {
+    if (argument.kind != "bufferLength") continue;
+    if (
+      argument.value == "usize" || argument.value == "isize"
+      || argument.value == "u64" || argument.value == "i64"
+    ) continue;
+    const member = argument.mode == "inout" ? "->" : ".";
+    const most = try integerMaximumMacro(argument.value);
+    output.append(`  if (parameter_${argument.source}${member}length > (size_t)${most}) {\n    fputs("Z runtime error: \\"${argument.callbackParameter}\\" given to ${argument.callbackFunction} has more bytes than its C length can say\\n", stderr);\n    abort();\n  }\n`);
+  }
+}
+
 function appendCheckedFloatingConversion(
   inout output: TextBuffer,
   in source: String,
@@ -34728,8 +34763,13 @@ function emitLoweredC(
       continue;
     }
     const errorType = try cType(foreign.errorType);
-    output.append("static __attribute__((unused)) Z_");
-    output.append(foreign.resultType);
+    // A call that can't fail returns what C does.
+    const returned = match (in foreign.returnType) {
+      some(type) => try cType(type);
+      none => "";
+    };
+    output.append("static __attribute__((unused)) ");
+    output.append(returned.byteLength > 0 ? copy returned : `Z_${foreign.resultType}`);
     output.append(" ");
     output.append(foreign.wrapperName);
     output.append("(");
@@ -34755,9 +34795,17 @@ function emitLoweredC(
       parameterIndex = parameterIndex + 1;
     }
     if (foreign.parameterTypes.length == 0) output.append("void");
-    output.append(") {\n  ");
-    output.append(errorType);
-    output.append(" status = ");
+    output.append(") {\n");
+    try appendByteBufferChecks(inout output, foreign);
+    if (returned.byteLength == 0) output.append(`  ${errorType} status = `);
+    else {
+      output.append(returned == "void" ? "  " : "  return ");
+      match (in foreign.returnType) {
+        // A handle's type leaves out C's `const`.
+        some(type) => { if (type.kind == LoweredTypeKind.foreignHandleType) output.append(`(${returned})`); }
+        none => {}
+      }
+    }
     output.append(foreign.nativeName);
     output.append("(");
     if (foreign.arguments.length > 0) {
@@ -34766,6 +34814,8 @@ function emitLoweredC(
         if (argumentIndex > 0) output.append(", ");
         if (foreign.arguments[argumentIndex].kind == "fixed") {
           output.append(foreign.arguments[argumentIndex].value);
+        } else if (isByteBufferPart(foreign.arguments[argumentIndex])) {
+          try appendByteBufferPart(inout output, foreign.arguments[argumentIndex]);
         } else {
           const cxxType = view foreign.arguments[argumentIndex].cxxType;
           if (cxxType.byteLength > 0) output.append(`(${cxxType})`);
@@ -34782,6 +34832,10 @@ function emitLoweredC(
         output.append(`${parameterIndex}`);
         parameterIndex = parameterIndex + 1;
       }
+    }
+    if (returned.byteLength > 0) {
+      output.append(");\n}\n\n");
+      continue;
     }
     output.append(");\n  if (");
     let successIndex: usize = 0;

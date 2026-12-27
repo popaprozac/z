@@ -1,0 +1,35 @@
+declare module "native-byte-buffers.h" {
+  export function zbuf_sum(in data: _, length: _): _ {
+    project input: Slice<u8> { data data; length length; }
+  }
+  // The header leaves out `const`: `in` says the function only reads.
+  export function zbuf_sum32(in data: _, count: _): _ {
+    project input: Slice<u8> { data data; length count; }
+  }
+  export function zbuf_first(in data: _, count: _): _ {
+    project input: Slice<u8> { length count; data data; }
+  }
+  export function zbuf_tiny(in data: _, count: _): _ {
+    project input: Slice<u8> { data data; length count; }
+  }
+  export function zbuf_fill(inout to: _, room: _, value: _): _ {
+    project inout destination: Slice<u8> { data to; length room; }
+  }
+  export function zbuf_read(in store: _, inout to: _, room: _, out wrote: _): void throws _ {
+    success 0;
+    project inout destination: Slice<u8> { data to; length room; }
+  }
+  export function zbuf_mix(in left: _, left_count: _, inout right: _, right_count: _): _ {
+    project key: Slice<u8> { data left; length left_count; }
+    project inout bytes: Slice<u8> { data right; length right_count; }
+  }
+  export function zbuf_open(in data: _, length: _): _ | null {
+    deinit zbuf_close;
+    project contents: Slice<u8> { data data; length length; }
+  }
+  export function zbuf_close(move store: _): _;
+  export function zbuf_put(in store: _, in data: _, count: _, mode: _ { fixed ZBUF_COPY; }): void throws _ {
+    success 0;
+    project contents: Slice<u8> { data data; length count; }
+  }
+}
