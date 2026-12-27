@@ -113,6 +113,10 @@ function typeIsThreadShareableInner(
     some(signature) => return signature.threadContract == "thread.any";
     none => {}
   }
+  const nullable = nullableTargetType(typeName);
+  if (nullable.byteLength > 0) {
+    return typeIsThreadShareableInner(modules, moduleIndex, nullable, inout visiting);
+  }
   if (stringStartsWith(typeName, "readonly ")) {
     const target = typeName.copyBytes(9, typeName.byteLength);
     match (genericTypeShape(target)) {
@@ -197,6 +201,7 @@ function typeIsThreadShareableInner(
       if (symbolIsZTrait(symbol)) return false;
       match (in symbol.typeSignature) {
         some(signature) => {
+          if (signature.foreignObjCThreadShare) return signature.executorAffinity.byteLength == 0;
           if (
             signature.foreignNativeName.byteLength > 0
             || signature.executorAffinity.byteLength > 0

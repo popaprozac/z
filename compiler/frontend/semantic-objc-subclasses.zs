@@ -779,6 +779,7 @@ export function prepareNativeObjCSubclassTypes(
         foreignFallbackVariant: copy signature.foreignFallbackVariant,
         foreignObjCSuperName: move declaredBase,
         foreignObjCSubclassingRestricted: signature.foreignObjCSubclassingRestricted,
+        foreignObjCThreadShare: signature.foreignObjCThreadShare,
         foreignObjCAvailability: copy signature.foreignObjCAvailability,
         foreignObjCUnrepresentableMethods: copy signature.foreignObjCUnrepresentableMethods,
         foreignObjCProtocolName: copy signature.foreignObjCProtocolName,

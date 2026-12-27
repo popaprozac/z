@@ -128,6 +128,8 @@ export struct CHeader {
   // Types whose `.zd` contract says that they extend another. One stays also
   // when the header only names its struct.
   children: Array<String> = Array<String>();
+  // Objective-C classes whose objects several threads may use at once.
+  sharedClasses: Array<String> = Array<String>();
   cPlusPlus: boolean = false;
   // The Swift module that wrote a C++ header, whose namespace is the module's.
   swiftModule: String = "";
@@ -606,7 +608,8 @@ export function appendAvailability(inout output: TextBuffer, in item: CAvailabil
   appendOptional(inout output, item.message);
 }
 
-// The thread that a declaration, written in `file`, belongs to.
+// The thread that a declaration, written in `file`, belongs to: "main", "any"
+// for a class whose objects several threads may use at once, or nothing.
 export function appendThread(
   inout output: TextBuffer,
   inout header: CHeader,
@@ -614,7 +617,9 @@ export function appendThread(
   in file: String
 ): void {
   if (runsOnMain(inout header.sources, header.nodes, index, file)) appendName(inout output, "main");
-  else output.append("0");
+  else if (header.nodes[index].kind == "ObjCInterfaceDecl" && listed(header.sharedClasses, header.nodes[index].name)) {
+    appendName(inout output, "any");
+  } else output.append("0");
 }
 
 function appendType(inout output: TextBuffer, inout header: CHeader, index: usize): void {

@@ -30,6 +30,10 @@ export struct CMacros {
   file: String = "";
   macros: Array<Macro> = Array<Macro>();
   indices: Map<String, usize> = Map<String, usize>();
+  // Objective-C classes marked `swift_attr("@Sendable")`, and whether the
+  // declaration being read has that mark so far.
+  sharedClasses: Array<String> = Array<String>();
+  sharedMark: boolean = false;
   // The target's sizes in bytes.
   longWidth: usize = 8;
   pointerWidth: usize = 8;
@@ -96,6 +100,42 @@ function decimal(in text: String, start: usize, end: usize): usize {
   return value;
 }
 
+function spells(in text: String, at: usize, end: usize, in word: String): boolean {
+  if (at + word.byteLength > end) return false;
+  let index: usize = 0;
+  while (index < word.byteLength) {
+    if (text.byteAt(at + index) != word.byteAt(index)) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
+// Looks for a class declaration, or for the mark in front of one, in a line of
+// preprocessed text.
+function readSharedClass(in text: String, start: usize, end: usize, inout result: CMacros): void {
+  let index = start;
+  while (index < end) {
+    const byte = text.byteAt(index);
+    if (byte == 34) {
+      if (index >= start + 11 && spells(text, index - 11, end, "swift_attr(\"@Sendable\")")) result.sharedMark = true;
+      index = index + 1;
+      while (index < end && text.byteAt(index) != 34) {
+        index = index + (text.byteAt(index) == 92 ? usize(2) : usize(1));
+      }
+    } else if (byte == 59 || byte == 125 || (byte == 64 && spells(text, index, end, "@end"))) {
+      result.sharedMark = false;
+    } else if (byte == 64 && spells(text, index, end, "@interface ")) {
+      const name = skipSpaces(text, index + 11);
+      const nameEnd = wordEnd(text, name);
+      const next = skipSpaces(text, nameEnd);
+      const category = next < end && text.byteAt(next) == 40;
+      if (result.sharedMark && !category) result.sharedClasses.push(text.copyBytes(name, nameEnd));
+      result.sharedMark = false;
+    }
+    index = index + 1;
+  }
+}
+
 // Reads what the running `clang -E -dD` prints. `path` is the header's own
 // path, empty when clang finds the header itself.
 export function readMacros(in path: String, in headerName: String): CMacros {
@@ -117,6 +157,7 @@ export function readMacros(in path: String, in headerName: String): CMacros {
       end = end + 1;
     }
     if (text.byteAt(start) != 35) {
+      readSharedClass(text, start, end, inout result);
       currentLine = currentLine + 1;
       start = end + 1;
       continue;

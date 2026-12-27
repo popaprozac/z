@@ -305,12 +305,12 @@ Broader contracts still use the Stage-0 compiler.
 | `project bytes: Slice<u8> { data buffer; length size * count; }` in a callback body | Project native callback byte parameters into one named borrowed `Slice<u8>` callback argument | Every named callback parameter and its native type are checked against the typedef |
 | `failure N;` in a callback body | Return numeric native value `N` if the Z callback throws | Checked against the nested callback's native return type, not the enclosing foreign function return |
 | `failure CONSTANT;` in a callback body | Return a header-defined native failure value if the Z callback throws | The constant must exist and be compatible with the callback return type; the thrown Z payload is destroyed at the boundary |
-| `thread caller;` | Callback invocation and release remain on the registering thread. A C callback without a `thread` line means the same | Escaping closure environment uses ordinary thread-local ownership; a closure written in a call made from `@thread(main)` code may use main-thread state. Native code checks the thread each time C calls or releases the closure, and stops the program on another one |
+| `thread caller;` | Callback invocation and release remain on the registering thread. A C callback without a `thread` line means the same; for an Objective-C block without one, Z decides from what the closure holds | Escaping closure environment uses ordinary thread-local ownership; a closure written in a call made from `@thread(main)` code may use main-thread state. Native code checks the thread each time C calls or releases the closure, and stops the program on another one; a block made on main cleans up there instead |
 | `thread any;` | Callback invocation and release may occur on arbitrary threads, including overlapping invocations | Escaping closure environment uses atomic ownership, every capture must satisfy Z's conservative concurrent-shareability rules, and C/Objective-C adapters enter the active Z runtime for bounded invocation and release |
 | `copy;` | Native value has usable copy construction | Enables `copy value` and copying aggregate storage that contains it |
 | `move;` | Native value has usable move construction | Enables ownership transfer and `std::move` lowering |
 | `thread { transfer; }` | One unique owner may cross to another native thread | Separate trusted fact from ordinary move construction |
-| `thread { share; }` | Native identity may be shared across native threads | Stronger than transfer and therefore cannot be combined with it |
+| `thread { share; }` | Native identity may be shared across native threads | Stronger than transfer and therefore cannot be combined with it. On an Objective-C class, which needs no other fact, a `thread any` block may hold its objects, as when the header marks it `NS_SWIFT_SENDABLE` |
 | `thread { ... deinit; }` | Destruction is permitted on the receiving thread | Required by the first unique native-owner `thread.spawn` tier |
 
 ## Discriminated native unions
@@ -737,7 +737,7 @@ These are semantic mappings, not textual rewrites:
 | Clang `swift_attr("@UIActor")` / `swift_attr("@MainActor")` | Imported automatically | Z treats the declaration as `@thread(main)` and enforces the same executor boundary |
 | Swift `@MainActor` in a `z.json`-declared Swift target | Imported automatically from the emitted symbol graph | Generated Objective-C headers erase actor isolation; Z merges the toolchain graph with the header-derived declaration |
 | Legacy native UI type or method without actor metadata | `.zd` `@thread(main)` fallback or reviewed shipped API notes | The affinity enters the same FIIR field as a compiler-derived fact |
-| Objective-C/Swift static method with an escaping block | `export function Type.method(..., move completion: _)` plus `callback completion { thread ...; }` | Native block owns the Z closure under ARC; `.zd` supplies the thread guarantee absent from the header |
+| Objective-C/Swift static method with an escaping block | `export function Type.method(..., move completion: _)` plus `callback completion { thread ...; }` | Native block owns the Z closure under ARC; `.zd` supplies the thread guarantee absent from the header; without one, a closure that isn't safe to share is checked to stay on its thread |
 | Objective-C/Swift exactly-once completion method | The escaping-block contract with `invoked once;` plus `async completion;` | Keeps the raw overload and synthesizes an infallible `async method(...): T`; zero callback values produce `void`, one scalar or non-null Objective-C object produces `T` |
 | Objective-C/Swift value/error completion method | `async completion(value, error) { return value; throw error; }` | Names callback positions and synthesizes `async method(...): T throws E`, surfaced as `Task<T, E>` |
 
@@ -803,7 +803,8 @@ ordinary Z capture, storage, and aggregate-shareability checks still prevent
 the reference from escaping into unrelated cross-thread state. This permits
 SDK completion handlers that explicitly deliver immutable result objects on a
 background thread without treating every Objective-C class as globally
-shareable.
+shareable. A block may hold an object from outside it when the class is marked
+`NS_SWIFT_SENDABLE` or its `export type` entry has `thread { share; }`.
 
 `invoked repeatedly` means zero or more invocations. Every owner-tied callback
 connection requires it, but it is not connection-specific: a call-scoped

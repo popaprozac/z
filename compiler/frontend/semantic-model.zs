@@ -301,6 +301,12 @@ export struct ModuleSemanticEvidence {
   staticMethodValues: Array<ModuleStaticMethodValue> = Array<ModuleStaticMethodValue>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
+  // How often something checked so far needed thread.main and was on it.
+  mainThreadUses: usize = 0;
+  // Each closure passed as an Objective-C block, by offset: 0 where any thread
+  // may call it, 1 where only the thread that made it may, and 2 where that
+  // thread must also be the one to let go of what it holds.
+  blockThreads: Map<usize, usize> = Map<usize, usize>();
   // Derived lookup state; expressionResolutions remains the protocol truth.
   expressionResolutionIndices: Map<usize, usize> = Map<usize, usize>();
   // Borrowing is determined in the lexical scope, including closure parameters
@@ -713,6 +719,9 @@ export struct ModuleMethodSignature {
   objectiveCParameterNativeTypes: Array<String> = Array<String>();
   objectiveCParameterProtocols: Array<ModuleObjCParameterProtocolSignature> =
     Array<ModuleObjCParameterProtocolSignature>();
+  // For each argument, what the contract says of the block: "caller", "any",
+  // "once" where any thread calls it one time, or "".
+  objectiveCBlockThreads: Array<String> = Array<String>();
   objectiveCRequired: boolean = true;
   objectiveCReturnsInstanceType: boolean = false;
   objectiveCDesignatedInitializer: boolean = false;
@@ -784,6 +793,8 @@ export readonly class ModuleTypeSignature {
   foreignFallbackVariant: String;
   foreignObjCSuperName: String;
   foreignObjCSubclassingRestricted: boolean;
+  // Several threads may use one object of this Objective-C class at once.
+  foreignObjCThreadShare: boolean;
   foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>;
   // Retain rejected ABI declarations for subclass validation without making
   // them available through ordinary method lookup or completion.
@@ -829,6 +840,7 @@ export function moduleTypeSignatureWithMethods(
     foreignFallbackVariant: copy signature.foreignFallbackVariant,
     foreignObjCSuperName: copy signature.foreignObjCSuperName,
     foreignObjCSubclassingRestricted: signature.foreignObjCSubclassingRestricted,
+    foreignObjCThreadShare: signature.foreignObjCThreadShare,
     foreignObjCAvailability: copy signature.foreignObjCAvailability,
     foreignObjCUnrepresentableMethods: copy signature.foreignObjCUnrepresentableMethods,
     foreignObjCProtocolName: copy signature.foreignObjCProtocolName,

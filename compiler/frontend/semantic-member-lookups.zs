@@ -144,6 +144,8 @@ export struct NativeMethodCallShape {
   objectiveCNativeReturnType: String;
   objectiveCParameterNativeTypes: Array<String>;
   objectiveCParameterProtocols: Array<ModuleObjCParameterProtocolSignature>;
+  // As ModuleMethodSignature.objectiveCBlockThreads.
+  objectiveCBlockThreads: Array<String> = Array<String>();
   objectiveCSelectorCallbacks: Array<ModuleObjCSelectorCallbackSignature> = Array<ModuleObjCSelectorCallbackSignature>();
   objectiveCConsumesSelf: boolean = false;
   objectiveCConsumedParameters: Array<usize> = Array<usize>();
@@ -930,6 +932,7 @@ function methodShapeAt(
     ),
     objectiveCParameterNativeTypes: nativeParameterTypes,
     objectiveCParameterProtocols: nativeParameterProtocols,
+    objectiveCBlockThreads: copy method.objectiveCBlockThreads,
     objectiveCSelectorCallbacks: selectorCallbacks,
     objectiveCConsumesSelf: method.objectiveCConsumesSelf,
     objectiveCConsumedParameters: copy method.objectiveCConsumedParameters,

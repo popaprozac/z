@@ -303,6 +303,10 @@ export struct NativeForeignObjCParameterContract {
   nativeType: String;
   protocols: Array<String>;
   consumed: boolean;
+  // What the contract says of a block: the threads that call it, "caller" or
+  // "any", or "" where it says nothing; and whether it is called only once.
+  blockThread: String = "";
+  blockOnce: boolean = false;
 }
 
 export struct NativeForeignObjCMethodContract {
@@ -336,6 +340,8 @@ export struct NativeForeignObjCInterfaceContract {
   subclassingRestricted: boolean;
   availability: Array<NativeForeignObjCAvailabilityContract>;
   executorAffinity: String;
+  // Several threads may use one object at once.
+  threadShare: boolean;
   methods: Array<NativeForeignObjCMethodContract>;
   properties: Array<NativeForeignObjCPropertyContract>;
 }
@@ -1833,8 +1839,10 @@ function parseType(
       claim,
     });
   }
-  const hasLifecycle = copyable || movable || deinitDeclared || threadDeclared;
-  if (discriminantMember.byteLength > 0 && hasLifecycle) {
+  // A `thread` line alone is for an Objective-C class, which only the header
+  // knows: validateValueLifecycleContracts refuses it for a value type.
+  const hasLifecycle = copyable || movable || deinitDeclared;
+  if (discriminantMember.byteLength > 0 && (hasLifecycle || threadDeclared)) {
     throw contractErrorAt(
       cursor,
       line,
@@ -1862,6 +1870,7 @@ function parseType(
     discriminantMember.byteLength == 0
     && fieldProjections.length == 0
     && !hasLifecycle
+    && !threadDeclared
     && executorAffinity.byteLength == 0
   ) {
     throw contractErrorAt(
@@ -3608,8 +3617,13 @@ function validateValueLifecycleContracts(
   for (const contract of contracts.types) {
     place = ContractPlace({ line: contract.line, column: contract.column });
     if (!contract.copyable && !contract.movable && !contract.deinitDeclared) {
-      if (contract.executorAffinity.byteLength > 0 && contract.share.byteLength == 0 && !declaresForeignType(declarations, contract.name)) {
+      const threaded = contract.threadShare || contract.threadTransfer || contract.threadDeinit;
+      if ((threaded || contract.executorAffinity.byteLength > 0)
+        && contract.share.byteLength == 0 && !declaresForeignType(declarations, contract.name)) {
         throw `declaration names unknown foreign type "${contract.name}"`;
+      }
+      if (threaded && !declaresObjCClass(declarations, contract.name)) {
+        throw `foreign value type "${contract.name}" must declare deterministic deinit`;
       }
       continue;
     }
@@ -4852,10 +4866,15 @@ function foreignTypeContractDeclarationIndex(
   throw `declaration names unknown foreign type "${name}"`;
 }
 
-function declaresForeignType(in declarations: RawForeignModuleDeclarations, in name: String): boolean {
+function declaresObjCClass(in declarations: RawForeignModuleDeclarations, in name: String): boolean {
   for (const object of declarations.objectiveCInterfaces) {
-    if (object.exportName == name) return true;
+    if (object.exportName == name || object.className == name) return true;
   }
+  return false;
+}
+
+function declaresForeignType(in declarations: RawForeignModuleDeclarations, in name: String): boolean {
+  if (declaresObjCClass(declarations, name)) return true;
   return match (attempt foreignTypeContractDeclarationIndex(declarations, name)) {
     success(_) => true;
     failure(_) => false;
@@ -5284,6 +5303,42 @@ function normalizedObjCParameter(
   });
 }
 
+// What a contract says of the block a method takes at `parameterIndex`.
+function blockContract(
+  in declarations: RawForeignModuleDeclarations,
+  in contracts: RawForeignContractSet,
+  in method: RawForeignObjCMethod,
+  in ownerType: String,
+  parameterIndex: usize
+): Option<RawForeignCallbackContract> {
+  if (!isObjCBlock(declarations.objectiveCParameters[method.parameterStart + parameterIndex])) {
+    return Option<RawForeignCallbackContract>.none;
+  }
+  for (const contract of contracts.functions) {
+    if (
+      contract.name != `${ownerType}.${method.baseName}`
+      || !selectorMethodParametersMatch(declarations, method, contract)
+    ) continue;
+    for (const callback of contract.callbacks) {
+      if (callback.parameter == contract.parameters[parameterIndex].name) return Option.some(copy callback);
+    }
+  }
+  return Option<RawForeignCallbackContract>.none;
+}
+
+// The type of a function that any thread may call, several at once.
+function anyThreadFunctionType(in typeName: String): String {
+  match (nativeFunctionSignature(typeName)) {
+    some(signature) => {
+      let shared = copy signature;
+      shared.threadContract = "thread.any";
+      return nativeFunctionTypeName(in shared);
+    }
+    none => {}
+  }
+  return copy typeName;
+}
+
 function objcMethodParameterCapability(
   in contracts: RawForeignContractSet,
   in method: RawForeignObjCMethod,
@@ -5530,13 +5585,24 @@ function normalizedObjCMethod(
       ownerType,
       parameterIndex
     );
-    const parameter = normalizedObjCParameter(
+    let parameter = normalizedObjCParameter(
       declarations,
       declarations.objectiveCParameters[
         method.parameterStart + parameterIndex
       ],
       in capability
     );
+    match (blockContract(declarations, contracts, method, ownerType, parameterIndex)) {
+      some(callback) => {
+        parameter.blockThread = copy callback.thread;
+        parameter.blockOnce = callback.cardinality == "once";
+        if (callback.thread == "any") {
+          const anyThread = anyThreadFunctionType(parameter.typeName);
+          parameter.typeName = copy anyThread;
+        }
+      }
+      none => {}
+    }
     if (parameter.typeName.byteLength == 0) representable = false;
     parameters.push(move parameter);
     parameterIndex = parameterIndex + 1;
@@ -5881,9 +5947,11 @@ function normalizedObjCInterfaces(
       none => {}
     }
     let executorAffinity = "";
+    let threadShare = false;
     match (in declaration.executorAffinity) {
       some(affinity) => {
         if (affinity == "main") executorAffinity = "thread.main";
+        else if (affinity == "any") threadShare = true;
         else executorAffinity = affinity.copyBytes(0, affinity.byteLength);
       }
       none => {}
@@ -5895,6 +5963,19 @@ function normalizedObjCInterfaces(
     );
     if (contractedAffinity.byteLength > 0) {
       executorAffinity = contractedAffinity;
+      threadShare = false;
+    }
+    for (const contract of contracts.types) {
+      if (contract.name != declaration.exportName && contract.name != declaration.className) continue;
+      if (!contract.threadShare && !contract.threadTransfer && !contract.threadDeinit) continue;
+      place = ContractPlace({ line: contract.line, column: contract.column });
+      if (contract.threadTransfer || contract.threadDeinit) {
+        throw `Objective-C class "${contract.name}" takes only \`thread { share; }\`: any thread may already let go of its objects`;
+      }
+      if (executorAffinity == "thread.main") {
+        throw `Objective-C class "${contract.name}" belongs to the main thread, so its objects cannot be shared across threads`;
+      }
+      threadShare = true;
     }
     interfaces.push(NativeForeignObjCInterfaceContract({
       name: declaration.exportName.copyBytes(
@@ -5909,6 +5990,7 @@ function normalizedObjCInterfaces(
       subclassingRestricted: declaration.subclassingRestricted,
       availability,
       executorAffinity,
+      threadShare,
       methods: try normalizedObjCMethods(
         declarations,
         declaration.methodStart,
