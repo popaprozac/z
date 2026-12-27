@@ -34,6 +34,7 @@ import type {
   ForeignFunctionOverload,
   ForeignModuleIR,
   ForeignModuleDeclarations,
+  ForeignTypeSpelling,
   ForeignNamedType,
   ForeignObjCInterface,
   ForeignObjCMethod,
@@ -59,6 +60,7 @@ export type ForeignModule = ForeignModuleIR & {
 type HeaderInfo = ForeignModuleIR;
 type ImportedHeader = {
   readonly declarations: ForeignModuleDeclarations;
+  readonly readerSpellings: (declarations: ForeignModuleDeclarations) => ForeignModuleDeclarations;
   readonly ir: HeaderInfo;
 };
 
@@ -248,7 +250,10 @@ export function resolveForeignFunctionDeclarationStreams(
   )) {
     streams.set(
       moduleName,
-      encodeForeignFunctionDeclarationStream(resolved.header.declarations, targetIntegerWidths().long),
+      encodeForeignFunctionDeclarationStream(
+        resolved.header.readerSpellings(resolved.header.declarations),
+        targetIntegerWidths().long,
+      ),
     );
   }
   return streams;
@@ -271,7 +276,10 @@ export function resolveForeignFunctionDeclarationStream(
       `foreign declaration producer did not resolve ${JSON.stringify(declaration.header)}`,
     );
   }
-  return encodeForeignFunctionDeclarationStream(resolved.header.declarations, targetIntegerWidths().long);
+  return encodeForeignFunctionDeclarationStream(
+    resolved.header.readerSpellings(resolved.header.declarations),
+    targetIntegerWidths().long,
+  );
 }
 
 function resolveImportedHeaders(
@@ -502,6 +510,36 @@ function readHeader(
     const resolved = parameters.map(resolvedTypedefSpelling);
     return `${resolvedTypedefSpelling(returnType)} (*)(${resolved.length > 0 ? resolved.join(", ") : "void"})`;
   };
+  // The compiler's own reader spells C text behind a typedef of `char` as text.
+  // The tests compare the two readers, so the stream does as well; this
+  // compiler keeps Clang's spelling.
+  const textSpelling = (spelling: string): string | undefined => {
+    const resolved = resolvedTypedefSpelling(spelling);
+    return resolved !== spelling && /^(?:const )?char \*$/.test(resolved) ? resolved : undefined;
+  };
+  const readerSpelling = (type: ForeignTypeSpelling): ForeignTypeSpelling => {
+    const { nativeName } = type;
+    const canonicalNativeName = textSpelling(type.canonicalNativeName ?? nativeName) ?? type.canonicalNativeName;
+    const written = canonicalNativeName ?? nativeName;
+    const resolved = resolvedCallbackSpelling(written) ?? resolvedTypedefSpelling(written);
+    return resolved === nativeName
+      ? { nativeName, canonicalNativeName }
+      : { nativeName, canonicalNativeName, resolvedNativeName: resolved };
+  };
+  const readerSpellings = (declarations: ForeignModuleDeclarations): ForeignModuleDeclarations => ({
+    ...declarations,
+    functions: new Map([...declarations.functions].map(([name, declaration]) => [name, {
+      ...declaration,
+      overloads: declaration.overloads.map((overload) => ({
+        ...overload,
+        returnType: readerSpelling(overload.returnType),
+        parameters: overload.parameters.map((parameter) => ({ ...parameter, type: readerSpelling(parameter.type) })),
+      })),
+    }])),
+    namedTypes: new Map([...declarations.namedTypes].map(([name, type]) => [name, type.kind === "record"
+      ? { ...type, nativeFields: type.nativeFields.map((field) => ({ ...field, cName: textSpelling(field.cName) ?? field.cName })) }
+      : type])),
+  });
   const functionDeclarations = new Map<string, ForeignFunctionDeclaration>();
   visitWithNamespaces(root, (node, namespaces) => {
     if (node.kind !== "FunctionDecl" || !node.name || !node.type?.qualType) return;
@@ -687,6 +725,7 @@ function readHeader(
   );
   return {
     declarations: produced,
+    readerSpellings,
     ir: {
       producer: produced.producer,
       functions: contracts.functions,

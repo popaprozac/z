@@ -263,7 +263,7 @@ Broader contracts still use the Stage-0 compiler.
 | `@thread(main)` above `export type Name { ... }` | Combine executor isolation with native value lifecycle facts | Affinity is independent from copy/move/deinit capability |
 | `@thread(main)` above `export function name(...): _` | Isolate a native function or Objective-C method | Calls require proven main-executor context; async code on another thread calls it with `await`, which runs it on main; the native ABI is unchanged |
 | `_` | Infer the ABI type from the header | Never means dynamic or untyped |
-| `_` matching fixed C `const char *` | Infer an intrinsically borrowed `cstring` input | A `cstring` or owned Z `String` may be passed for the call; owned `String` storage is lent without a copy or ownership transfer |
+| `_` matching fixed C `const char *` | Infer an intrinsically borrowed `cstring` input | A `cstring` or owned Z `String` may be passed for the call; owned `String` storage is lent without a copy or ownership transfer. A typedef of `char`, such as GLib's `gchar`, counts as `char` |
 | `_ \| null` | Expose a header pointer/reference as nullable | Requires a compatible native pointer/reference representation |
 | `null` parameter type | Caller must supply literal `null`; no other value inhabits the parameter type | Requires a native pointer and emits `NULL` without introducing a raw pointer type |
 | `in name: _` | Read-only, call-scoped borrow | Typically `const T *`, `const T &`, or a call-only callback |
@@ -510,9 +510,12 @@ result of a shared type declares it:
 
 A shared result without one of them is an error, and so is `deinit` on the
 result, since the type names the release. An `in` parameter borrows the
-handle for the call without taking a reference. A shared type accepts only
-`share`, `sink`, `deinit`, and `@thread(main)`. A shared handle cannot yet be
-produced through an `out` parameter or held in an async function's frame.
+handle for the call without taking a reference. A C struct that holds a shared
+type by value, as an object holds its parent, hides that field.
+
+A shared type accepts only `share`, `sink`, `deinit`, and `@thread(main)`. A
+shared handle cannot yet be produced through an `out` parameter or held in an
+async function's frame.
 
 ## Ordinary byte buffers
 

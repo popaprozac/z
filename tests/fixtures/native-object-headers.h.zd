@@ -1,0 +1,16 @@
+declare module "native-object-headers.h" {
+  export type ZOhObject { share z_oh_ref; deinit z_oh_unref; }
+  export function z_oh_object(): _ { borrowed; }
+  export function z_oh_lent_length(in text: _): _;
+  export function z_oh_name(in object: _): view cstring { borrowed from object; }
+  export function z_oh_nickname(in object: _): view cstring { borrowed from object; }
+  export function z_oh_on(in instance: ZOhObject, signal: "clicked", move handler: _, data: _, release: _): _ {
+    callback handler {
+      context data;
+      deinit release;
+      thread caller;
+      invoked repeatedly;
+      type (in object: ZOhObject, data: _) => void;
+    }
+  }
+}
