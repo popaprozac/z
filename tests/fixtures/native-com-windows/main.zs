@@ -11,9 +11,10 @@ function describe(in item: com.IPersist): String throws com.HRESULT {
   if (!(item instanceof com.IMoniker)) return "not a moniker";
   const second = try com.CreateItemMoniker("!", "café 😀");
   const both = try item.ComposeWith(second, false);
-  const name = try nameOf(both);
+  // MKSYS_ITEMMONIKER is 4, and MKSYS_GENERICCOMPOSITE is 1.
+  const kinds = `${try second.IsSystemMoniker()} ${try both.IsSystemMoniker()}`;
   const same = try item.Hash() == try item.Hash();
-  return `${name} ${same}`;
+  return `${try nameOf(second)} ${kinds} ${same}`;
 }
 
 function visit(): void throws com.HRESULT {
