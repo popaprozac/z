@@ -6497,7 +6497,7 @@ test("runs the Zapp worker and main-thread publication natively", () => {
     // `main` starts and drives while it waits.
     assert.match(emission.stdout, /frame->child = z_stage1_async_hop_start\(task->executor, /);
     assert.match(emission.stdout, /z_stage1_async_main_executor_start\(\);/);
-    assert.match(emission.stdout, /z_stage1_sleep\(10\)/);
+    assert.match(emission.stdout, /z_stage1_sleep\(UINT64_C\(10\)\)/);
 
     const executable = resolve(directory, "zapp");
     const compilation = spawnSync(

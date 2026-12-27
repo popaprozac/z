@@ -124,7 +124,13 @@ import {
   collectionHasCapacity,
   throwingGeneratorHandleType,
 } from "./semantic-intrinsics.zs";
-import { NativeStandardCallShape, namespaceHeader, nativeStandardCall, requireEmbeddedFile } from "./semantic-standard-library.zs";
+import {
+  NativeStandardCallShape,
+  namespaceHeader,
+  nativeStandardCall,
+  requireEmbeddedFile,
+  timeCall,
+} from "./semantic-standard-library.zs";
 import {
   substituteAggregateDeclaration,
   substituteConstructorDeclaration,
@@ -15192,6 +15198,17 @@ function inferExpressionNodeKind(
         tree.nodes[calleeIndex].line,
         tree.nodes[calleeIndex].column
       );
+      let timeExport = "";
+      if (importedStandardType(module, base, "std/time", "sleep")) timeExport = "sleep";
+      if (importedStandardType(module, base, "std/time", "delay")) timeExport = "delay";
+      if (timeExport.byteLength > 0) {
+        const standard = timeCall(timeExport);
+        const timeArguments = callArgumentNodes(children);
+        const substitutions = Array<NativeValueBinding>();
+        return try inferStandardCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+          timeArguments, inout bindings, "", "", standard.name, standard.signature, substitutions,
+          moduleIndex, moduleSymbolIndex(modules[moduleIndex], base), "standard", inout evidence);
+      }
       if (isIntegerTypeName(base) || isFloatTypeName(base)) {
         if (children.length != 2) {
           throw resolutionError(

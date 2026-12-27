@@ -86,7 +86,9 @@ export class NativeSemanticIndex {
           || (resolution.kind === "staticMethod"
             && target.kind !== "struct" && target.kind !== "class")
           || (resolution.kind === "constructor" && target.kind !== "class")
-          || (resolution.kind === "standard" && target.kind !== "namespace")
+          // `sleep` and `delay` are called by their own imported names.
+          || (resolution.kind === "standard" && target.kind !== "namespace"
+            && !(target.kind === "imported" && ["sleep", "delay"].includes(resolution.targetName)))
           || ((resolution.kind === "objectiveCDataCopy" || resolution.kind === "objectiveCDataBorrow")
             && target.kind !== "namespace")
         ) {

@@ -455,6 +455,14 @@ function mathCall(
   }));
 }
 
+// `sleep(milliseconds)` and `await delay(milliseconds)`, called by the names
+// std/time exports them under.
+export function timeCall(in exportedName: String): NativeStandardCallShape {
+  let signature = standardSignature(Array<String>("value"), Array<String>("u64"), "void", "");
+  signature.asynchronous = exportedName == "delay";
+  return NativeStandardCallShape({ name: copy exportedName, signature });
+}
+
 export function nativeStandardCall(
   in program: Program,
   in namespaceName: String,
