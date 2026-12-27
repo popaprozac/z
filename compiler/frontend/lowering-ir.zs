@@ -31262,7 +31262,6 @@ function collectNestedTryExpressions(
 ): void throws String {
   if (tree.nodes[index].kind == ExpressionKind.closureExpression) return;
   if (tree.nodes[index].kind == ExpressionKind.tryExpression) {
-    if (!includeRoot) return;
     if (tree.nodes[index].children.length != 1) {
       throw "native nested try lowering received a malformed try expression";
     }
@@ -31273,7 +31272,8 @@ function collectNestedTryExpressions(
       true,
       inout output
     );
-    output.push(index);
+    // The statement makes its own outermost call.
+    if (includeRoot) output.push(index);
     return;
   }
   if (
