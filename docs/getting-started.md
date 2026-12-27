@@ -543,15 +543,30 @@ locals, type parameters, namespaces, and compiler attributes. A name the check
 did not resolve gets no token, so the TextMate grammar colors it. Before an
 edit's check finishes, and for names a check with errors leaves out, keywords
 and attributes are colored from the text and names keep their earlier colors
-outside the text edited since; each finished check refreshes them. Completion
-still comes from Stage 0, so code that only the native compiler accepts can
-lose it. When `z lsp` cannot start, the extension says so once
+outside the text edited since; each finished check refreshes them. The
+extension's completion still comes from Stage 0, so code that only the native
+compiler accepts can lose it. When `z lsp` cannot start, the extension says so once
 and Stage 0 answers everything: diagnostics then come from `z check` when a
 file opens or saves, or, without a native `z`, from the Stage 0 checker as you
 type. A `z check` can take several seconds: the status bar shows it while it
 runs, and a save during a check lets it finish, then checks the latest saved
 text once more. Saving unchanged text reuses the last result unless another
 file was saved since.
+
+`z lsp` answers completion too, for any client that asks it: the members after
+a `.`, the names in scope, what an import can name, argument labels, the
+fields a struct literal or a pattern has yet to name, attributes after `@`,
+and, in a `.zd`, the header's own names and what each block takes. It leaves
+out names the file cannot use, such as another type's private fields. One
+answer holds at most 2,500 items, and typing more of a name asks again.
+
+A long check does not hold up an answer. When the last check took at most
+150 ms, `z lsp` checks the edited text before it answers; otherwise it answers
+from the last finished check and reads only the edited declaration again. A
+message that arrives during a check stops it, and the check starts over at the
+next pause. Hover and definitions wait for a full check only when the file
+itself changed since the last one. On Windows a check that has started runs to
+its end first.
 
 Stage 0's editor information is error-tolerant. A semantic diagnostic does not
 erase the rest of the document: Z keeps syntax-derived highlighting and local
@@ -570,8 +585,8 @@ setting.
 Another LSP client can start either server directly:
 
 ```sh
-z lsp        # hover, definitions, diagnostics, and semantic highlighting
-bun run lsp  # Stage 0: completion, and the rest
+z lsp        # hover, definitions, completion, diagnostics, and semantic highlighting
+bun run lsp  # Stage 0
 ```
 
 ## Where to continue

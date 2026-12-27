@@ -385,6 +385,17 @@ function expectText(
   cursor.index = cursor.index + 1;
 }
 
+// The next word of a block that is not at its `}`. A file that ends there is
+// an error.
+function takeFact(inout cursor: ForeignContractCursor): String throws String {
+  if (cursor.tokens[cursor.index].kind == TokenKind.eof) {
+    throw contractError(cursor, "expected \"}\" before the end of the Z declaration file");
+  }
+  const fact = copy cursor.tokens[cursor.index].text;
+  cursor.index = cursor.index + 1;
+  return fact;
+}
+
 function expectIdentifier(
   inout cursor: ForeignContractCursor,
   in description: String
@@ -557,11 +568,7 @@ function parseParameter(
   if (atText(cursor, "{")) {
     cursor.index = cursor.index + 1;
     while (!atText(cursor, "}")) {
-      const fact = cursor.tokens[cursor.index].text.copyBytes(
-        0,
-        cursor.tokens[cursor.index].text.byteLength
-      );
-      cursor.index = cursor.index + 1;
+      const fact = try takeFact(inout cursor);
       if (fact == "fixed") {
         if (fixedValue.byteLength > 0) {
           throw contractError(
@@ -896,11 +903,7 @@ function parseFunction(
     if (atText(cursor, "{")) {
       cursor.index = cursor.index + 1;
       while (!atText(cursor, "}")) {
-        const fact = cursor.tokens[cursor.index].text.copyBytes(
-          0,
-          cursor.tokens[cursor.index].text.byteLength
-        );
-        cursor.index = cursor.index + 1;
+        const fact = try takeFact(inout cursor);
         if (fact == "async") {
           if (asyncCallback.byteLength > 0) {
             throw contractError(
@@ -942,11 +945,7 @@ function parseFunction(
           try expectText(inout cursor, ")");
           try expectText(inout cursor, "{");
           while (!atText(cursor, "}")) {
-            const projection = cursor.tokens[cursor.index].text.copyBytes(
-              0,
-              cursor.tokens[cursor.index].text.byteLength
-            );
-            cursor.index = cursor.index + 1;
+            const projection = try takeFact(inout cursor);
             if (projection == "return") {
               if (asyncReturnBinding.byteLength > 0) {
                 throw contractError(
@@ -1014,11 +1013,7 @@ function parseFunction(
             methodByte = methodByte + 1;
           }
           while (!atText(cursor, "}")) {
-            const callbackFact = cursor.tokens[cursor.index].text.copyBytes(
-              0,
-              cursor.tokens[cursor.index].text.byteLength
-            );
-            cursor.index = cursor.index + 1;
+            const callbackFact = try takeFact(inout cursor);
             if (callbackFact == "target") {
               if (target.byteLength > 0) throw contractError(cursor, `callback "${callbackParameter}" cannot declare target more than once`);
               target = try expectNativeName(inout cursor, "a native object parameter name after target");

@@ -11,10 +11,11 @@ import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import { parseForeignContracts } from "../frontend/foreign-contracts.zs";
 import { Token, TokenKind, keywordKind, tokenizeAll } from "../frontend/lexer.zs";
+import { beginInterruptibleCheck, endInterruptibleCheck, inputReadyWithin } from "../frontend/check-interrupt.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
-import { canonicalModulePath, iterationModulePath, iterationModuleSource, normalizedModulePath } from "../frontend/module-paths.zs";
+import { canonicalModulePath, iterationModulePath, normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
-import { functionSymbolIndexAt, moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
+import { functionSymbolIndexAt, moduleSymbolIndex } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
 import { staticMethodValueAt, symbolVisibleToModule } from "../frontend/semantic-evidence.zs";
 import { resolvedMember } from "../frontend/program-metadata.zs";
@@ -24,8 +25,15 @@ import {
 } from "../frontend/semantic-model.zs";
 import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
+import { CompletionItem, sourceCompletions, textCompletions } from "./completion.zs";
+import { contractCompletions, contractSpecifier } from "./contract-completion.zs";
 import {
-  SourceCache, existingForeignContract, readSourceText, removeOverlay, setOverlay,
+  SymbolTarget, byteIndexAt, declarationText, declaredSymbol, enclosingBrackets, isIdentifierByte, isSpaceByte,
+  lineStartByte, moduleIndexForPath, parameterList, sourceOf, symbolAt, tokenStarts, utf16Between, utf16Units,
+  utf8Length,
+} from "./declaration-text.zs";
+import {
+  SourceCache, existingForeignContract, keepHeader, removeOverlay, setOverlay,
 } from "./foreign-project.zs";
 import { NativeProject, loadCachedProject, validateExecutableEntry } from "./project-loader.zs";
 import { loadProjectConfig } from "./project-manifest.zs";
@@ -100,6 +108,8 @@ struct OpenDocument {
   text: String;
   // A `.zd` contract: checked through the Z modules that import its header.
   contract: boolean;
+  // The state's count of edits when its text last changed.
+  changedAt: usize;
   // The tokens the last check classified, and the text they describe; until
   // the next one finishes, those outside the edited span still apply.
   tokenText: String = "";
@@ -130,11 +140,17 @@ struct CheckedEntry {
   // What the last check read, so an edit to one of them marks this stale.
   modulePaths: Array<String>;
   contractPaths: Array<String>;
+  // The state's count of edits when that check ran.
+  checkedAt: usize = 0;
+  // Whether that check was quick enough to run again before an answer.
+  quick: boolean = false;
 }
 
 struct ServerState {
   documents: Array<OpenDocument>;
   entries: Array<CheckedEntry>;
+  // How many times a document's text was set.
+  edits: usize = 0;
   cache: SourceCache;
   shutdownRequested: boolean;
   exitRequested: boolean;
@@ -162,12 +178,6 @@ struct Answer {
   others: Array<SourceSite> = Array<SourceSite>();
 }
 
-// A declaration as written, on one line, and the comments above it.
-struct DeclarationText {
-  code: String;
-  comment: String;
-}
-
 // The identifier under the cursor.
 struct Word {
   text: String;
@@ -179,43 +189,23 @@ struct Word {
   column: usize;
 }
 
-// The declaring module and symbol a name ends at, through imports.
-struct SymbolTarget {
-  moduleIndex: usize;
-  symbolIndex: usize;
-  reexport: boolean;
-}
-
 const READ_CHUNK: usize = 65536;
 // How long the editor's changes must pause before a check starts.
 const CHECK_DELAY_MILLISECONDS: i32 = 200;
-const SIGNATURE_LIMIT: usize = 1000;
+// A check this quick runs before a request is answered.
+const QUICK_CHECK_MILLISECONDS: i32 = 150;
 
 // --- transport ---------------------------------------------------------
 
-// Whether standard input has bytes to read within `milliseconds`. No public
-// std API waits with a timeout, so this compiler-private helper declares the
-// POSIX `poll` it needs, with a `struct pollfd` laid out the same way; the
-// prototype takes `void *` so no local type is part of a function type, which
-// C++ would reject. A poll failure reports input, so the read that follows
-// reports the error.
-// shortcut: Windows reports no input, so a check starts as soon as the queued
-// messages are handled; wait on the console handle when Windows matters.
+// The processor time this program has used, to tell a quick check from a slow
+// one. <time.h> is not included for raw C, so `clock` is declared here.
 @raw(c)
-function standardInputReadyWithin(milliseconds: i32): i32 {
+function processorMilliseconds(): i32 {
 #if defined(_WIN32)
-  (void)milliseconds;
-  return 0;
+  return (int32_t)(GetTickCount() & 0x7FFFFFFF);
 #else
-#if defined(__APPLE__)
-  typedef unsigned int z_lsp_descriptor_count;
-#else
-  typedef unsigned long z_lsp_descriptor_count;
-#endif
-  struct z_lsp_poll_descriptor { int fd; short events; short revents; };
-  extern int poll(void *descriptors, z_lsp_descriptor_count count, int timeout);
-  struct z_lsp_poll_descriptor input = { 0, 1, 0 };
-  return poll(&input, 1, milliseconds) != 0;
+  extern clock_t clock(void);
+  return (int32_t)(clock() / 1000);
 #endif
 }
 
@@ -455,64 +445,6 @@ function pathUri(in path: String): String {
   return output.finish();
 }
 
-// The UTF-16 units of the UTF-8 sequence `byte` starts; zero for a
-// continuation byte.
-function utf16Units(byte: u8): usize {
-  if (byte < 128) return 1;
-  if (byte < 192) return 0;
-  if (byte >= 240) return 2;
-  return 1;
-}
-
-function utf8Length(byte: u8): usize {
-  if (byte < 192) return 1;
-  if (byte < 224) return 2;
-  if (byte < 240) return 3;
-  return 4;
-}
-
-function lineStartByte(in text: String, line: usize): usize {
-  let index: usize = 0;
-  let current: usize = 1;
-  while (current < line && index < text.byteLength) {
-    if (text.byteAt(index) == 10) current = current + 1;
-    index = index + 1;
-  }
-  return index;
-}
-
-// The byte index of a one-based line and UTF-16 column, within that line.
-function byteIndexAt(in text: String, line: usize, column: usize): usize {
-  let index = lineStartByte(text, line);
-  let units: usize = 1;
-  while (units < column && index < text.byteLength && text.byteAt(index) != 10) {
-    units = units + utf16Units(text.byteAt(index));
-    index = index + utf8Length(text.byteAt(index));
-  }
-  if (index > text.byteLength) return text.byteLength;
-  return index;
-}
-
-// UTF-16 units between two byte indices.
-function utf16Between(in text: String, start: usize, end: usize): usize {
-  let units: usize = 0;
-  let index = start;
-  while (index < end && index < text.byteLength) {
-    units = units + utf16Units(text.byteAt(index));
-    index = index + 1;
-  }
-  return units;
-}
-
-function isIdentifierByte(byte: u8): boolean {
-  return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
-    || byte == 95 || byte == 36;
-}
-
-function isSpaceByte(byte: u8): boolean {
-  return byte == 32 || byte == 9 || byte == 10 || byte == 13;
-}
-
 // The identifier spanning `[start, end)`, or none if it is not one.
 function wordBetween(in text: String, start: usize, end: usize): Option<Word> {
   if (start == end) return Option<Word>.none;
@@ -608,175 +540,14 @@ function newExpression(in text: String, in word: Word): Option<usize> {
   while (end > 0 && isSpaceByte(text.byteAt(end - 1))) {
     end = end - 1;
   }
-  if (end == start || end < 3 || text.copyBytes(end - 3, end) != "new") return Option<usize>.none;
+  // Compared by byte: a cut there may be inside a character.
+  if (end == start || end < 3 || text.byteAt(end - 3) != 110 || text.byteAt(end - 2) != 101
+    || text.byteAt(end - 1) != 119) return Option<usize>.none;
   if (end > 3 && isIdentifierByte(text.byteAt(end - 4))) return Option<usize>.none;
   return Option.some(utf16Between(text, 0, end - 3));
 }
 
 // --- declaration text --------------------------------------------------
-
-function trimmedText(in text: String, start: usize, end: usize): String {
-  let first = start;
-  while (first < end && isSpaceByte(text.byteAt(first))) {
-    first = first + 1;
-  }
-  let last = end;
-  while (last > first && isSpaceByte(text.byteAt(last - 1))) {
-    last = last - 1;
-  }
-  return text.copyBytes(first, last);
-}
-
-function isClosingByte(byte: u8, previous: u8): boolean {
-  return byte == 41 || byte == 93 || byte == 125 || (byte == 62 && previous != 61);
-}
-
-// A declaration as its source spells it: from its first token (after the
-// attribute lines above it) to the `{` or `;` that ends its signature, or for
-// `stopAtValue` the `=` or `,` before its value, on one line. Its comment
-// lines follow the code.
-// A line of attributes alone, `@thread(main) @deprecated`, with no
-// declaration after them.
-function attributesOnly(in line: String): boolean {
-  let index: usize = 0;
-  let attributes: usize = 0;
-  while (index < line.byteLength) {
-    if (isSpaceByte(line.byteAt(index))) {
-      index = index + 1;
-    } else if (line.byteAt(index) == 64) {
-      index = index + 1;
-      while (index < line.byteLength && isIdentifierByte(line.byteAt(index))) {
-        index = index + 1;
-      }
-      if (index < line.byteLength && line.byteAt(index) == 40) {
-        let depth: usize = 0;
-        let closed = false;
-        while (index < line.byteLength && !closed) {
-          if (line.byteAt(index) == 40) depth = depth + 1;
-          if (line.byteAt(index) == 41) {
-            depth = depth - 1;
-            closed = depth == 0;
-          }
-          index = index + 1;
-        }
-        if (!closed) return false;
-      }
-      attributes = attributes + 1;
-    } else {
-      return false;
-    }
-  }
-  return attributes > 0;
-}
-
-function declarationText(in text: String, line: usize, column: usize, stopAtValue: boolean): DeclarationText {
-  const lineStart = lineStartByte(text, line);
-  const at = byteIndexAt(text, line, column);
-  let first = lineStart;
-  while (first < at && isSpaceByte(text.byteAt(first))) {
-    first = first + 1;
-  }
-  // A declaration after others on its line (`{ x: i32; y: i32 }`) starts at
-  // its own column; attributes and modifiers before it on the line stay.
-  let ownLine = true;
-  let scan = first;
-  while (scan < at) {
-    const byte = text.byteAt(scan);
-    if (byte == 123 || byte == 59 || byte == 44) ownLine = false;
-    scan = scan + 1;
-  }
-  if (!ownLine) first = at;
-  let attributes = Array<String>();
-  let comments = Array<String>();
-  let above = lineStart;
-  let reading = ownLine && above > 0;
-  let inAttributes = true;
-  while (reading) {
-    let start = above - 1;
-    while (start > 0 && text.byteAt(start - 1) != 10) {
-      start = start - 1;
-    }
-    const previous = trimmedText(text, start, above - 1);
-    if (inAttributes && attributesOnly(previous)) {
-      attributes.push(previous);
-    } else if (previous.startsWith("//")) {
-      inAttributes = false;
-      let commentStart: usize = 0;
-      while (commentStart < previous.byteLength && previous.byteAt(commentStart) == 47) {
-        commentStart = commentStart + 1;
-      }
-      comments.push(trimmedText(previous, commentStart, previous.byteLength));
-    } else {
-      reading = false;
-    }
-    if (reading) {
-      above = start;
-      reading = above > 0;
-    }
-  }
-  let signature = TextBuffer();
-  let index = attributes.length;
-  while (index > 0) {
-    index = index - 1;
-    signature.append(attributes[index]);
-    signature.append(" ");
-  }
-  let depth: usize = 0;
-  let pendingSpace = false;
-  let pendingComma = false;
-  let previous: u8 = 0;
-  let written: usize = 0;
-  let cursor = first;
-  reading = true;
-  while (reading && cursor < text.byteLength && written < SIGNATURE_LIMIT) {
-    const byte = text.byteAt(cursor);
-    let next: u8 = 0;
-    if (cursor + 1 < text.byteLength) next = text.byteAt(cursor + 1);
-    if (byte == 47 && next == 47) {
-      while (cursor < text.byteLength && text.byteAt(cursor) != 10) {
-        cursor = cursor + 1;
-      }
-      pendingSpace = true;
-    } else if (depth == 0 && (byte == 123 || byte == 125 || byte == 59)) {
-      reading = false;
-    } else if (depth == 0 && stopAtValue && (byte == 44 || (byte == 61 && next != 62))) {
-      reading = false;
-    } else if (isSpaceByte(byte)) {
-      pendingSpace = true;
-      cursor = cursor + 1;
-    } else if (byte == 44) {
-      pendingComma = true;
-      pendingSpace = false;
-      cursor = cursor + 1;
-    } else {
-      const closing = isClosingByte(byte, previous);
-      if (pendingComma) {
-        // A trailing comma before `)` is layout, not signature.
-        if (!closing) signature.append(", ");
-      } else if (pendingSpace && written > 0 && !closing && previous != 40 && previous != 91 && previous != 60) {
-        signature.append(" ");
-      }
-      pendingComma = false;
-      pendingSpace = false;
-      if (byte == 40 || byte == 91 || byte == 123 || byte == 60) depth = depth + 1;
-      if (closing && depth > 0) depth = depth - 1;
-      const length = utf8Length(byte);
-      if (length == 1) signature.appendAscii(byte);
-      else signature.append(text.copyBytes(cursor, cursor + length));
-      previous = byte;
-      written = written + 1;
-      cursor = cursor + length;
-    }
-  }
-  let comment = TextBuffer();
-  index = comments.length;
-  while (index > 0) {
-    index = index - 1;
-    comment.append(comments[index]);
-    if (index > 0) comment.append(" ");
-  }
-  return DeclarationText({ code: signature.finish(), comment: comment.finish() });
-}
 
 function codeMarkdown(in code: String): String {
   return `\`\`\`z\n${code}\n\`\`\``;
@@ -789,59 +560,6 @@ function declarationMarkdown(in text: String, line: usize, column: usize, stopAt
 }
 
 // --- what a check knows ------------------------------------------------
-
-function moduleIndexForPath(in graph: ModuleGraph, in modulePath: String): Option<usize> {
-  let index: usize = 0;
-  while (index < graph.modules.length) {
-    if (graph.modules[index].path == modulePath) return Option.some(index);
-    index = index + 1;
-  }
-  return Option<usize>.none;
-}
-
-function symbolAt(in graph: ModuleGraph, in target: SymbolTarget): ModuleSymbol {
-  if (target.reexport) return copy graph.modules[target.moduleIndex].reexports[target.symbolIndex];
-  return copy graph.modules[target.moduleIndex].symbols[target.symbolIndex];
-}
-
-function isForwarding(in symbol: ModuleSymbol): boolean {
-  return symbol.kind == ModuleSymbolKind.importedSymbol || symbol.kind == ModuleSymbolKind.reexportSymbol;
-}
-
-// The declaration a name in a module ends at, through imports and re-exports.
-function declaredSymbol(in graph: ModuleGraph, moduleIndex: usize, in name: String): Option<SymbolTarget> {
-  let module = moduleIndex;
-  let lookup = copy name;
-  let hops: usize = 0;
-  while (hops < 16) {
-    let target = SymbolTarget({ moduleIndex: module, symbolIndex: 0, reexport: false });
-    target.symbolIndex = moduleSymbolIndex(graph.modules[module], lookup);
-    if (target.symbolIndex >= graph.modules[module].symbols.length) {
-      target.symbolIndex = reexportSymbolIndex(graph.modules[module], lookup);
-      if (target.symbolIndex >= graph.modules[module].reexports.length) return Option<SymbolTarget>.none;
-      target.reexport = true;
-    }
-    const symbol = symbolAt(graph, target);
-    if (!isForwarding(symbol)) return Option.some(target);
-    match (in symbol.targetModule) {
-      some(next) => {
-        module = next;
-        lookup = copy symbol.importedName;
-      }
-      none => return Option<SymbolTarget>.none;
-    }
-    hops = hops + 1;
-  }
-  return Option<SymbolTarget>.none;
-}
-
-function sourceOf(in cache: SourceCache, in path: String): String {
-  if (path == iterationModulePath) return copy iterationModuleSource;
-  return match (attempt readSourceText(cache, path)) {
-    success(text) => text;
-    failure(_) => "";
-  };
-}
 
 // Where a declaration's name sits: at `line:column` or later on that line.
 function nameSite(in text: String, in path: String, line: usize, column: usize, in name: String): SourceSite {
@@ -1040,35 +758,6 @@ function namedType(in typeName: String): String {
     end = end + 1;
   }
   return name.copyBytes(0, end);
-}
-
-function isParameterMode(in mode: String): boolean {
-  return mode == "in" || mode == "inout" || mode == "move" || mode == "out";
-}
-
-function parameterList(
-  in graph: ModuleGraph,
-  moduleIndex: usize,
-  in modes: Array<String>,
-  in names: Array<String>,
-  in types: Array<String>
-): String {
-  let output = TextBuffer();
-  let index: usize = 0;
-  while (index < types.length) {
-    if (index > 0) output.append(", ");
-    if (index < modes.length && isParameterMode(modes[index])) {
-      output.append(modes[index]);
-      output.append(" ");
-    }
-    if (index < names.length && names[index].byteLength > 0) {
-      output.append(names[index]);
-      output.append(": ");
-    }
-    output.append(sourceTypeDisplayName(graph.modules, moduleIndex, types[index]));
-    index = index + 1;
-  }
-  return output.finish();
 }
 
 function signatureMarkdown(
@@ -1952,14 +1641,19 @@ function contractPathsOf(in project: NativeProject): Array<String> {
   return paths;
 }
 
-function checkEntry(inout state: ServerState, at: usize): void throws String {
+function checkEntry(inout state: ServerState, at: usize): boolean throws String {
   const entryPath = copy state.entries[at].entryPath;
   // The files that had an error, those that have one, and each open file the
   // check read.
   let paths = Array<String>();
   addDiagnosedPaths(inout paths, state.entries[at]);
-  state.entries[at].stale = false;
+  const started = processorMilliseconds();
   const outcome = attempt checkedProject(entryPath, inout state.cache);
+  // The last check that finished still answers.
+  if (endInterruptibleCheck()) return false;
+  state.entries[at].quick = processorMilliseconds() - started <= QUICK_CHECK_MILLISECONDS;
+  state.entries[at].stale = false;
+  state.entries[at].checkedAt = state.edits;
   match (outcome) {
     success(project) => {
       let modulePaths = Array<String>();
@@ -1984,12 +1678,17 @@ function checkEntry(inout state: ServerState, at: usize): void throws String {
   }
   addDiagnosedPaths(inout paths, state.entries[at]);
   addPath(inout paths, entryPath);
-  for (const document of state.documents) {
-    if (!document.contract && readsModule(state.entries[at], document.modulePath)) addPath(inout paths, document.path);
+  let index: usize = 0;
+  while (index < state.documents.length) {
+    if (!state.documents[index].contract && readsModule(state.entries[at], state.documents[index].modulePath)) {
+      addPath(inout paths, state.documents[index].path);
+    }
+    index = index + 1;
   }
   for (const path of paths) {
     try publishFor(state, path);
   }
+  return true;
 }
 
 function addPath(inout paths: Array<String>, in path: String): void {
@@ -2024,11 +1723,17 @@ function hasStaleEntries(in state: ServerState): boolean {
   return false;
 }
 
-function checkStaleEntries(inout state: ServerState): void throws String {
+// With `interruptible`, a message from the editor stops the check, and what is
+// still stale is checked again once it is handled.
+function checkStaleEntries(inout state: ServerState, interruptible: boolean): void throws String {
   while (hasStaleEntries(state)) {
     let index: usize = 0;
     while (index < state.entries.length) {
-      if (state.entries[index].stale) try checkEntry(inout state, index);
+      if (state.entries[index].stale) {
+        if (interruptible) beginInterruptibleCheck();
+        const finished = try checkEntry(inout state, index);
+        if (!finished) return;
+      }
       index = index + 1;
     }
     // A module whose covering check failed is checked on its own.
@@ -2243,35 +1948,15 @@ function tokenClass(kind: usize, modifiers: usize): Option<TokenClass> {
 }
 
 function tokenTable(in text: String, in tokens: Array<Token>): TokenTable {
-  let starts = Array<usize>();
+  const starts = tokenStarts(text, tokens);
+  const enclosing = enclosingBrackets(tokens);
   let lineStarts = Array<usize>();
-  let enclosing = Array<usize>();
-  let open = Array<usize>();
   let kinds = Array<usize>();
   let modifiers = Array<usize>();
-  // The lexer counts offsets in UTF-16 units.
-  let byte: usize = 0;
-  let units: usize = 0;
   let index: usize = 0;
   while (index < tokens.length) {
-    while (units < tokens[index].offset && byte < text.byteLength) {
-      const lead = text.byteAt(byte);
-      units = units + utf16Units(lead);
-      byte = byte + utf8Length(lead);
-    }
-    starts.push(byte);
     while (lineStarts.length <= tokens[index].line) {
       lineStarts.push(index);
-    }
-    enclosing.push(open.length > 0 ? open[open.length - 1] : tokens.length);
-    const kind = tokens[index].kind;
-    if (kind == TokenKind.leftParen || kind == TokenKind.leftBrace || kind == TokenKind.leftBracket) {
-      open.push(index);
-    } else if (
-      (kind == TokenKind.rightParen || kind == TokenKind.rightBrace || kind == TokenKind.rightBracket)
-      && open.length > 0
-    ) {
-      open.pop();
     }
     kinds.push(NO_TOKEN);
     modifiers.push(0);
@@ -3067,59 +2752,51 @@ function classifiedOf(in table: TokenTable): Array<SemanticToken> {
 // some names out. None when no check holds the document.
 function classifyChecked(in state: ServerState, at: usize, inout table: TokenTable): Option<boolean> {
   const document = view state.documents[at];
-  let order = Array<usize>();
-  const own = entryIndex(state, document.path);
-  if (own < state.entries.length) order.push(own);
-  let index: usize = 0;
-  while (index < state.entries.length) {
-    if (index != own) order.push(index);
-    index = index + 1;
-  }
-  for (const entry of order) {
-    match (in state.entries[entry].project) {
-      some(project) => {
-        match (moduleIndexForPath(project.graph, document.modulePath)) {
-          some(moduleIndex) => {
-            classifyDeclarations(inout table, project, moduleIndex);
-            classifyCallableParameters(inout table);
-            const evidence = view project.graph.modules[moduleIndex].semanticEvidence;
-            let bindingIndices = Map<usize, usize>();
-            let binding: usize = 0;
-            while (binding < evidence.bindingResolutions.length) {
-              const offset = evidence.bindingResolutions[binding].offset;
-              if (!bindingIndices.has(offset)) bindingIndices.set(offset, binding);
-              binding = binding + 1;
-            }
-            let token: usize = 0;
-            while (token < table.tokens.length) {
-              const named = table.tokens[token].kind == TokenKind.identifier
-                || (token > 0 && table.tokens[token - 1].kind == TokenKind.dot);
-              if (table.kinds[token] == NO_TOKEN && named) {
-                const word = Word({
-                  text: copy table.tokens[token].text,
-                  startByte: table.starts[token],
-                  endByte: table.starts[token] + table.tokens[token].text.byteLength,
-                  offset: table.tokens[token].offset,
-                  line: table.tokens[token].line,
-                  column: table.tokens[token].column,
-                });
-                match (nameClass(project, moduleIndex, table, bindingIndices, token, word)) {
-                  some(found) => {
-                    table.kinds[token] = found.kind;
-                    table.modifiers[token] = found.modifiers;
-                  }
-                  none => {}
-                }
-              }
-              token = token + 1;
-            }
-            return Option.some(entrySucceeded(state.entries[entry]));
+  const entry = documentEntry(state, document);
+  if (entry == state.entries.length || !readCurrentText(state.entries[entry], document)) return Option<boolean>.none;
+  match (in state.entries[entry].project) {
+    some(project) => {
+      match (moduleIndexForPath(project.graph, document.modulePath)) {
+        some(moduleIndex) => {
+          classifyDeclarations(inout table, project, moduleIndex);
+          classifyCallableParameters(inout table);
+          const evidence = view project.graph.modules[moduleIndex].semanticEvidence;
+          let bindingIndices = Map<usize, usize>();
+          let binding: usize = 0;
+          while (binding < evidence.bindingResolutions.length) {
+            const offset = evidence.bindingResolutions[binding].offset;
+            if (!bindingIndices.has(offset)) bindingIndices.set(offset, binding);
+            binding = binding + 1;
           }
-          none => {}
+          let token: usize = 0;
+          while (token < table.tokens.length) {
+            const named = table.tokens[token].kind == TokenKind.identifier
+              || (token > 0 && table.tokens[token - 1].kind == TokenKind.dot);
+            if (table.kinds[token] == NO_TOKEN && named) {
+              const word = Word({
+                text: copy table.tokens[token].text,
+                startByte: table.starts[token],
+                endByte: table.starts[token] + table.tokens[token].text.byteLength,
+                offset: table.tokens[token].offset,
+                line: table.tokens[token].line,
+                column: table.tokens[token].column,
+              });
+              match (nameClass(project, moduleIndex, table, bindingIndices, token, word)) {
+                some(found) => {
+                  table.kinds[token] = found.kind;
+                  table.modifiers[token] = found.modifiers;
+                }
+                none => {}
+              }
+            }
+            token = token + 1;
+          }
+          return Option.some(entrySucceeded(state.entries[entry]));
         }
+        none => {}
       }
-      none => {}
     }
+    none => {}
   }
   return Option<boolean>.none;
 }
@@ -3229,7 +2906,7 @@ function semanticTokensResult(inout state: ServerState, in body: String): String
   if (state.documents[at].contract) {
     classifyContractDeclarations(inout table);
     checked = Option.some(true);
-  } else if (!hasStaleEntries(state)) {
+  } else {
     checked = classifyChecked(state, at, inout table);
   }
   let fresh = classifiedOf(table);
@@ -3252,7 +2929,7 @@ function semanticTokensResult(inout state: ServerState, in body: String): String
 }
 
 function initializeResult(): String {
-  return "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"interface\",\"enumMember\",\"keyword\",\"modifier\",\"typeParameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\"]},\"full\":true}},\"serverInfo\":{\"name\":\"z lsp\"}}";
+  return "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\",\",\"{\"]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"interface\",\"enumMember\",\"keyword\",\"modifier\",\"typeParameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\"]},\"full\":true}},\"serverInfo\":{\"name\":\"z lsp\"}}";
 }
 
 function hoverResult(in answer: Answer, in word: Word): String {
@@ -3284,9 +2961,15 @@ function definitionResult(in state: ServerState, in answer: Answer): String {
   }
 }
 
-function documentAnswer(in state: ServerState, in document: OpenDocument, in word: Word): Option<Answer> {
-  if (document.contract) return contractAnswer(state, document, word);
-  // The module's own check, else any check that read it.
+// Whether the entry's last check read the text the document has now.
+function readCurrentText(in entry: CheckedEntry, in document: OpenDocument): boolean {
+  return entry.checkedAt >= document.changedAt;
+}
+
+// The entry that answers for a document: its own or another whose last check
+// read its module, first one that read its current text. The entry count when
+// there is none.
+function documentEntry(in state: ServerState, in document: OpenDocument): usize {
   let order = Array<usize>();
   const own = entryIndex(state, document.path);
   if (own < state.entries.length) order.push(own);
@@ -3295,21 +2978,118 @@ function documentAnswer(in state: ServerState, in document: OpenDocument, in wor
     if (index != own) order.push(index);
     index = index + 1;
   }
+  let earlier = state.entries.length;
   for (const entry of order) {
     match (in state.entries[entry].project) {
       some(project) => {
         match (moduleIndexForPath(project.graph, document.modulePath)) {
-          some(moduleIndex) => return answerAt(state.cache, project, moduleIndex, document.text, word);
+          some(_) => {
+            if (readCurrentText(state.entries[entry], document)) return entry;
+            if (earlier == state.entries.length) earlier = entry;
+          }
           none => {}
         }
       }
       none => {}
     }
   }
+  return earlier;
+}
+
+function documentAnswer(in state: ServerState, in document: OpenDocument, in word: Word): Option<Answer> {
+  if (document.contract) return contractAnswer(state, document, word);
+  const entry = documentEntry(state, document);
+  if (entry == state.entries.length) return Option<Answer>.none;
+  match (in state.entries[entry].project) {
+    some(project) => match (moduleIndexForPath(project.graph, document.modulePath)) {
+      some(moduleIndex) => return answerAt(state.cache, project, moduleIndex, document.text, word);
+      none => {}
+    }
+    none => {}
+  }
   return Option<Answer>.none;
 }
 
-// The hover or definition result at a position, after checking what changed.
+// Checks what changed when each check it takes was quick the last time.
+function checkIfQuick(inout state: ServerState): void throws String {
+  for (const entry of state.entries) {
+    if (entry.stale && !entry.quick) return;
+  }
+  if (hasStaleEntries(state)) try checkStaleEntries(inout state, false);
+}
+
+function documentCompletions(in state: ServerState, in document: OpenDocument, at: usize): Array<CompletionItem> {
+  const entry = documentEntry(state, document);
+  if (entry < state.entries.length) {
+    match (in state.entries[entry].project) {
+      some(project) => match (moduleIndexForPath(project.graph, document.modulePath)) {
+        some(moduleIndex) => return sourceCompletions(state.cache, project, moduleIndex, document.text, at);
+        none => {}
+      }
+      none => {}
+    }
+  }
+  return textCompletions(document.text, at);
+}
+
+// The items for a `.zd`, with what its header declares when it can be read.
+function openContractCompletions(inout state: ServerState, in document: OpenDocument, at: usize): Array<CompletionItem> {
+  const specifier = contractSpecifier(document.text, at);
+  match (attempt loadProjectConfig(document.path)) {
+    success(config) => match (attempt keepHeader(document.path, specifier, config, inout state.cache)) {
+      success => {}
+      failure(_) => {}
+    }
+    failure(_) => {}
+  }
+  return contractCompletions(state.cache.header, document.text, at);
+}
+
+function completionJson(in items: Array<CompletionItem>): String {
+  let output = TextBuffer();
+  // Each keystroke asks again: the list is filtered here.
+  output.append("{\"isIncomplete\":true,\"items\":[");
+  let first = true;
+  for (const item of items) {
+    if (!first) output.append(",");
+    first = false;
+    output.append(`{"label":${quoted(item.label)},"kind":${item.kind},"detail":${quoted(item.detail)}`);
+    if (item.insertText.byteLength > 0) output.append(`,"insertText":${quoted(item.insertText)}`);
+    if (item.sortText.byteLength > 0) output.append(`,"sortText":${quoted(item.sortText)}`);
+    if (item.snippet) output.append(",\"insertTextFormat\":2");
+    output.append("}");
+  }
+  output.append("]}");
+  return output.finish();
+}
+
+// What an editor offers at a position. The last finished check answers, so
+// typing does not wait for the next one; a module none has read yet does.
+function completionResult(inout state: ServerState, in body: String): String throws String {
+  const message = match (attempt json.decode<LspPositionMessage>(body)) {
+    success(decoded) => decoded;
+    failure(error) => throw `textDocument/completion: ${error.message}`;
+  };
+  const at = documentIndex(state, message.params.textDocument.uri);
+  if (at >= state.documents.length) return "null";
+  const document = copy state.documents[at];
+  const line = usize(message.params.position.line) + 1;
+  const column = usize(message.params.position.character) + 1;
+  const byte = byteIndexAt(document.text, line, column);
+  if (document.contract) {
+    const items = openContractCompletions(inout state, document, byte);
+    return completionJson(items);
+  }
+  try checkIfQuick(inout state);
+  if (documentEntry(state, document) == state.entries.length && hasStaleEntries(state)) {
+    try checkStaleEntries(inout state, false);
+  }
+  const items = documentCompletions(state, document, byte);
+  return completionJson(items);
+}
+
+// The hover or definition result at a position. A slow check of another file
+// is not waited for; one of this file's own text is.
 function positionResult(inout state: ServerState, in body: String, hover: boolean): String throws String {
   const message = match (attempt json.decode<LspPositionMessage>(body)) {
     success(decoded) => decoded;
@@ -3317,7 +3097,12 @@ function positionResult(inout state: ServerState, in body: String, hover: boolea
   };
   const at = documentIndex(state, message.params.textDocument.uri);
   if (at >= state.documents.length) return "null";
-  if (hasStaleEntries(state)) try checkStaleEntries(inout state);
+  try checkIfQuick(inout state);
+  const entry = documentEntry(state, state.documents[at]);
+  if (hasStaleEntries(state)
+    && (entry == state.entries.length || !readCurrentText(state.entries[entry], state.documents[at]))) {
+    try checkStaleEntries(inout state, false);
+  }
   const document = copy state.documents[at];
   const line = usize(message.params.position.line) + 1;
   const column = usize(message.params.position.character) + 1;
@@ -3360,15 +3145,18 @@ function openDocument(inout state: ServerState, in body: String): void throws St
   if (!contract && !path.endsWith(".zs")) return;
   const modulePath = normalizedModulePath(path);
   setOverlay(inout state.cache, path, opened.text);
+  state.edits = state.edits + 1;
   const at = documentIndex(state, opened.uri);
   if (at < state.documents.length) {
     state.documents[at].text = copy opened.text;
+    state.documents[at].changedAt = state.edits;
   } else {
     state.documents.push(OpenDocument({
       uri: copy opened.uri,
       path: copy path,
       modulePath: copy modulePath,
       text: copy opened.text,
+      changedAt: state.edits,
       contract,
     }));
   }
@@ -3380,6 +3168,8 @@ function replaceText(inout state: ServerState, at: usize, in text: String): void
   const path = copy state.documents[at].path;
   setOverlay(inout state.cache, path, text);
   state.documents[at].text = copy text;
+  state.edits = state.edits + 1;
+  state.documents[at].changedAt = state.edits;
   const modulePath = copy state.documents[at].modulePath;
   markDependentsStale(inout state, modulePath);
 }
@@ -3513,6 +3303,12 @@ function handleMessage(inout state: ServerState, in body: String): void throws S
       success(result) => try respond(id, result);
       failure(error) => try respondError(id, -32603, error);
     }
+  } else if (method == "textDocument/completion") {
+    const outcome = attempt completionResult(inout state, body);
+    match (outcome) {
+      success(result) => try respond(id, result);
+      failure(error) => try respondError(id, -32603, error);
+    }
   } else if (method == "textDocument/semanticTokens/full") {
     const outcome = attempt semanticTokensResult(inout state, body);
     match (outcome) {
@@ -3564,9 +3360,9 @@ export function runLanguageServer(): i32 {
     // Every message read so far is handled: once the editor's changes pause,
     // check what they changed.
     let checked = false;
-    if (!handled && hasStaleEntries(state) && standardInputReadyWithin(CHECK_DELAY_MILLISECONDS) == 0) {
+    if (!handled && hasStaleEntries(state) && !inputReadyWithin(CHECK_DELAY_MILLISECONDS)) {
       checked = true;
-      const outcome = attempt checkStaleEntries(inout state);
+      const outcome = attempt checkStaleEntries(inout state, true);
       match (outcome) {
         success => {}
         failure(error) => console.error(`z lsp: ${error}`);

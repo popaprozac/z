@@ -38,7 +38,7 @@ import {
   TypeParameter,
 } from "./parser.zs";
 
-function memberTypeSymbolLocation(
+export function memberTypeSymbolLocation(
   in modules: Array<ResolvedModule>, moduleIndex: usize, in ownerType: String
 ): Option<ModuleSymbolLocation> {
   const location = match (inferredTypeSymbolLocation(modules, moduleIndex, ownerType)) {
@@ -1202,7 +1202,7 @@ export function addTypeParameterBindings(
   }
 }
 
-function typeParameterConstraintTraits(
+export function typeParameterConstraintTraits(
   in bindings: Array<NativeValueBinding>,
   in parameter: String
 ): Array<String> {

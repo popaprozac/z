@@ -1,4 +1,5 @@
 import fs from "std/fs";
+import { checkInterrupted } from "../frontend/check-interrupt.zs";
 import process from "std/process";
 import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
@@ -154,6 +155,41 @@ function importMessage(in message: String, in place: String): String {
   return message.copyBytes(message.startsWith(place) ? place.byteLength : 0, end);
 }
 
+// What `source`, read from or written for the file at `path`, is parsed with.
+function moduleSourceFor(in config: NativeProjectConfig, in path: String, in source: String): ModuleSource {
+  let packageSpecifiers = Array<String>();
+  for (const sourceImport of config.sourceImports) {
+    if (sourceImport.path == path) {
+      packageSpecifiers.push(copy sourceImport.specifier);
+    }
+  }
+  const targetPlatform = match (in config.platform) {
+    some(value) => copy value;
+    none => compilerHostPlatform();
+  };
+  const targetMinimumVersion = match (in config.minimumVersion) {
+    some(value) => copy value;
+    none => "";
+  };
+  return ModuleSource({
+    path: copy path,
+    source: copy source,
+    packageIdentity: sourcePackageIdentity(config, path),
+    targetPlatform,
+    targetArchitecture: compilerHostArchitecture(),
+    targetMinimumVersion,
+    packageSpecifiers,
+  });
+}
+
+// A project's module as it parses with `text` for its source.
+export function editedModule(in project: NativeProject, moduleIndex: usize, in text: String): ParsedModule {
+  const source = moduleSourceFor(project.config, project.modules[moduleIndex].path, text);
+  let module = parseModuleSyntax(source);
+  leaveOutClashes(inout module);
+  return module;
+}
+
 // Loads the module at `path` and what it imports. A declaration that does not
 // parse and an import that cannot be loaded are left out of the module, which
 // keeps their errors; a file that cannot be read ends the load.
@@ -171,32 +207,11 @@ function loadModule(
   const normalized = normalizedModulePath(path);
   const canonical = try canonicalModulePath(normalized);
   if (loaded.has(canonical)) return;
+  if (checkInterrupted()) throw "interrupted";
   loaded.add(copy canonical);
 
   const source = try readSourceText(cache, canonical);
-  let packageSpecifiers = Array<String>();
-  for (const sourceImport of config.sourceImports) {
-    if (sourceImport.path == canonical) {
-      packageSpecifiers.push(copy sourceImport.specifier);
-    }
-  }
-  const targetPlatform = match (in config.platform) {
-    some(value) => copy value;
-    none => compilerHostPlatform();
-  };
-  const targetMinimumVersion = match (in config.minimumVersion) {
-    some(value) => copy value;
-    none => "";
-  };
-  const moduleSource = ModuleSource({
-    path: copy canonical,
-    source,
-    packageIdentity: sourcePackageIdentity(config, canonical),
-    targetPlatform,
-    targetArchitecture: compilerHostArchitecture(),
-    targetMinimumVersion,
-    packageSpecifiers,
-  });
+  const moduleSource = moduleSourceFor(config, canonical, source);
   // A parse `z lsp` kept for this exact input is reused; a new one is kept.
   let parsed = match (cachedParse(cache, moduleSource)) {
     some(kept) => kept;

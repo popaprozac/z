@@ -212,7 +212,7 @@ export function findEntryModule(
 // What an intrinsic std module provides: the names a selective import may
 // take from it, or none for one imported whole (`import fs from "std/fs"`)
 // and for a header that is not one.
-function intrinsicStandardExports(in header: String): Array<String> {
+export function intrinsicStandardExports(in header: String): Array<String> {
   if (header == "std") return Array<String>("console");
   if (header == "std/time") return Array<String>("sleep", "delay");
   if (header == "std/test") return Array<String>("expect", "fail");
