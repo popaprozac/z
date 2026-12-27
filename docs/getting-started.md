@@ -523,7 +523,8 @@ re-checks the open modules the edit reaches and reports each error on the file
 that has it, which may be an imported module. Hover shows a binding's checked
 type, or a declaration's signature with its attributes and the comment above it;
 definitions go to Z declarations in any module or package, and to `.zd`
-declarations of header imports. Both work in a file with errors, outside the
+declarations of header imports. In a `.zd`, hover adds what the header declares,
+and a declaration goes to the header. Both work in a file with errors, outside the
 statements and declarations that have one. Highlighting colors each name by
 what the check resolved it to: types, classes, traits, enums and their members,
 functions, methods, fields, parameters, locals, type parameters, namespaces, and

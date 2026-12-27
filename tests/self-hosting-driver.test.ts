@@ -15630,9 +15630,18 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
     assert.equal(await hover(shapesUri, shapes, "View"), "```z\n@thread(main) export trait View\n```\n\nSomething that draws on the main thread.");
     assert.equal(await hover(shapesUri, shapes, "draw()"), "```z\nfunction draw(): i32\n```");
 
-    // A `.zd` hovers with the signature the header gave its declaration.
+    // A `.zd` hovers with the signature the header gave its declaration, which
+    // leads to the header.
     server.notify("textDocument/didOpen", { textDocument: { uri: contractUri, languageId: "z", version: 1, text: contract } });
-    assert.equal(await hover(contractUri, contract, "z_lsp_ticks"), "```z\nfunction z_lsp_ticks(base: i32): i32\n```");
+    assert.equal(await hover(contractUri, contract, "z_lsp_ticks"),
+      "```z\nfunction z_lsp_ticks(base: i32): i32\n```\n\nNative `int z_lsp_ticks(base: int)`");
+    assert.equal(await hover(contractUri, contract, "base: _"), "```z\nbase: i32\n```\n\nNative `int`");
+    assert.equal(await hover(contractUri, contract, "_;"), "```z\ni32\n```\n\nNative `int`");
+    const header = readFileSync(resolve(project, "ticks.h"), "utf8");
+    assert.deepEqual(await definition(contractUri, contract, "z_lsp_ticks"), {
+      uri: `file://${resolve(project, "ticks.h")}`,
+      range: { start: lspPosition(header, "z_lsp_ticks"), end: lspPosition(header, "z_lsp_ticks", 1, 11) },
+    });
 
     // `Iterator` is declared in a module the compiler has built in: it hovers
     // as any trait, and there is no file to open.
@@ -15897,7 +15906,7 @@ test("checks a z.json package with native platforms through z lsp", async () => 
     const declared = await server.request("textDocument/hover", {
       textDocument: { uri: contractUri }, position: lspPosition(contract, "z_lsp_clock"),
     });
-    assert.equal(declared.result?.contents.value, "```z\nfunction z_lsp_clock(): i32\n```");
+    assert.equal(declared.result?.contents.value, "```z\nfunction z_lsp_clock(): i32\n```\n\nNative `int z_lsp_clock()`");
     const panelUri = `file://${panelPath}`;
     server.notify("textDocument/didOpen", { textDocument: { uri: panelUri, languageId: "z", version: 1, text: panel } });
     assert.deepEqual(await server.diagnosticsFor(panelUri), []);
@@ -16354,6 +16363,36 @@ test("completes names, members, imports, and contracts through z lsp", async () 
     assert.deepEqual(await contractLabels(contract("  export function z_image_width(in |: _): _;")), ["image"]);
     assert.deepEqual(await contractLabels(contract("  export function z_image_make(width: _): _ {\n    ow|\n  }")), ["owned"]);
     assert.deepEqual(await contractLabels(contract("  export type ZImage {\n    de|\n  }")), ["deinit"]);
+    assert.deepEqual(await contractLabels(contract("  export function z_image_width(in image: _): void throws _ {\n    call|\n  }")), ["callback"]);
+
+    // A contract no module imports still says what its words mean.
+    const opened = contract([
+      "  export type ZImage {", "    move;", "    deinit z_image_drop;", "  }",
+      "  export function z_image_make(width: _): _ {", "    owned;", "  }",
+      "  export function z_image_drop(move image: _): _;",
+    ].join("\n"));
+    const contractUri = `file://${contractPath}`;
+    server.notify("textDocument/didChange", { textDocument: { uri: contractUri, version: 3 }, contentChanges: [{ text: opened }] });
+    const at = async (method: string, needle: string, occurrence = 1) => (await server.request(method, {
+      textDocument: { uri: contractUri }, position: lspPosition(opened, needle, occurrence, 1),
+    })).result;
+    const hover = async (needle: string, occurrence = 1) => (await at("textDocument/hover", needle, occurrence)).contents.value;
+    assert.equal(await hover("width"), "```z\nwidth: _\n```\n\nNative `int`");
+    assert.equal(await hover("image: _"), "```z\nmove image: _\n```\n\nNative `ZImage`");
+    assert.equal(await hover("owned"), "```z\nowned\n```\n\nthe caller owns the result");
+    assert.equal(await hover("z_image_drop"),
+      "```z\nexport function z_image_drop(move image: _): _\n```\n\nNative `void z_image_drop(image: ZImage)`");
+    // What releases a value is declared here; a declaration leads to the header.
+    const target = await at("textDocument/definition", "z_image_drop");
+    assert.equal(target.uri, contractUri);
+    assert.deepEqual(target.range.start, lspPosition(opened, "z_image_drop", 2));
+    const native = await at("textDocument/definition", "z_image_drop", 2);
+    assert.equal(native.uri, `file://${resolve(project, "value-resource.h")}`);
+    assert.match(readFileSync(resolve(project, "value-resource.h"), "utf8").split("\n")[native.range.start.line]!, /void z_image_drop\(/);
+
+    // A type is shown without the module name an `import { ... }` makes up.
+    const made = await complete(mainPath, inMain("const made = z_image_make(3); mad|", 'import { Counter, Point } from "./shapes.zs";\nimport { z_image_make } from "./value-resource.h";'));
+    assert.deepEqual(made.map((item) => [item.label, item.detail]), [["made", "const made: ZImage"]]);
 
     await server.request("shutdown", null);
     server.notify("exit", null);
