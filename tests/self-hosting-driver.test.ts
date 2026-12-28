@@ -7403,6 +7403,13 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
   assert.equal(tryArguments.status, 0, tryArguments.stderr);
   assert.equal(tryArguments.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-try-arguments.txt"), "utf8"));
+  // An item replaced through a Slice was never released.
+  const sliceItems = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-slice-items.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sliceItems.status, 0, sliceItems.stderr);
+  assert.equal(sliceItems.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-slice-items.txt"), "utf8"));
   // `Result.success(value)` written by hand stopped the compiler.
   const resultValues = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-result-values.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",

@@ -1,0 +1,19 @@
+released 1
+replaced an object
+released 2
+replaced with another item
+text 7, long enough to be on the heap
+released 4
+replaced a struct
+released 5
+replaced a field
+released 8
+emptied
+released 9
+released 10
+bought
+sold out
+done
+released 11
+released 6
+released 3
