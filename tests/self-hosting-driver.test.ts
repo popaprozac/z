@@ -4698,6 +4698,27 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12",
     "plain", "ping", "captured 5", "ping", "failures 0", "",
   ].join("\n"));
+  // A closure that can run again keeps the Option it captured, and releases what
+  // it holds once.
+  const capturedOption = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-option-match.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(capturedOption.status, 0, capturedOption.stderr);
+  assert.equal(capturedOption.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "read 7 7 7", "hold 7 7 7", "released 7", "gave 8", "gave 8", "nested 36 36", "released 9", "released 8",
+    "released 10", "drained 10 0", "moved 12 12", "looped 39 39", "released 13", "released 12", "released 14",
+    "waited 28", "empty -1 -1", "worker 11", "",
+  ].join("\n"));
+  // Giving a captured variable another value releases the old one.
+  const capturedReplacement = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-replacement.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(capturedReplacement.status, 0, capturedReplacement.stderr);
+  assert.equal(capturedReplacement.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "released 3", "released 4", "swap 4 5", "released 5", "released 10", "held 11", "released 11",
+    "released 20", "released 20", "toggle 20 20 0 0", "released 31", "released 30", "list 2 2",
+    "released 31", "released 30", "grow 2 3", "chain 41 42", "worker 7", "released 40", "",
+  ].join("\n"));
   // So does an async one, whose call then runs in a task around the function's
   // own: the result moves out once, and cancelling the call unwinds it.
   const importedFields = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-imported-throwing-fields/main.zs")], {
