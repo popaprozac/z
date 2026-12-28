@@ -48,6 +48,7 @@ import {
   applyGeneratedBuildOverlay,
   loadProjectConfig,
   NativeProjectConfig,
+  packageExports,
 } from "./project-manifest.zs";
 
 export struct NativeProject {
@@ -64,6 +65,7 @@ export struct NativeProject {
 // A project's declarations, its bodies unchecked, with each declaration error
 // found in place of stopping at the first.
 export struct NativeProjectDeclarations {
+  config: NativeProjectConfig;
   modules: Array<ParsedModule>;
   graph: ModuleGraph;
   errors: Array<ModuleResolveError>;
@@ -362,14 +364,16 @@ function loadIterationModule(inout modules: Array<ParsedModule>): void throws St
 }
 
 // `release` is the build mode `build.release` and `if comptime` see; `z check`,
-// `z test`, and `z emit` load in debug mode.
+// `z test`, and `z emit` load in debug mode. `wholePackage` also loads what the
+// project's library offers and its entry doesn't reach.
 export function loadProject(
   in entryPath: String,
   in generatedPath: Option<String>,
-  release: boolean
+  release: boolean,
+  wholePackage: boolean
 ): NativeProject throws String {
   let cache = SourceCache({});
-  const loaded = attempt loadCachedProject(entryPath, generatedPath, release, inout cache);
+  const loaded = attempt loadCachedProject(entryPath, generatedPath, release, wholePackage, inout cache);
   // Not in loadCachedProject, which `z lsp` checks with on every edit.
   evictForeignCaches(inout cache);
   return match (loaded) {
@@ -420,6 +424,7 @@ export function loadCachedProject(
   in entryPath: String,
   in generatedPath: Option<String>,
   release: boolean,
+  wholePackage: boolean,
   inout cache: SourceCache
 ): NativeProject throws String {
   forgetStamps(inout cache);
@@ -437,17 +442,24 @@ export function loadCachedProject(
   let foreignModules = Array<NativeForeignModuleContract>();
   let sharedForeignContractKeys = Array<String>();
   let sharedForeignContracts = Array<NativeForeignContractSet>();
-  try loadModule(
-    canonicalEntry,
-    config,
-    inout loaded,
-    inout loadedForeign,
-    inout modules,
-    inout foreignModules,
-    inout sharedForeignContractKeys,
-    inout sharedForeignContracts,
-    inout cache
-  );
+  let roots = Array<String>(copy canonicalEntry);
+  if (wholePackage) {
+    const exports = packageExports(config);
+    for (const exported of exports) { roots.push(copy exported.path); }
+  }
+  for (const root of roots) {
+    try loadModule(
+      root,
+      config,
+      inout loaded,
+      inout loadedForeign,
+      inout modules,
+      inout foreignModules,
+      inout sharedForeignContractKeys,
+      inout sharedForeignContracts,
+      inout cache
+    );
+  }
   try loadIterationModule(inout modules);
 
   let remaining = Array<ParsedModule>();
@@ -584,7 +596,8 @@ export function loadCachedProject(
 // not applied. What does not parse or load is left out, with its error listed.
 export function loadProjectDeclarations(
   in entryPath: String,
-  in generatedPath: Option<String>
+  in generatedPath: Option<String>,
+  wholePackage: boolean
 ): NativeProjectDeclarations throws String {
   let cache = SourceCache({});
   const normalizedEntry = normalizedModulePath(entryPath);
@@ -600,17 +613,24 @@ export function loadProjectDeclarations(
   let foreignModules = Array<NativeForeignModuleContract>();
   let sharedForeignContractKeys = Array<String>();
   let sharedForeignContracts = Array<NativeForeignContractSet>();
-  try loadModule(
-    canonicalEntry,
-    config,
-    inout loaded,
-    inout loadedForeign,
-    inout modules,
-    inout foreignModules,
-    inout sharedForeignContractKeys,
-    inout sharedForeignContracts,
-    inout cache
-  );
+  let roots = Array<String>(copy canonicalEntry);
+  if (wholePackage) {
+    const exports = packageExports(config);
+    for (const exported of exports) { roots.push(copy exported.path); }
+  }
+  for (const root of roots) {
+    try loadModule(
+      root,
+      config,
+      inout loaded,
+      inout loadedForeign,
+      inout modules,
+      inout foreignModules,
+      inout sharedForeignContractKeys,
+      inout sharedForeignContracts,
+      inout cache
+    );
+  }
   try loadIterationModule(inout modules);
   evictForeignCaches(inout cache);
   let errors = Array<ModuleResolveError>();
@@ -632,7 +652,7 @@ export function loadProjectDeclarations(
     some(error) => errors.push(error);
     none => {}
   }
-  return NativeProjectDeclarations({ modules, graph, errors });
+  return NativeProjectDeclarations({ config, modules, graph, errors });
 }
 
 // `main`, where an entry declares one, has the signature a program needs; with

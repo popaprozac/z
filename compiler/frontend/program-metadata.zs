@@ -1071,12 +1071,19 @@ function appendStructLiteral(
   output.append("}");
 }
 
+// A name a package offers, and the place of its module in `modules`.
+export struct ProgramExport {
+  specifier: String;
+  module: usize;
+}
+
 // `diagnostics` are the declaration errors `z metadata --declarations` found;
 // a fully checked program has none.
 export function emitProgramMetadata(
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
-  in diagnostics: Array<ModuleResolveError>
+  in diagnostics: Array<ModuleResolveError>,
+  in exports: Array<ProgramExport>
 ): String throws String {
   let output = TextBuffer();
   output.append(`{"schemaVersion":1,"entry":${graph.entry},"modules":[`);
@@ -1184,6 +1191,15 @@ export function emitProgramMetadata(
     appendQuoted(inout output, diagnostic.message);
     output.append("}");
     diagnosticIndex = diagnosticIndex + 1;
+  }
+  output.append("],\"exports\":[");
+  let exportIndex: usize = 0;
+  while (exportIndex < exports.length) {
+    if (exportIndex > 0) output.append(",");
+    output.append("{\"specifier\":");
+    appendQuoted(inout output, exports[exportIndex].specifier);
+    output.append(`,"module":${exports[exportIndex].module}}`);
+    exportIndex = exportIndex + 1;
   }
   output.append("]}\n");
   return output.finish();

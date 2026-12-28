@@ -16,8 +16,8 @@ import {
   emitTestModulesC,
 } from "../frontend/c-emitter.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
-import { emitProgramMetadata } from "../frontend/program-metadata.zs";
-import { ModuleResolveError } from "../frontend/semantic-model.zs";
+import { emitProgramMetadata, ProgramExport } from "../frontend/program-metadata.zs";
+import { ModuleGraph, ModuleResolveError } from "../frontend/semantic-model.zs";
 import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
@@ -38,6 +38,7 @@ import {
   configuredProjectEntryPath,
   loadProjectConfig,
   NativeProjectConfig,
+  packageExports,
 } from "./project-manifest.zs";
 import { nativeCSpelling } from "../frontend/parser.zs";
 import { sha256 } from "./content-hash.zs";
@@ -151,7 +152,7 @@ function checkProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath, false);
+  const project = try loadProject(input.entryPath, generatedPath, false, input.projectMode);
   try validateExecutableEntry(project, false);
   if (input.projectMode && project.config.targetConfigured) {
     if (project.config.targetKind == "executable") {
@@ -171,6 +172,22 @@ function checkProject(
   return 0;
 }
 
+// What the project's package offers, among the modules that were loaded.
+function programExports(in config: NativeProjectConfig, in graph: ModuleGraph): Array<ProgramExport> {
+  let found = Array<ProgramExport>();
+  const offered = packageExports(config);
+  for (const exported of offered) {
+    let index: usize = 0;
+    while (index < graph.modules.length) {
+      if (graph.modules[index].path == exported.path) {
+        found.push(ProgramExport({ specifier: copy exported.specifier, module: index }));
+      }
+      index = index + 1;
+    }
+  }
+  return found;
+}
+
 // With `declarations`, bodies are not checked: calls and struct literals are
 // empty, and declaration errors are listed in the JSON instead of failing.
 function metadataProject(
@@ -181,15 +198,17 @@ function metadataProject(
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
   if (declarations) {
-    const project = try loadProjectDeclarations(input.entryPath, generatedPath);
-    const metadata = try emitProgramMetadata(project.modules, project.graph, project.errors);
+    const project = try loadProjectDeclarations(input.entryPath, generatedPath, input.projectMode);
+    const exports = programExports(project.config, project.graph);
+    const metadata = try emitProgramMetadata(project.modules, project.graph, project.errors, exports);
     console.write(metadata);
     return 0;
   }
-  const project = try loadProject(input.entryPath, generatedPath, false);
+  const project = try loadProject(input.entryPath, generatedPath, false, input.projectMode);
   try validateExecutableEntry(project, false);
   const noErrors = Array<ModuleResolveError>();
-  const metadata = try emitProgramMetadata(project.modules, project.graph, noErrors);
+  const exports = programExports(project.config, project.graph);
+  const metadata = try emitProgramMetadata(project.modules, project.graph, noErrors, exports);
   console.write(metadata);
   return 0;
 }
@@ -230,7 +249,7 @@ function emitProjectFile(
   if (!isZSourceInput(entryPath)) {
     throw "z emit currently requires an explicit .zs source file and output path";
   }
-  const project = try loadProject(entryPath, Option<String>.none, false);
+  const project = try loadProject(entryPath, Option<String>.none, false, false);
   const emitted = try emitProject(project, true);
   try fs.writeText(cPath, emitted);
   console.log(`emitted ${project.modules.length} Z modules to ${cPath}`);
@@ -243,7 +262,7 @@ function emitProjectStandardOutput(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath, false);
+  const project = try loadProject(input.entryPath, generatedPath, false, false);
   const emitted = try emitProject(
     project,
     project.config.targetConfigured
@@ -408,7 +427,7 @@ function buildProject(
   in outputPath: String,
   release: boolean
 ): i32 throws String {
-  const project = try loadProject(entryPath, Option<String>.none, release);
+  const project = try loadProject(entryPath, Option<String>.none, release, false);
   return try buildLoadedProject(project, outputPath, release);
 }
 
@@ -458,7 +477,7 @@ function testProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath, false);
+  const project = try loadProject(input.entryPath, generatedPath, false, input.projectMode);
   const emitted = try emitTestModulesC(project.modules, project.graph);
   const outputDirectory = `${project.config.directory}/.z-cache/test`;
   try fs.createDirectories(outputDirectory);
@@ -903,7 +922,7 @@ function buildManifestProject(
     cacheLock.unlock();
     return 0;
   }
-  const project = try loadProject(input.entryPath, generatedPath, release);
+  const project = try loadProject(input.entryPath, generatedPath, release, false);
   try validateExecutableEntry(project, false);
   const cacheMetadata = try runCacheMetadata(
     project,
@@ -1476,7 +1495,7 @@ function runProject(
 ): i32 throws String {
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
-  const project = try loadProject(input.entryPath, generatedPath, release);
+  const project = try loadProject(input.entryPath, generatedPath, release, false);
   if (
     input.projectMode
     && !project.config.targetConfigured

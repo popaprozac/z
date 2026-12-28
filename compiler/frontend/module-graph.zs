@@ -498,5 +498,11 @@ export function resolveModuleOrder(
     }
     orderedIndex = orderedIndex + 1;
   }
+  // The exports of a package that its entry doesn't reach.
+  let root: usize = 0;
+  while (root < modules.length) {
+    try visitModule(root, parsed, modules, inout states, inout dependencyOrder);
+    root = root + 1;
+  }
   return dependencyOrder;
 }
