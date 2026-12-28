@@ -541,9 +541,9 @@ export const comShare: String = "z_com_share";
 export struct ModuleComHandler {
   // Which argument the closure is, after the object.
   argument: usize;
-  // The interface's C name, and the constants of what the object says it is.
+  // The interface's C name, and the constant that holds its id, or "".
   interfaceName: String;
-  identities: Array<String>;
+  identity: String;
   // `kind:C type` for each argument of Invoke. The kinds are `value`,
   // `boolean`, `text`, `object`, and `maybe` for an object that may be null.
   parameters: Array<String>;

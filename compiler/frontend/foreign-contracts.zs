@@ -6677,15 +6677,12 @@ function comHandlerType(
   const invoke = view declarations.cxxMembers[declarations.types[index].memberStart];
   if (invoke.name != "Invoke" || invoke.returnNativeType != "HRESULT") return "";
   handler.interfaceName = copy declarations.types[index].nativeName;
-  const names = Array<String>("IUnknown", copy handler.interfaceName);
-  for (const answered of names) {
-    const known = interfaces.get(answered);
-    const place: usize = match (in known) {
-      some(found) => found;
-      none => types.length;
-    };
-    if (place < types.length && types[place].test.byteLength > 0) handler.identities.push(copy types[place].test);
-  }
+  const known = interfaces.get(handler.interfaceName);
+  const place: usize = match (in known) {
+    some(found) => found;
+    none => types.length;
+  };
+  if (place < types.length) handler.identity = copy types[place].test;
   let modes = Array<String>();
   let parameterTypes = Array<String>();
   // What comes with a failed status is missing.
@@ -6760,7 +6757,7 @@ function comParameter(
   else {
     const object = pointedInterface(types, interfaces, resolved);
     let handler = ModuleComHandler({
-      argument: position, interfaceName: "", identities: Array<String>(), parameters: Array<String>(),
+      argument: position, interfaceName: "", identity: "", parameters: Array<String>(),
     });
     if (object.byteLength > 0) typeName = try comHandlerType(declarations, interfaces, object, inout types, inout handler);
     if (typeName.byteLength > 0) {
