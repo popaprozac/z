@@ -2388,6 +2388,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // stopped the compiler.
     ["Label(1)", "Label construction requires one object literal"],
     ["Label(1, 2)", "Label construction requires one object literal"],
+    // One given nothing at all was built with every field zero.
+    ["Label()", 'missing field "length" when constructing Label'],
     ["count(Array<Sized>(Label((): i32 => 1)))", "name the fields, as in Label({ length: ... })"],
   ] as const) {
     writeFileSync(typeCallVariant, [
