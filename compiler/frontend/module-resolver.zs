@@ -165,6 +165,7 @@ import {
   lentCaptureBindingName,
   liveViewBindingForOwner,
   liveViewBindingForStoragePath,
+  sharedCaptureBindingName,
   activeTaskLoanConflict,
   bindTaskLoanHandle,
   openTaskLoanScope,
@@ -4128,6 +4129,15 @@ function inferMatchExpressionNodeType(
     && typeIsSharedOption(modules, moduleIndex, subjectType)
   ) borrowedMatch = true;
   if (borrowedMatch) evidence.borrowedMatchOffsets.add(tree.nodes[index].offset);
+  // A closure that can run again keeps the shared Option it captured, so the
+  // match takes a reference of its own, which the arm then owns.
+  let sharesCapture = false;
+  if (!borrowedMatch && subjectKind == ExpressionKind.identifierExpression) {
+    const sharedCapture = sharedCaptureBindingName(subjectRoot);
+    sharesCapture = valueBindingType(bindings, sharedCapture) == "true"
+      && typeIsSharedOption(modules, moduleIndex, subjectType);
+  }
+  if (sharesCapture) evidence.sharedMatchOffsets.add(tree.nodes[index].offset);
   if (
     tree.nodes[index].value == "in"
     && (
@@ -4193,7 +4203,8 @@ function inferMatchExpressionNodeType(
   if (!borrowedMatch) {
     // A shared Option is not moved by other owned uses, but a by-value match
     // on a local consumes it (lowering hands the payload to the arm).
-    const consumesSharedLocal = subjectKind == ExpressionKind.identifierExpression
+    const consumesSharedLocal = !sharesCapture
+      && subjectKind == ExpressionKind.identifierExpression
       && typeIsSharedOption(modules, moduleIndex, subjectType);
     try consumeOwnedExpressionNode(
       module,
@@ -14529,6 +14540,9 @@ function inferExpressionNodeKind(
             const lentCapture = lentCaptureBindingName(capture);
             addValueBinding(inout closureBindings, lentCapture, "true");
           }
+        } else if (!runsOnce && typeIsSharedOption(modules, moduleIndex, captureType)) {
+          const sharedCapture = sharedCaptureBindingName(capture);
+          addValueBinding(inout closureBindings, sharedCapture, "true");
         }
       } else {
         captureValueBindingNarrowing(inout bindings, capture);

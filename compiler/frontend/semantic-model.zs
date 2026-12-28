@@ -312,6 +312,8 @@ export struct ModuleSemanticEvidence {
   // Borrowing is determined in the lexical scope, including closure parameters
   // and projected storage. Lowering must not reconstruct it from top-level names.
   borrowedMatchOffsets: Set<usize> = Set<usize>();
+  // A match by value that takes a reference of its own from a capture.
+  sharedMatchOffsets: Set<usize> = Set<usize>();
   optionalAccessTypes: Array<ModuleOptionalAccessType> =
     Array<ModuleOptionalAccessType>();
   foreignUnionMatches: Array<ModuleForeignUnionMatch> =

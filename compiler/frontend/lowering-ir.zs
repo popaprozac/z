@@ -7038,6 +7038,7 @@ function collectTreeMovedNames(
     tree.nodes[index].kind == ExpressionKind.matchExpression
     && tree.nodes[index].value != "in"
     && !evidence.borrowedMatchOffsets.has(tree.nodes[index].offset)
+    && !evidence.sharedMatchOffsets.has(tree.nodes[index].offset)
     && tree.nodes[index].children.length > 0
   ) {
     const subject = tree.nodes[index].children[0];
@@ -8014,7 +8015,8 @@ function planMatchCleanup(
             || tree.nodes[root].kind != ExpressionKind.matchExpression) {
             throw "native cleanup planning lost the source match expression";
           }
-          const consuming = statements[loweredIndex].matchConsumesSubject;
+          const consuming = statements[loweredIndex].matchConsumesSubject
+            && !evidence.sharedMatchOffsets.has(tree.nodes[root].offset);
           const subject = tree.nodes[root].children[0];
           if (
             consuming
@@ -11770,6 +11772,25 @@ function pushThreadCaptureValue(
     children,
     Array<String>()
   );
+}
+
+// The value a match by value takes: a reference of its own where a closure
+// keeps the shared Option it captured, otherwise the value itself.
+function matchedValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  matchOffset: usize,
+  in type: LoweredType,
+  subject: usize,
+  inout expressions: Array<LoweredExpression>
+): usize {
+  if (!evidence.sharedMatchOffsets.has(matchOffset)
+    || !moduleOptionSharesPayload(program, importedTypes, type)) return subject;
+  let children = Array<usize>();
+  children.push(subject);
+  return pushExpression(inout expressions, LoweredExpressionKind.retainValue,
+    type.name, children, Array<String>());
 }
 
 function collectMutexClosureCaptures(
@@ -26738,13 +26759,16 @@ function lowerMatchTree(
     }
     none => {}
   }
+  const matched = matchedValue(
+    program, importedTypes, evidence, tree.nodes[root].offset, matchType, subject, inout expressions
+  );
   const outputIndex = statements.length;
   statements.push(LoweredStatement({
     kind: LoweredStatementKind.matchStatement,
     mutableBinding: false,
     name: declaration.name.copyBytes(0, declaration.name.byteLength),
     type: Option.some(move matchType),
-    expression: Option.some(subject),
+    expression: Option.some(matched),
     secondExpression: Option<usize>.none,
     children: armStatements,
     cleanups: Array<LoweredCleanup>(),
@@ -28872,9 +28896,9 @@ function completeClosureBlockBody(
   for (const capture of captures) {
     const mode = copy expressions[expressionIndex]
       .closureCaptureModes[captureIndex];
-    if (mode == "inout" && capture.owned) {
-      // Replacement drops the old value in the borrowed storage, but the
-      // callback must never acquire an invocation-exit cleanup for it.
+    if ((mode == "inout" || mode == "value") && capture.owned) {
+      // Replacement drops the old value in the borrowed or captured storage,
+      // but the callback must never acquire an invocation-exit cleanup for it.
       // Match resolved expression identities, not potentially shadowed names.
       let statementIndex = bodyStatementStart;
       while (statementIndex < statements.length) {
@@ -28895,7 +28919,8 @@ function completeClosureBlockBody(
           if (replacesCapture) statements[statementIndex].cleanups.push(LoweredCleanup({
             name: "",
             type: LoweredType({ kind: capture.type.kind, name: copy capture.type.name }),
-            guard: "",
+            // The environment knows whether this run moved its value out.
+            guard: mode == "value" ? ownerLiveFlag(capture.name) : "",
           }));
         }
         statementIndex = statementIndex + 1;
@@ -36806,13 +36831,16 @@ function lowerMainDelayMatchTree(
     }
     parameterIndex = parameterIndex + 1;
   }
-  const subject = try lowerExpression(
+  const source = try lowerExpression(
     program,
     importedTypes,
     evidence,
     tree,
     subjectInput,
     inout expressions
+  );
+  const subject = matchedValue(
+    program, importedTypes, evidence, tree.nodes[root].offset, subjectType, source, inout expressions
   );
   let loweredArms = Array<usize>();
   let plans = Array<LoweredMainDelayMatchArm>();
@@ -36950,6 +36978,7 @@ function lowerMainDelayMatchTree(
   if (enumDeclaration.payloadBearing) matchLabels.push("tagged");
   if (
     tree.nodes[subjectInput].kind != ExpressionKind.identifierExpression
+    || subject != source
   ) matchLabels.push("computed-subject");
   const statement = statements.length;
   statements.push(LoweredStatement({
