@@ -13,6 +13,8 @@ export struct ObjCType {
   // The Z type, or an empty string when Z has none for it.
   name: String;
   object: boolean = false;
+  // `name` is the object a method fills through this pointer.
+  filled: boolean = false;
 }
 
 function isNullability(in word: String): boolean {
@@ -113,6 +115,38 @@ function pointedName(in spelling: String): String {
   return "";
 }
 
+// How many `*` a spelling has outside its type arguments.
+function pointerDepth(in spelling: String): usize {
+  let depth: usize = 0;
+  let nested: usize = 0;
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    const byte = spelling.byteAt(index);
+    if (byte == 60) nested = nested + 1;
+    else if (byte == 62 && nested > 0) nested = nested - 1;
+    else if (byte == 42 && nested == 0) depth = depth + 1;
+    index = index + 1;
+  }
+  return depth;
+}
+
+// An object that a method fills, as in `NSError *__autoreleasing *`. ARC
+// spells it that way for every pointer to an object a method may write to. Any
+// other pointer to objects, such as a C array of them, has no Z type.
+function filledType(
+  in header: CHeader, in spelling: String, in className: String, depth: usize, parameter: boolean
+): ObjCType {
+  const pointers = pointerDepth(spelling);
+  if (!parameter || pointers != depth + 1 || !nativeSpellingHasWord(spelling, "__autoreleasing")) {
+    return ObjCType({ native: copy spelling, name: "" });
+  }
+  return ObjCType({
+    native: copy spelling,
+    name: className.byteLength > 0 ? `${header.moduleName}.${className}` : "id",
+    filled: true,
+  });
+}
+
 function objectType(in header: CHeader, in className: String, nullable: boolean): ObjCType {
   const base = className.byteLength > 0 ? `${header.moduleName}.${className}` : "id";
   let name = copy base;
@@ -195,9 +229,9 @@ function blockSpellings(in written: String): Option<Array<String>> {
       const value = withoutQualifiers(parameter);
       if (value.byteLength > 0 && value != "void") spellings.push(parameter);
       start = index + 1;
-    } else if (byte == 40) {
+    } else if (byte == 40 || byte == 60) {
       depth = depth + 1;
-    } else if (byte == 41) {
+    } else if (byte == 41 || byte == 62) {
       if (depth == 0) return Option.none;
       depth = depth - 1;
     }
@@ -225,7 +259,7 @@ function blockName(
   let index: usize = 1;
   while (index < parts.length) {
     const parameter = objcType(header, classes, receiver, parts[index], "", true);
-    if (parameter.name.byteLength == 0) return "";
+    if (parameter.name.byteLength == 0 || parameter.filled) return "";
     if (index > 1) output.append(", ");
     output.append(`argument${index}: ${parameter.name}`);
     index = index + 1;
@@ -278,6 +312,24 @@ function blockNative(in written: String, in block: String): String {
   return `${block.copyBytes(0, kept.start)}${declarator}${block.copyBytes(kept.end + 1, block.byteLength)}`;
 }
 
+// Whether a type is a block or a function pointer, as in `void (^)(NSString *)`,
+// rather than an object whose type arguments name one.
+function isCallable(in spelling: String): boolean {
+  let nested: usize = 0;
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    const byte = spelling.byteAt(index);
+    if (byte == 60) nested = nested + 1;
+    else if (byte == 62 && nested > 0) nested = nested - 1;
+    else if (byte == 40 && nested == 0) {
+      const next = skipSpaces(spelling, index + 1);
+      if (next < spelling.byteLength && (spelling.byteAt(next) == 94 || spelling.byteAt(next) == 42)) return true;
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
 // The Z type of a value that isn't an object, or an empty string.
 function valueName(in header: CHeader, in spelling: String, parameter: boolean): String {
   const plain = plainSpelling(spelling);
@@ -323,10 +375,18 @@ export function objcType(
     || nativeSpellingHasWord(spelling, "_Null_unspecified");
   const candidates = Array<String>(copy spelling, copy resolved);
   for (const candidate of candidates) {
+    // The classes that a block names aren't its type.
+    if (isCallable(candidate)) continue;
     if (nativeSpellingHasWord(candidate, "instancetype")) return objectType(header, receiver, nullable);
-    if (isAnyObject(candidate)) return objectType(header, "", nullable);
+    if (isAnyObject(candidate)) {
+      if (pointerDepth(candidate) > 0) return filledType(header, candidate, "", 0, parameter);
+      return objectType(header, "", nullable);
+    }
     const className = pointedName(candidate);
-    if (className.byteLength > 0 && classes.has(className)) return objectType(header, className, nullable);
+    if (className.byteLength > 0 && classes.has(className)) {
+      if (pointerDepth(candidate) > 1) return filledType(header, candidate, className, 1, parameter);
+      return objectType(header, className, nullable);
+    }
   }
   const name = valueName(header, spelling, parameter);
   if (name.byteLength > 0 || !alternative) return ObjCType({ native: spelling, name: name });

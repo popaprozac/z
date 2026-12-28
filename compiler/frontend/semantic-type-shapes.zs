@@ -140,6 +140,17 @@ export function isNumericTypeName(in name: String): boolean {
   return isIntegerTypeName(name) || isFloatTypeName(name);
 }
 
+export function stringEndsWith(in value: String, in suffix: String): boolean {
+  if (suffix.byteLength > value.byteLength) return false;
+  const start = value.byteLength - suffix.byteLength;
+  let index: usize = 0;
+  while (index < suffix.byteLength) {
+    if (value.byteAt(start + index) != suffix.byteAt(index)) return false;
+    index = index + 1;
+  }
+  return true;
+}
+
 export function stringStartsWith(in value: String, in prefix: String): boolean {
   if (prefix.byteLength > value.byteLength) return false;
   let index: usize = 0;

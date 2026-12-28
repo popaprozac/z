@@ -824,6 +824,58 @@ function trimmedNativeTypeSlice(
   return source.copyBytes(first, last);
 }
 
+// The native type of the object a message fills through its `argument`, or "".
+function objCFilledType(in declaration: LoweredFunction, index: usize, argument: usize): String {
+  if (argument >= declaration.expressions[index].objectiveCFilledTypes.length) return "";
+  return copy declaration.expressions[index].objectiveCFilledTypes[argument];
+}
+
+// Opens the block that sends a message whose error or objects come back
+// through pointers. ARC writes those only to autoreleased locals.
+function appendObjCFilledStorage(inout output: TextBuffer, in declaration: LoweredFunction, index: usize): void {
+  output.append("({ ");
+  let argument: usize = 0;
+  while (argument + 1 < declaration.expressions[index].children.length) {
+    const type_ = objCFilledType(declaration, index, argument);
+    if (type_.byteLength > 0) output.append(`${type_} _z_filled_${argument} = nil; `);
+    argument = argument + 1;
+  }
+  if (declaration.expressions[index].objectiveCErrorResult.byteLength > 0) {
+    output.append("NSError *__autoreleasing _z_error = nil; ");
+  }
+  if (declaration.expressions[index].objectiveCSentType.byteLength > 0) {
+    output.append(`${declaration.expressions[index].objectiveCSentType} _z_sent = `);
+  }
+}
+
+// Closes it: stores what the message filled, then gives what it returned, or
+// its error where the result says that it failed.
+function appendObjCFilledResult(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  output.append("; ");
+  let argument: usize = 0;
+  while (argument + 1 < declaration.expressions[index].children.length) {
+    const type_ = objCFilledType(declaration, index, argument);
+    if (type_.byteLength > 0) {
+      const target = declaration.expressions[index].children[argument + 1];
+      try appendExpression(inout output, declaration, target);
+      output.append(` = _z_filled_${argument}; `);
+    }
+    argument = argument + 1;
+  }
+  const result = view declaration.expressions[index].objectiveCErrorResult;
+  if (result.byteLength == 0) {
+    output.append(declaration.expressions[index].objectiveCSentType.byteLength > 0 ? "_z_sent; })" : "(void)0; })");
+    return;
+  }
+  output.append(`_z_sent ? (Z_${result}){ .tag = Z_${result}Tag_success`);
+  if (declaration.expressions[index].objectiveCErrorValue) {
+    output.append(", .payload = { .success = z_stage1_objc_owned(_z_sent) }");
+  }
+  output.append(` } : (Z_${result}){ .tag = Z_${result}Tag_failure, .payload = { .failure = z_stage1_objc_owned(z_stage1_objc_failure(_z_error, @"${declaration.expressions[index].value}")) } }; })`);
+}
+
 function objectiveCReceiverCType(in nativeType: String): String {
   const nativeTypeLength = nativeType.byteLength;
   const trimmed = trimmedNativeTypeSlice(
@@ -7808,6 +7860,9 @@ function appendExpression(
     if (declaration.expressions[index].children.length == 0) {
       throw "native Objective-C emission received a malformed message send";
     }
+    const holds = declaration.expressions[index].objectiveCErrorResult.byteLength > 0
+      || declaration.expressions[index].objectiveCFilledTypes.length > 0;
+    if (holds) appendObjCFilledStorage(inout output, declaration, index);
     const handoff = declaration.expressions[index].objectiveCReceiverHandoff;
     if (handoff) {
       if (declaration.expressions[index].kind != LoweredExpressionKind.objectiveCSuperCall
@@ -7848,6 +7903,7 @@ function appendExpression(
     if (declaration.expressions[index].children.length == 1) {
       output.append(" ");
       output.append(selector);
+      if (declaration.expressions[index].objectiveCErrorResult.byteLength > 0) output.append(" &_z_error");
     } else {
       let selectorStart: usize = 0;
       let argument: usize = 1;
@@ -7866,7 +7922,9 @@ function appendExpression(
         output.append(selector.copyBytes(selectorStart, separator));
         output.append(": ");
         const value = declaration.expressions[index].children[argument];
+        const filled = objCFilledType(declaration, index, argument - 1);
         if (handoff) output.append(`_z_handoff_argument_${argument - 1}`);
+        else if (filled.byteLength > 0) output.append(`&_z_filled_${argument - 1}`);
         else try appendExpression(
           inout output,
           declaration,
@@ -7875,11 +7933,16 @@ function appendExpression(
         selectorStart = separator + 1;
         argument = argument + 1;
       }
-      if (selectorStart != selector.byteLength) {
+      if (declaration.expressions[index].objectiveCErrorResult.byteLength > 0) {
+        output.append(" ");
+        output.append(selector.copyBytes(selectorStart, selector.byteLength));
+        output.append(" &_z_error");
+      } else if (selectorStart != selector.byteLength) {
         throw "native Objective-C emission received a selector with too many parameters";
       }
     }
     output.append("]");
+    if (holds) try appendObjCFilledResult(inout output, declaration, index);
     if (handoff) {
       output.append("; _z_native_subclass_handoff_end(&_z_handoff); ");
       output.append(declaration.expressions[index].objectiveCHandoffReturnType == "void" ? "(void)0; })" : "_z_handoff_result; })");
@@ -33855,6 +33918,23 @@ function appendObjCOwnedStorageRuntime(inout output: TextBuffer): void {
   output.append("static inline __attribute__((unused)) void z_stage1_objc_owned_deinit(Z_ObjCOwned *value) {\n  (void)z_stage1_objc_take(value);\n}\n\n");
 }
 
+// A method that failed without saying why still throws an error that says which.
+function appendObjCFailureRuntime(inout output: TextBuffer): void {
+  output.append("static inline __attribute__((unused)) id z_stage1_objc_failure(NSError *error, NSString *selector) {\n");
+  output.append("  if (error != nil) return error;\n");
+  output.append("  NSString *message = [selector stringByAppendingString:@\" failed without giving an error\"];\n");
+  output.append("  return [NSError errorWithDomain:@\"z.objc\" code:0 userInfo:@{ NSLocalizedDescriptionKey: message }];\n}\n\n");
+}
+
+function programCatchesObjCErrors(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.objectiveCErrorResult.byteLength > 0) return true;
+    }
+  }
+  return false;
+}
+
 function functionTypeUsedByObjCConnection(
   in program: LoweredProgram,
   in name: String
@@ -34170,6 +34250,7 @@ function emitLoweredC(
   if (usesObjCOwnedStorage) {
     appendObjCOwnedStorageRuntime(inout output);
   }
+  if (programCatchesObjCErrors(program)) appendObjCFailureRuntime(inout output);
   if (program.objectiveCRegistrations.length > 0) {
     output.append("@class ZObjCRegistration;\n\n");
   }
