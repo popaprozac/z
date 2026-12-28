@@ -241,6 +241,7 @@ import {
   consumeOwnedExpressionNode,
   consumeOwnedExpressionSyntax,
   lentCaptureMoveError,
+  sharedCaptureMoveError,
   expressionStorageRootName,
   expressionIsTemporaryMemberPath,
   identifierLookupName,
@@ -13285,6 +13286,13 @@ function inferExpressionNodeKind(
       );
     }
     if (value == "move" && result.byteLength > 0) {
+      if (tree.nodes[children[0]].kind == ExpressionKind.identifierExpression) {
+        const moved = identifierLookupName(tree.nodes[children[0]].value);
+        const sharedCapture = sharedCaptureBindingName(moved);
+        if (valueBindingType(bindings, sharedCapture) == "true") {
+          throw sharedCaptureMoveError(module, moved, tree.nodes[children[0]].line, tree.nodes[children[0]].column);
+        }
+      }
       try consumeOwnedExpressionNode(
         module,
         modules,
@@ -14569,9 +14577,13 @@ function inferExpressionNodeKind(
             const lentCapture = lentCaptureBindingName(capture);
             addValueBinding(inout closureBindings, lentCapture, "true");
           }
-        } else if (!runsOnce && typeIsSharedOption(modules, moduleIndex, captureType)) {
-          const sharedCapture = sharedCaptureBindingName(capture);
-          addValueBinding(inout closureBindings, sharedCapture, "true");
+        } else if (!evidence.report.inKnownError) {
+          let visiting = Array<String>();
+          if (typeHasCleanupOrFunction(modules, moduleIndex, captureType, visiting)) {
+            const sharedCapture = sharedCaptureBindingName(capture);
+            const keeps = runsOnce ? "false" : "true";
+            addValueBinding(inout closureBindings, sharedCapture, keeps);
+          }
         }
       } else {
         let visiting = Array<String>();

@@ -4575,6 +4575,10 @@ function announce(name: String): () => void {
 }
 ```
 
+A captured class object, function value, `Weak` handle or `Option` of one is
+shared: plain use passes on a reference, and the closure keeps its own. An
+explicit `move` of it is the same error; leave out the `move`.
+
 A closure passed directly to `thread.spawn`, to `Mutex.withLock`, or, when it is
 async, to `TaskScope.schedule` runs once, so its body may give its captures
 away.

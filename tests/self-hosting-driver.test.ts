@@ -5246,6 +5246,38 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     expect(refused.status, body).toBe(1);
     expect(refused.stderr, body).toContain(message);
   }
+  // A closure that can run again keeps the reference it captured: moving it out
+  // left the next run, and the closure's own release, with freed memory.
+  const captureRefusal = resolve(directory, "captured-moves.zs");
+  for (const [value, move] of [
+    ["new Signal({ id: 1 })", "take(move kept)"],
+    ["Option.some(new Signal({ id: 1 }))", "each(move kept)"],
+    ["move (): i32 => signal.id", "call(move kept)"],
+    ["weak signal", "watch(move kept)"],
+    ["new Signal({ id: 1 })", "later(move (): i32 => take(move kept))"],
+  ] as const) {
+    writeFileSync(captureRefusal, [
+      "class Signal { id: i32; }",
+      "function take(signal: Signal): i32 { return signal.id; }",
+      "function each(signal: Option<Signal>): i32 { return 1; }",
+      "function call(action: () => i32): i32 { return action(); }",
+      "function watch(signal: Weak<Signal>): i32 { return 1; }",
+      "function later(action: () => i32): i32 { return action(); }",
+      "function main(): i32 {",
+      "  const signal = new Signal({ id: 2 });",
+      `  const kept = ${value};`,
+      `  const run = move (): i32 => ${move};`,
+      "  return run();",
+      "}",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", captureRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, move).toBe(1);
+    expect(refused.stderr, move).toContain('error[Z0203]: cannot move captured value "kept" out of a closure that can run again');
+    expect(refused.stderr, move).toContain('use "kept" without move; the closure keeps its own reference');
+  }
   // Calling a closure makes the changes in its body, so each of these would
   // have read freed memory, or a value a check no longer proves.
   const closureRefusal = resolve(directory, "closure-changes.zs");

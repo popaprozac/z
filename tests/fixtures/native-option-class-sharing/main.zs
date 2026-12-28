@@ -99,7 +99,7 @@ async function main(): i32 {
   // A move closure retains a shared Option it captures; the source stays usable.
   const kept = Option.some(new Signal({ id: 7 }));
   const viaClosure = call(move (): i32 => { return label(kept); });
-  const handed = async move (): i32 => await later(move kept);
+  const handed = async move (): i32 => await later(kept);
   const viaTask = await handed();
   console.log(`${viaClosure} ${label(kept)} ${viaTask}`);
   const { sender, receiver } = Channel<i32>.bounded(4);

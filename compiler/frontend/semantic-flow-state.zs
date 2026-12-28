@@ -30,7 +30,7 @@ export function lentCaptureBindingName(in capture: String): String {
   return `__z_native_lent_closure_capture_${capture}`;
 }
 
-// Marks a shared Option that a `move` closure keeps for its next run.
+// Marks a shared value that a `move` closure keeps for its next run.
 export function sharedCaptureBindingName(in capture: String): String {
   return `__z_native_shared_closure_capture_${capture}`;
 }
