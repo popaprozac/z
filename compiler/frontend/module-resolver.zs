@@ -11929,10 +11929,10 @@ function inferExpressionNodeKind(
     if (outcome.byteLength == 0) return "";
     match (pendingThrowingCallShape(outcome)) {
       some(call) => {
-        // A `try await` or `attempt await` inside a larger expression hands
-        // its value to a frame temporary of this type, as an await does.
-        const hoisted = index != tree.root && tree.nodes[children[0]].kind == ExpressionKind.awaitExpression;
         if (kind == ExpressionKind.attemptExpression) {
+          // An `attempt await` inside a larger expression hands its value to a
+          // frame temporary of this type, as an await does.
+          const hoisted = index != tree.root && tree.nodes[children[0]].kind == ExpressionKind.awaitExpression;
           const attempted = `Result<${call.successType}, ${call.errorType}>`;
           if (hoisted) recordExpressionResolution(modules, moduleIndex, tree, index, attempted, inout evidence);
           return attempted;
@@ -11950,7 +11950,9 @@ function inferExpressionNodeKind(
             node.column
           );
         }
-        if (hoisted) recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
+        // What takes the value converts it by its type: a String that C reads
+        // as text, a struct that becomes a trait value.
+        recordExpressionResolution(modules, moduleIndex, tree, index, call.successType, inout evidence);
         return call.successType.copyBytes(0, call.successType.byteLength);
       }
       none => {

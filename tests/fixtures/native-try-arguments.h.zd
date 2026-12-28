@@ -1,0 +1,4 @@
+declare module "native-try-arguments.h" {
+  export function z_try_length(in text: _): _;
+  export function z_try_both(in first: _, in second: _): _;
+}
