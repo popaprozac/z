@@ -1,0 +1,21 @@
+root has a parent false
+leaf is in root depth 1
+now unnamed owners 3 1
+depth 0 owners 2
+renamed twig
+icon 1
+refused -2147024809
+refreshed 0 1
+next 10
+next 20
+end 1
+Größe: 12 😀
+-2147483637 "past the end" ""
+-2147467259 0 false true
+2.5 true root owners 3
+found true false false
+started data alone true
+started in root
+not started -2147024809 true
+thrown -2147024809
+left 0 0

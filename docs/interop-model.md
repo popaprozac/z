@@ -1049,8 +1049,9 @@ call its superclass's. Stage 0 has none of this.
 
 ## COM objects
 
-The native compiler reads a COM interface from its C header alone, with no
-`.zd` lines. An interface is a struct whose one field, `lpVtbl`, points to a
+The native compiler reads a COM interface from its C header alone. A `.zd` line
+is needed only for [what the header can't say](#what-the-header-cant-say). An
+interface is a struct whose one field, `lpVtbl`, points to a
 table of functions that starts with `QueryInterface`, `AddRef` and `Release`.
 The table's other functions are its methods:
 
@@ -1073,14 +1074,14 @@ function openStart(in web: WebView2.ICoreWebView2): String throws WebView2.HRESU
 - **Results.** The last parameter of such a method is its result when it points
   to storage the call fills in: a number, an enum, a struct, an object, or text.
   An object or a text that comes back as null after success throws `E_POINTER`
-  (`-2147467261`), so neither is ever null in Z.
+  (`-2147467261`), so neither is null in Z unless a `.zd` line says it may be.
 - **Text.** An `LPCWSTR` parameter takes a `String`, converted to UTF-16 for the
   call. An `LPWSTR *` result becomes a `String`, and `CoTaskMemFree` frees C's
   copy.
 - **`BOOL`** is `boolean`.
 
 A function that returns `HRESULT`, such as `CreateItemMoniker`, follows the same
-rules. One that a `.zd` line describes follows the line instead.
+rules, unless a `.zd` line describes it.
 
 `instanceof` calls `QueryInterface`, for any interface whose `IID_` constant the
 header declares. Inside the block the name is the object's answer, which may be
@@ -1121,16 +1122,62 @@ try web.remove_NavigationStarting(token);
 - **Threads.** Only the thread that gave the closure may call it or let go of
   it. Another one stops the program with the method's name.
 
-The header doesn't say everything, and a `.zd` file can't yet add to what Z
-reads from an interface:
+### What the header can't say
+
+Some facts about a call are only in its documentation. A `.zd` line states them
+for one method, written `Interface.method`, or for a function:
+
+```zs
+declare module "WebView2.h" {
+  // The result may be null: a request without a body has no content.
+  export function ICoreWebView2WebResourceRequest.get_Content(): _ | null;
+
+  // An argument may be null.
+  export function ICoreWebView2Environment.CreateWebResourceResponse(
+    in content: _ | null, statusCode: _, reasonPhrase: _, headers: _): _;
+
+  // The code matters: the call returns it and throws nothing.
+  export function IStream.Commit(grfCommitFlags: _): HRESULT;
+
+  // Two outputs.
+  export function ICoreWebView2HttpHeadersCollectionIterator.GetCurrentHeader(
+    out name: _, out value: _): void throws _;
+}
+```
+
+- **A line that leaves the output off** keeps the rules above. Its result is `_`,
+  or `_ | null` for an object.
+- **A line that names an output with `out`** describes the C function as it is.
+  Every output is named, and the call returns the code. With `void throws _;` it
+  throws a negative one instead.
+- **An output is filled even when the call fails:** a number is 0, a text is
+  empty, and an object is null. So an object is written `out item: _ | null`.
+- **Modes.** An object or a handle is `in`, a handler is `move`, and text and
+  numbers have no mode.
+- **Text** can't be null some of the time. `folder: null` passes null every
+  time, and the caller writes `null` there.
+- **A line holds for every interface that extends the one it names,** unless a
+  nearer one has its own.
+
+For a function, `: _` as the result of a line that lists every parameter gives
+the code, as it does for any other C function. `void throws _;` follows COM's
+rule:
+
+```zs
+export function CreateCoreWebView2EnvironmentWithOptions(
+  browserExecutableFolder: null, userDataFolder: _,
+  in environmentOptions: _ | null, move environmentCreatedHandler: _): void throws _;
+```
+
+What Z can't do yet:
 
 - Z leaves out a method it can't call safely, and the rest of the interface
   stays usable. That covers buffers of characters or bytes, `BSTR` and
-  `VARIANT`, a second output, and an output before the last parameter.
-- A header doesn't tell an array of numbers or structs from a single one. Don't
-  call a method whose last parameter is such an array: Z passes room for one.
-- An object parameter can't be null, and a handler can't be left out.
-- A handler can't allow other threads.
+  `VARIANT`, and, without a line, more than one output.
+- A header doesn't tell an array of numbers or structs from a single one, and a
+  line can't say so either. Don't call a method whose last parameter is such an
+  array: Z passes room for one.
+- A handler can't be left out some of the time, or allow other threads.
 - An object can't be sent to another thread, or held by an `async` function
   that waits.
 - A program that also imports a C++ header has no COM methods, for the tables

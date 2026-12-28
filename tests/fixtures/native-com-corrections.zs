@@ -1,0 +1,107 @@
+// What a header can't say about a COM call, said in its `.zd`: a result or an
+// argument that may be null, a success code that matters, and named outputs.
+import console from "std/console";
+import com from "./native-com-corrections.h";
+
+// Lines for INode, whose methods an INode2 has too.
+function parents(): void throws com.HRESULT {
+  const root = try com.CreateNode("root");
+  const leaf = try com.CreateNode("leaf");
+  const above = try root.get_Parent();
+  console.log(`root has a parent ${above != null}`);
+  try leaf.put_Parent(root);
+  const parent = try leaf.get_Parent();
+  if (parent != null) {
+    console.log(`leaf is in ${try parent.get_Name()} depth ${try leaf.get_Depth()}`);
+    try parent.put_Name(null);
+  }
+  console.log(`now ${try root.get_Name()} owners ${root.CountOwners(null)} ${root.CountOwners(leaf)}`);
+  try leaf.put_Parent(null);
+  console.log(`depth ${try leaf.get_Depth()} owners ${root.CountOwners(root)}`);
+  try leaf.put_Name("twig");
+  console.log(`renamed ${try leaf.get_Name()}`);
+}
+
+function icons(): void throws com.HRESULT {
+  const node = try com.CreateNode("icon");
+  const icon = try node.get_Icon();
+  console.log(`icon ${com.node_is_icon(icon)}`);
+  try node.put_Icon(icon, "same");
+  try node.put_Icon(null, "none");
+  match (attempt node.put_Icon(null, "")) {
+    success => console.log("not refused");
+    failure(status) => console.log(`refused ${status}`);
+  }
+}
+
+function codes(): void throws com.HRESULT {
+  const node = try com.CreateNode("list");
+  const first = node.Refresh();
+  const second = node.Refresh();
+  console.log(`refreshed ${first} ${second}`);
+  let value;
+  let code = node.Next(out value);
+  while (code == 0) {
+    console.log(`next ${value}`);
+    code = node.Next(out value);
+  }
+  console.log(`end ${code}`);
+}
+
+// A named output is filled even when the call fails, and what it held is let go.
+function outputs(): void throws com.HRESULT {
+  const root = try com.CreateNode("root");
+  const node = try com.CreateNode("node");
+  let name = `before ${1}`;
+  let value;
+  try node.GetHeader(0, out name, out value);
+  console.log(`${name}: ${value}`);
+  match (attempt node.GetHeader(1, out name, out value)) {
+    success => console.log("a second header");
+    failure(status) => console.log(`${status} "${name}" "${value}"`);
+  }
+  let width;
+  let wide;
+  let widest: com.INode | null = null;
+  match (attempt node.Measure(out width, out wide, out widest)) {
+    success => console.log("measured");
+    failure(status) => console.log(`${status} ${width} ${wide} ${widest == null}`);
+  }
+  try node.put_Parent(root);
+  try node.Measure(out width, out wide, out widest);
+  try node.Measure(out width, out wide, out widest);
+  if (widest != null) console.log(`${width} ${wide} ${try widest.get_Name()} owners ${root.CountOwners(null)}`);
+}
+
+// Plain functions that follow COM's rules.
+function functions(): void throws com.HRESULT {
+  const root = try com.CreateNode("root");
+  const found = try com.FindNode("root", root);
+  const lost = try com.FindNode("other", root);
+  const nowhere = try com.FindNode("root", null);
+  console.log(`found ${found != null} ${lost != null} ${nowhere != null}`);
+  try com.StartNode(null, "data", null, (status, node): void throws com.HRESULT => {
+    if (node == null) return;
+    const parent = try node.get_Parent();
+    console.log(`started ${try node.get_Name()} alone ${parent == null}`);
+  });
+  try com.StartNode(null, "more", root, (status, node): void throws com.HRESULT => {
+    if (node == null) return;
+    const parent = try node.get_Parent();
+    if (parent != null) console.log(`started in ${try parent.get_Name()}`);
+  });
+  try com.StartNode(null, "", root, (status, node): void throws com.HRESULT => {
+    console.log(`not started ${status} ${node == null}`);
+    throw status;
+  });
+}
+
+function main(): i32 {
+  match (attempt parents()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt icons()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt codes()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt outputs()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt functions()) { success => {} failure(status) => console.log(`thrown ${status}`); }
+  console.log(`left ${com.node_live_objects()} ${com.node_live_texts()}`);
+  return 0;
+}

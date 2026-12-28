@@ -17,6 +17,7 @@ import {
 import {
   ModuleComCall,
   ModuleComHandler,
+  ModuleComOutput,
   ModuleFunctionSignature,
   ModuleTypeParameterConstraint,
   ModuleObjCSelectorCallbackSignature,
@@ -986,6 +987,8 @@ function checkBufferProjections(
   }
 }
 
+const missingSuccess: String = "a native status contract requires at least one success value";
+
 function parseFunction(
   inout cursor: ForeignContractCursor,
   in lifetimes: Array<String>,
@@ -1030,8 +1033,10 @@ function parseFunction(
     if (errorNullable) {
       throw contractError(cursor, "a native status error cannot be nullable");
     }
-    try expectText(inout cursor, "{");
-    while (!atText(cursor, "}")) {
+    // Without a block, COM's rule says which codes fail (isComLine).
+    const listsSuccess = !atText(cursor, ";");
+    if (listsSuccess) try expectText(inout cursor, "{");
+    while (listsSuccess && !atText(cursor, "}")) {
       if (atText(cursor, "invalidates")) {
         cursor.index = cursor.index + 1;
         const owner = try parseQualifiedName(inout cursor);
@@ -1066,14 +1071,9 @@ function parseFunction(
       successValues.push(successValue);
       try expectText(inout cursor, ";");
     }
-    try expectText(inout cursor, "}");
-    if (successValues.length == 0) {
-      throw contractErrorAt(
-        cursor,
-        line,
-        column,
-        "a native status contract requires at least one success value"
-      );
+    cursor.index = cursor.index + 1;
+    if (listsSuccess && successValues.length == 0) {
+      throw contractErrorAt(cursor, line, column, missingSuccess);
     }
   } else {
     returnNullable = try parseReturnType(inout cursor, inout returnKind, inout returnTypeName);
@@ -6523,8 +6523,8 @@ function collectInterfaceTypes(
   return interfaces;
 }
 
-// The header and COM's own rules say everything about an interface, so a
-// contract line for one has nothing to change.
+// COM counts an object's owners the same way for every interface, so a contract
+// has nothing to say about the type.
 function refuseInterfaceContracts(
   in contracts: RawForeignContractSet,
   in interfaces: Map<String, usize>,
@@ -6536,17 +6536,31 @@ function refuseInterfaceContracts(
       throw `"${contract.name}" is a COM interface; Z takes its rules from the header, and a contract cannot change them`;
     }
   }
+}
+
+// Takes the lines about COM methods, such as `IStream.Commit`, out of
+// `contracts`. What is left is about functions.
+function takeComLines(
+  inout contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations
+): Array<RawForeignFunctionContract> {
+  let interfaces = Set<String>();
+  for (const declaration of declarations.types) {
+    if (declaration.kind == "interface") interfaces.add(copy declaration.nativeName);
+  }
+  let methods = Array<RawForeignFunctionContract>();
+  let functions = Array<RawForeignFunctionContract>();
   for (const contract of contracts.functions) {
-    place = ContractPlace({ line: contract.line, column: contract.column });
     let dot: usize = 0;
     while (dot < contract.name.byteLength && contract.name.byteAt(dot) != 46) {
       dot = dot + 1;
     }
     const owner = contract.name.copyBytes(0, dot);
-    if (dot < contract.name.byteLength && interfaces.has(owner)) {
-      throw `"${contract.name}" is a COM method; Z takes its rules from the header, and a contract cannot change them`;
-    }
+    if (dot < contract.name.byteLength && interfaces.has(owner)) methods.push(copy contract);
+    else functions.push(copy contract);
   }
+  if (methods.length > 0) contracts.functions = functions;
+  return methods;
 }
 
 // The interface a resolved type points to, or "".
@@ -6769,6 +6783,208 @@ function comParameter(
   });
 }
 
+// A parameter of a COM call that a contract line describes.
+function describedComParameter(
+  in declared: RawForeignContractParameter,
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in parameter: RawForeignParameter,
+  position: usize,
+  inout types: Array<NativeForeignTypeContract>,
+  inout call: ModuleComCall
+): NativeForeignParameterContract throws String {
+  match (in parameter.name) {
+    some(written) => {
+      if (written != declared.name) {
+        throw `Z declaration parameter "${declared.name}" does not match Clang parameter "${written}"`;
+      }
+    }
+    none => {}
+  }
+  if (declared.fixedValue.byteLength > 0 || declared.release.byteLength > 0
+    || declared.literal.byteLength > 0 || declared.handleType.byteLength > 0) {
+    throw `parameter "${declared.name}" of a COM call is written with _, null, | null, in, out, or move, and nothing else yet`;
+  }
+  if (declared.nullOnly) {
+    const resolved = resolvedParameterType(parameter);
+    if (pointerStarCount(resolved) == 0) {
+      throw `null-only foreign parameter "${declared.name}" requires a C pointer parameter`;
+    }
+    call.arguments.push("null");
+    return NativeForeignParameterContract({
+      name: copy declared.name, capability: "value", abiMode: "value", typeName: "null", nullOnly: true, fixedValue: "",
+    });
+  }
+  if (declared.capability == "out") {
+    const output = match (comResult(declarations, interfaces, parameter, inout types)) {
+      some(found) => found;
+      none => throw `parameter "${declared.name}" is not an output that Z can read, found ${parameter.nativeType}`;
+    };
+    const object = output.kind == "object";
+    if (object && !declared.nullable) {
+      throw `output "${declared.name}" is missing when the call fails; write out ${declared.name}: _ | null`;
+    }
+    if (!object && declared.nullable) throw `output "${declared.name}" is a ${output.typeName}, which cannot be null`;
+    call.arguments.push("output");
+    call.outputs.push(ModuleComOutput({ argument: position, kind: copy output.kind, nativeType: copy output.nativeType }));
+    return NativeForeignParameterContract({
+      name: copy declared.name,
+      capability: "out",
+      abiMode: "out",
+      typeName: object ? `${output.typeName} | null` : copy output.typeName,
+      nullOnly: false,
+      fixedValue: "",
+    });
+  }
+  let mapped = try comParameter(declarations, interfaces, parameter, position, inout types, inout call);
+  const text = mapped.typeName == "cstring";
+  if (declared.capability != mapped.capability && !(text && declared.capability == "in")) {
+    throw mapped.capability == "value"
+      ? `parameter "${declared.name}" is passed by value; write ${declared.name}: _`
+      : `parameter "${declared.name}" requires the ${mapped.capability} capability`;
+  }
+  if (declared.nullable) {
+    if (mapped.capability != "in") {
+      throw `parameter "${declared.name}" cannot be sometimes null; write ${declared.name}: null when it always is`;
+    }
+    mapped.typeName = `${mapped.typeName} | null`;
+  }
+  mapped.name = copy declared.name;
+  return mapped;
+}
+
+// A COM call that a contract line describes. A line that leaves the output off
+// keeps what Z makes of it. One that names it with `out` describes C's own
+// function, whose result is the code.
+function describedComFunction(
+  in contract: RawForeignFunctionContract,
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in name: String,
+  in nativeName: String,
+  in slot: String,
+  in returned: String,
+  in returnedCanonical: Option<String>,
+  parameterStart: usize,
+  parameterCount: usize,
+  in parameters: Array<RawForeignParameter>,
+  inout types: Array<NativeForeignTypeContract>
+): NativeForeignFunctionContract throws String {
+  if (contract.callbacks.length > 0 || contract.buffers.length > 0 || contract.resultOwnership.byteLength > 0
+    || contract.resultRelease.byteLength > 0 || contract.invalidates.length > 0) {
+    throw `a line for the COM call "${contract.name}" has no block: COM's rules say who owns an object, and what a handler or an array needs cannot be written yet`;
+  }
+  if (contract.successValues.length > 0) {
+    throw `every code below zero fails a COM call; write void throws _; for "${contract.name}", or : HRESULT to get the code`;
+  }
+  if (contract.returnKind == "view-cstring") throw `the COM call "${contract.name}" does not return C text`;
+  let namesOutput = false;
+  for (const declared of contract.parameters) {
+    if (declared.capability == "out") namesOutput = true;
+  }
+  const answers = returned == "HRESULT";
+  let result = ComResult({});
+  if (answers && parameterCount > 0) {
+    match (comResult(declarations, interfaces, parameters[parameterStart + parameterCount - 1], inout types)) {
+      some(output) => { result = output; }
+      none => {}
+    }
+  }
+  const listed = contract.parameters.length;
+  const givesResult = result.kind.byteLength > 0 && !namesOutput && listed + 1 == parameterCount;
+  if (listed != parameterCount && !givesResult) {
+    throw `Z declaration for "${contract.name}" has ${listed} parameters but Clang reports ${parameterCount}`;
+  }
+  if (!givesResult && result.kind.byteLength > 0 && contract.parameters[listed - 1].capability != "out") {
+    throw `"${contract.parameters[listed - 1].name}" is the output of "${contract.name}"; name it with out, or leave it off to get it as the result`;
+  }
+  let call = ModuleComCall({ slot: copy slot, status: answers });
+  let returnType = "void";
+  const written = view contract.returnTypeName;
+  if (givesResult) {
+    if (contract.returnKind == "status" || written.byteLength > 0) {
+      throw `"${contract.name}" gives its output as the result, so its line ends with _; to get the code, name the output with out`;
+    }
+    returnType = copy result.typeName;
+    call.result = copy result.kind;
+    call.resultType = copy result.nativeType;
+    if (contract.returnNullable) {
+      if (result.kind != "object") throw `the result of "${contract.name}" is a ${result.typeName}, which cannot be null`;
+      returnType = `${returnType} | null`;
+      call.result = "maybe";
+    }
+  } else {
+    if (contract.returnNullable) throw `the result of "${contract.name}" cannot be null`;
+    if (written.byteLength > 0 && (written != "HRESULT" || !answers)) {
+      throw `"${contract.name}" returns ${returned}; write _ for its result`;
+    }
+    if (!answers) {
+      if (contract.returnKind == "status") throw `"${contract.name}" returns ${returned}, not an HRESULT, so it cannot fail`;
+      returnType = isWindowsBoolean(returned)
+        ? "boolean"
+        : try foreignValueTypeName(declarations, types, returned, returnedCanonical);
+      if (returnType != "void") call.result = isWindowsBoolean(returned) ? "boolean" : "value";
+    } else if (contract.returnKind != "status" && (namesOutput || written.byteLength > 0)) {
+      call.status = false;
+      call.result = "value";
+      returnType = statusTypeName(types);
+    }
+  }
+  let mapped = Array<NativeForeignParameterContract>();
+  let index: usize = 0;
+  while (index < listed) {
+    mapped.push(try describedComParameter(contract.parameters[index], declarations, interfaces,
+      parameters[parameterStart + index], index, inout types, inout call));
+    index = index + 1;
+  }
+  return comContract(name, nativeName, returnType, contract.executorAffinity, mapped, call, types);
+}
+
+// Whether a line for a plain function follows COM's rules: it leaves the output
+// off, or gives a failure without naming the codes that succeed.
+function isComLine(
+  in contract: RawForeignFunctionContract,
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  overloadIndex: usize,
+  inout types: Array<NativeForeignTypeContract>
+): boolean {
+  const overload = view declarations.overloads[overloadIndex];
+  if (overload.returnNativeType != "HRESULT" || declarations.cPlusPlus || overload.variadic) return false;
+  if (contract.returnKind == "status") return contract.successValues.length == 0;
+  if (contract.parameters.length + 1 != overload.parameterCount) return false;
+  const last = view declarations.parameters[overload.parameterStart + overload.parameterCount - 1];
+  return match (comResult(declarations, interfaces, last, inout types)) {
+    some(_) => true;
+    none => false;
+  };
+}
+
+function comContract(
+  in name: String,
+  in nativeName: String,
+  in returnType: String,
+  in executorAffinity: String,
+  parameters: Array<NativeForeignParameterContract>,
+  call: ModuleComCall,
+  in types: Array<NativeForeignTypeContract>
+): NativeForeignFunctionContract {
+  return NativeForeignFunctionContract({
+    name: copy name,
+    nativeName: copy nativeName,
+    returnType: copy returnType,
+    errorType: call.status ? Option.some(statusTypeName(types)) : Option<String>.none,
+    successValues: Array<String>(),
+    parameters,
+    callbacks: Array<NativeForeignCallbackContract>(),
+    borrowedFromParameter: Option<usize>.none,
+    invalidatesParameters: Array<usize>(),
+    invalidatesLifetimes: Array<String>(),
+    executorAffinity: copy executorAffinity,
+    comCall: call,
+  });
+}
+
 // A call that follows COM's rules: a negative HRESULT is thrown, and the last
 // parameter, when it is an output, is the result.
 function comFunction(
@@ -6814,28 +7030,55 @@ function comFunction(
     mapped.push(try comParameter(declarations, interfaces, parameters[parameterStart + index], index, inout types, inout call));
     index = index + 1;
   }
-  return NativeForeignFunctionContract({
-    name: copy name,
-    nativeName: copy nativeName,
-    returnType,
-    errorType: status ? Option.some(statusTypeName(types)) : Option<String>.none,
-    successValues: Array<String>(),
-    parameters: mapped,
-    callbacks: Array<NativeForeignCallbackContract>(),
-    borrowedFromParameter: Option<usize>.none,
-    invalidatesParameters: Array<usize>(),
-    invalidatesLifetimes: Array<String>(),
-    comCall: call,
-  });
+  return comContract(name, nativeName, returnType, "", mapped, call, types);
+}
+
+// The line for a method: the interface's own, or that of the nearest one it
+// extends, whose table holds the same function. `lines.length` when none has.
+function comLineFor(
+  in lines: Array<RawForeignFunctionContract>,
+  in places: Map<String, usize>,
+  in interfaces: Map<String, usize>,
+  in types: Array<NativeForeignTypeContract>,
+  in interfaceName: String,
+  in method: String
+): usize {
+  if (lines.length == 0) return 0;
+  let owner = copy interfaceName;
+  while (owner.byteLength > 0) {
+    const name = `${owner}.${method}`;
+    const found = places.get(name);
+    const line: usize = match (in found) {
+      some(position) => position;
+      none => lines.length;
+    };
+    if (line < lines.length) return line;
+    const known = interfaces.get(owner);
+    const place: usize = match (in known) {
+      some(index) => index;
+      none => types.length;
+    };
+    if (place == types.length) return lines.length;
+    owner = copy types[place].parent;
+  }
+  return lines.length;
 }
 
 // The methods of each interface, its parents' included. One that takes or
-// gives something Z has no type for is left out.
+// gives something Z has no type for is left out, unless a line describes it.
 function collectInterfaceMethods(
   in declarations: RawForeignModuleDeclarations,
   in interfaces: Map<String, usize>,
-  inout types: Array<NativeForeignTypeContract>
-): void {
+  in lines: Array<RawForeignFunctionContract>,
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
+): void throws String {
+  let places = Map<String, usize>();
+  let named = Array<boolean>();
+  for (const line of lines) {
+    places.set(copy line.name, named.length);
+    named.push(false);
+  }
   for (const declaration of declarations.types) {
     if (declaration.kind != "interface") continue;
     let methods = Array<NativeForeignFunctionContract>();
@@ -6843,6 +7086,16 @@ function collectInterfaceMethods(
     while (index < declaration.memberCount) {
       const member = view declarations.cxxMembers[declaration.memberStart + index];
       index = index + 1;
+      const line = comLineFor(lines, places, interfaces, types, declaration.nativeName, member.name);
+      if (line < lines.length) {
+        named[line] = true;
+        place = ContractPlace({ line: lines[line].line, column: lines[line].column });
+        if (member.variadic) throw `"${lines[line].name}" takes any number of C arguments, which a COM line cannot describe`;
+        methods.push(try describedComFunction(lines[line], declarations, interfaces, member.name, member.nativeName,
+          member.nativeName, member.returnNativeType, member.returnCanonicalNativeType, member.parameterStart,
+          member.parameterCount, declarations.cxxMemberParameters, inout types));
+        continue;
+      }
       if (member.variadic) continue;
       const method = attempt comFunction(declarations, interfaces, member.name, member.nativeName, member.nativeName,
         member.returnNativeType, member.returnCanonicalNativeType, member.parameterStart, member.parameterCount,
@@ -6853,11 +7106,19 @@ function collectInterfaceMethods(
       }
     }
     const known = interfaces.get(declaration.nativeName);
-    const place: usize = match (in known) {
+    const owner: usize = match (in known) {
       some(found) => found;
       none => types.length;
     };
-    if (place < types.length) types[place].methods = methods;
+    if (owner < types.length) types[owner].methods = methods;
+  }
+  let unnamed: usize = 0;
+  while (unnamed < lines.length) {
+    if (!named[unnamed]) {
+      place = ContractPlace({ line: lines[unnamed].line, column: lines[unnamed].column });
+      throw `the header has no COM method "${lines[unnamed].name}"`;
+    }
+    unnamed = unnamed + 1;
   }
 }
 
@@ -6872,11 +7133,13 @@ export function normalizeForeignContracts(
 
 // As normalizeForeignContracts, leaving in `place` the declaration that failed.
 export function normalizeForeignContractsAt(
-  contracts: RawForeignContractSet,
+  written: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
   in expectedModuleSpecifier: String,
   inout place: ContractPlace
 ): NativeForeignContractSet throws String {
+  let contracts = move written;
+  const comLines = takeComLines(inout contracts, declarations);
   if (contracts.moduleSpecifier != expectedModuleSpecifier) {
     throw `Z declaration module "${contracts.moduleSpecifier}" does not match imported header "${expectedModuleSpecifier}"`;
   }
@@ -6985,8 +7248,9 @@ export function normalizeForeignContractsAt(
     cxxValueIndex = cxxValueIndex + 1;
   }
   const interfaces = collectInterfaceTypes(declarations, inout types);
-  collectInterfaceMethods(declarations, interfaces, inout types);
   try refuseInterfaceContracts(contracts, interfaces, inout place);
+  try collectInterfaceMethods(declarations, interfaces, comLines, inout types, inout place);
+  place = ContractPlace({});
   try validateValueLifecycleContracts(contracts, declarations, inout place);
   try validateResourceContracts(contracts, declarations, types, inout place);
   try collectSharedHandleTypes(contracts, declarations, inout types, inout place);
@@ -7085,6 +7349,7 @@ export function normalizeForeignContractsAt(
   for (const contract of contracts.functions) {
     place = ContractPlace({ line: contract.line, column: contract.column });
     if (rawObjCMethodContractExists(declarations, contract)) {
+      if (contract.returnKind == "status" && contract.successValues.length == 0) throw copy missingSuccess;
       try validateObjCMethodContract(declarations, contract, inout place);
       continue;
     }
@@ -7093,6 +7358,14 @@ export function normalizeForeignContractsAt(
       throw `native Z declaration scalar tier requires exactly one overload for "${contract.name}"`;
     }
     const overloadIndex = declarations.functions[functionIndex].overloadStart;
+    if (isComLine(contract, declarations, interfaces, overloadIndex, inout types)) {
+      const called = view declarations.overloads[overloadIndex];
+      functions.push(try describedComFunction(contract, declarations, interfaces, contract.name, called.nativeName, "",
+        called.returnNativeType, called.returnCanonicalNativeType, called.parameterStart, called.parameterCount,
+        declarations.parameters, inout types));
+      continue;
+    }
+    if (contract.returnKind == "status" && contract.successValues.length == 0) throw copy missingSuccess;
     if (
       contract.parameters.length
       != declarations.overloads[overloadIndex].parameterCount

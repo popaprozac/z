@@ -49,6 +49,10 @@ export function noteWideTypedef(inout typedefs: Typedefs, in name: String, in wr
   if (isWideCharacter(typedefs, written)) typedefs.wide.add(copy name);
 }
 
+export function isWordByte(byte: u8): boolean {
+  return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95;
+}
+
 export function isSpace(byte: u8): boolean {
   return byte == 32 || (byte >= 9 && byte <= 13);
 }

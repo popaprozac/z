@@ -1,0 +1,15 @@
+declare module "native-com-corrections.h" {
+  export function INode.put_Name(name: null): _;
+  export function INode.get_Parent(): _ | null;
+  export function INode.put_Parent(in parent: _ | null): _;
+  export function INode.put_Icon(in icon: _ | null, description: _): _;
+  export function INode.Refresh(): HRESULT;
+  export function INode.Next(out value: _): HRESULT;
+  export function INode.GetHeader(index: _, out name: _, out value: _): void throws _;
+  export function INode.Measure(out width: _, out wide: _, out widest: _ | null): void throws _;
+  export function INode.CountOwners(in other: _ | null): _;
+  export function INode2.put_Name(name: _): _;
+  export function node_is_icon(in icon: _): _;
+  export function FindNode(name: _, in from: _ | null): _ | null;
+  export function StartNode(folder: null, data: _, in options: _ | null, move handler: _): void throws _;
+}

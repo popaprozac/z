@@ -13981,7 +13981,7 @@ test("calls COM objects from their C header alone natively", () => {
   };
   // Every object and text that a call gave is let go, and every closure an
   // object kept: the last line counts them.
-  for (const name of ["native-com-objects", "native-com-handlers"]) {
+  for (const name of ["native-com-objects", "native-com-handlers", "native-com-corrections"]) {
     const expected = readFileSync(resolve(projectRoot, `tests/fixtures/${name}.txt`), "utf8");
     assert.deepEqual(run(`${name}.zs`), lines(expected), name);
   }
@@ -14049,12 +14049,29 @@ function main(): i32 { match (attempt use()) { success => return 0; failure(stat
   assert.notEqual(elsewhere.status, 0);
   assert.match(elsewhere.stderr, /the closure given to com\.IView\.add_Visiting was called on another thread than the one that gave it/);
 
-  copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-objects.h"), resolve(project, "page.h"));
+  // What a contract line can't say about a COM call, or says wrong.
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-corrections.h"), resolve(project, "page.h"));
   writeFileSync(source, main("", ""));
+  const blocked = /a line for the COM call "INode\.get_Parent" has no block/;
   for (const [line, expected] of [
-    ["export function IPage.get_Settings(settings: _): _ | null;", /"IPage\.get_Settings" is a COM method; Z takes its rules from the header/],
-    ["export type IPage extends IUnknown;", /"IPage" is a COM interface; Z takes its rules from the header/],
-  ] as const) {
+    ["export type INode extends IUnknown;", /"INode" is a COM interface; Z takes its rules from the header/],
+    ["export function INode.Missing(): _;", /page\.h\.zd:2:\d+: .*the header has no COM method "INode\.Missing"/],
+    ["export function INode.get_Parent(): _ { owned; }", blocked],
+    ["export function INode.get_Parent(parent: _): _;", /"parent" is the output of "INode\.get_Parent"; name it with out, or leave it off/],
+    ["export function INode.get_Parent(out parent: _): void throws _;",
+      /output "parent" is missing when the call fails; write out parent: _ \| null/],
+    ["export function INode.get_Parent(): HRESULT;", /"INode\.get_Parent" gives its output as the result, so its line ends with _/],
+    ["export function INode.get_Name(): _ | null;", /the result of "INode\.get_Name" is a String, which cannot be null/],
+    ["export function INode.GetHeader(index: _, out name: _): _;", /has 2 parameters but Clang reports 3/],
+    // The names come from the header's text, past its comments.
+    ["export function INode.put_Parent(in other: _): _;", /parameter "other" does not match Clang parameter "parent"/],
+    ["export function INode.put_Icon(in icon: _, name: _): _;", /parameter "name" does not match Clang parameter "description"/],
+    ["export function INode.put_Parent(parent: _): _;", /parameter "parent" requires the in capability/],
+    ["export function INode.put_Name(name: _ | null): _;", /parameter "name" cannot be sometimes null; write name: null/],
+    ["export function INode.Refresh(): void throws _ { success 0; }", /every code below zero fails a COM call/],
+    ["export function INode.CountOwners(in other: _): HRESULT;", /"INode\.CountOwners" returns ULONG; write _ for its result/],
+    ["export function node_is_icon(in icon: _): void throws _;", /requires at least one success value/],
+  ] as Array<[string, RegExp]>) {
     writeFileSync(resolve(project, "page.h.zd"), `declare module "page.h" {\n  ${line}\n}\n`);
     const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
     assert.equal(check.status, 1, `${line}\n${check.stdout}`);
