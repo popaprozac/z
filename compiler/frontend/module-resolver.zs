@@ -1884,6 +1884,27 @@ function untypedResultError(
   return untyped;
 }
 
+// `Level.middle` or `Level.middle(value)`, where `Level` has no such variant.
+function unknownVariantError(
+  in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize, in tree: ExpressionTree,
+  index: usize, in owner: String, in shape: NativeMatchShape
+): ModuleResolveError {
+  const displayed = sourceTypeDisplayName(modules, moduleIndex, owner);
+  let unknown = resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `enum "${displayed}" has no variant "${tree.nodes[index].value}"`, tree.nodes[index].line, tree.nodes[index].column);
+  let names = TextBuffer();
+  let position: usize = 0;
+  while (position < shape.variants.length && position < 5) {
+    if (position > 0) names.append(", ");
+    names.append(shape.variants[position].name);
+    position = position + 1;
+  }
+  if (position < shape.variants.length) names.append(` and ${shape.variants.length - position} more`);
+  const listed = names.finish();
+  unknown.help = `it has ${listed}`;
+  return unknown;
+}
+
 function missingPayloadError(
   in module: ParsedModule, in tree: ExpressionTree, index: usize, in owner: String, in variant: String
 ): ModuleResolveError {
@@ -12925,14 +12946,7 @@ function inferExpressionNodeKind(
             variantIndex >= shape.variants.length
             && sourceEnumType(modules, moduleIndex, candidateType)
           ) {
-            const displayed = sourceTypeDisplayName(modules, moduleIndex, candidateType);
-            throw resolutionError(
-              ModuleResolveErrorKind.unknownMember,
-              module.path,
-              `enum "${displayed}" has no variant "${memberName}"`,
-              node.line,
-              node.column
-            );
+            throw unknownVariantError(module, modules, moduleIndex, tree, index, candidateType, shape);
           }
         }
         none => {}
@@ -15291,6 +15305,10 @@ function inferExpressionNodeKind(
               inout bindings
             );
             return enumType;
+          }
+          // A header's enum reads on, as when it is only named.
+          if (sourceEnumType(modules, moduleIndex, enumType)) {
+            throw unknownVariantError(module, modules, moduleIndex, tree, calleeIndex, enumType, shape);
           }
         }
         none => {}

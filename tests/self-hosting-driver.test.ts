@@ -2075,6 +2075,9 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["const level: Level = Level.middle;", '6:30: error: enum "Level" has no variant "middle"'],
     ["const shared = json.JsonValue.null;", '6:33: error: enum "json.JsonValue" has no variant "null"'],
     ["const shared: json.JsonValue = json.JsonValue.null;", '6:49: error: enum "json.JsonValue" has no variant "null"'],
+    ["const level = Level.middle(1);", '6:23: error: enum "Level" has no variant "middle"'],
+    ["const make = (): Level => Level.middle(1);", '6:35: error: enum "Level" has no variant "middle"'],
+    ["const shared = json.JsonValue.text(1);", '6:33: error: enum "json.JsonValue" has no variant "text"'],
   ]) {
     writeFileSync(unknownVariant, [
       "import json from \"std/json\";",
@@ -2090,6 +2093,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     const rejection = spawnSync(driver, ["check", unknownVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(rejection.status, 1, `${binding}: ${rejection.stderr}`);
     assert.ok(rejection.stderr.includes(`${unknownVariant}:${message}`), `${binding}: ${rejection.stderr}`);
+    assert.ok(!binding.includes("Level") || rejection.stderr.includes("help: it has low, high"), `${binding}: ${rejection.stderr}`);
   }
   // Async code no native frame or tier takes is refused where it is
   // written; lowering stopped with an internal compiler error. A
