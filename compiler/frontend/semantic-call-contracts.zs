@@ -19,7 +19,7 @@ export struct NativeCallAccess {
   capability: String;
 }
 
-function callAccessPathsOverlap(in left: String, in right: String): boolean {
+export function callAccessPathsOverlap(in left: String, in right: String): boolean {
   if (left == right) return true;
   const rightPrefix = `${right}.`;
   const leftPrefix = `${left}.`;

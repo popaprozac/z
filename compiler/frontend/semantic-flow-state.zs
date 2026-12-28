@@ -133,6 +133,24 @@ export struct NativeValueBinding {
   failed: boolean = false;
 }
 
+// What running a closure does to a variable outside it: change it in place,
+// give it another value, or need it unchanged while a function it was given runs.
+export enum ClosureEffectKind { changes, replaces, uses }
+
+// `variable` is the variable's place in the bindings: a closure's own locals
+// may reuse its name. `path` is the changed storage, such as `box.items`.
+export struct NativeClosureEffect {
+  kind: ClosureEffectKind;
+  variable: usize;
+  path: String;
+}
+
+// What the closure at `offset` in the source does.
+export struct NativeClosureEffects {
+  offset: usize;
+  effects: Array<NativeClosureEffect>;
+}
+
 // Where a binding's value moved, as NativeValueBinding records it.
 export struct NativeMoveSite {
   line: usize;
@@ -552,6 +570,16 @@ export function hasValueBinding(
     if (binding.name == name) return true;
   }
   return false;
+}
+
+// The place of the binding `name` means here, or the number of bindings.
+export function valueBindingIndex(in bindings: Array<NativeValueBinding>, in name: String): usize {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) return index;
+  }
+  return bindings.length;
 }
 
 export function valueBindingType(
@@ -1185,6 +1213,11 @@ export function valueBindingNarrowingIsCaptured(in bindings: Array<NativeValueBi
   return false;
 }
 
+export function valueBindingIsNarrowed(in bindings: Array<NativeValueBinding>, in name: String): boolean {
+  const index = valueBindingIndex(bindings, name);
+  return index < bindings.length && (bindings[index].instanceNarrowed || bindings[index].nullChecked);
+}
+
 function endBindingNarrowing(inout bindings: Array<NativeValueBinding>, index: usize): void {
   const declared = declaredBindingType(bindings[index]);
   replaceBindingType(inout bindings, index, declared, false);
@@ -1202,12 +1235,16 @@ export function endValueBindingNarrowing(
   while (index > 0) {
     index = index - 1;
     if (bindings[index].name != name) continue;
-    if (!bindings[index].instanceNarrowed && !bindings[index].nullChecked) return;
-    endBindingNarrowing(inout bindings, index);
-    bindings[index].narrowingsEnded = bindings[index].narrowingsEnded + 1;
-    bindings[index].narrowingEndedAt = offset;
+    endBindingNarrowingAt(inout bindings, index, offset);
     return;
   }
+}
+
+export function endBindingNarrowingAt(inout bindings: Array<NativeValueBinding>, index: usize, offset: usize): void {
+  if (!bindings[index].instanceNarrowed && !bindings[index].nullChecked) return;
+  endBindingNarrowing(inout bindings, index);
+  bindings[index].narrowingsEnded = bindings[index].narrowingsEnded + 1;
+  bindings[index].narrowingEndedAt = offset;
 }
 
 // Where the last call or assignment is that ended what a check had proved

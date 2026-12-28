@@ -54,6 +54,17 @@ import {
   targetFactList,
 } from "./comptime.zs";
 import {
+  applyCallClosures,
+  applyWrittenClosure,
+  closureCaptureModeBindingName,
+  endNarrowingForNextRun,
+  finishClosureEffects,
+  markVariableInUse,
+  nameClosureEffects,
+  namedClosureBindingName,
+  recordVariableChange,
+} from "./semantic-closure-effects.zs";
+import {
   NativeCallAccess,
   pendingAsyncCallShape,
   pendingAsyncCallType,
@@ -199,6 +210,7 @@ import {
   valueBindingIsBorrowed,
   valueBindingIsMatchBorrowed,
   valueBindingIsInstanceNarrowed,
+  valueBindingIsNarrowed,
   valueBindingNarrowedFrom,
   valueBindingDeclaredType,
   valueBindingNarrowingEndedAt,
@@ -1633,10 +1645,6 @@ function runOnceClosureBindingName(offset: usize): String {
   return `__z_native_run_once_closure_${offset}`;
 }
 
-function closureCaptureModeBindingName(in capture: String): String {
-  return `__z_native_closure_capture_mode_${capture}`;
-}
-
 function closureCaptureClassMutationBindingName(in capture: String): String {
   return `__z_native_closure_class_mutation_${capture}`;
 }
@@ -1646,18 +1654,6 @@ function closureCaptureEvidenceBindingName(
   in capture: String
 ): String {
   return `__z_native_closure_capture_evidence_${offset}_${capture}`;
-}
-
-function markClosureCaptureMutation(
-  inout bindings: Array<NativeValueBinding>,
-  in root: String
-): void {
-  if (root.byteLength == 0) return;
-  const marker = closureCaptureModeBindingName(root);
-  const existing = valueBindingType(bindings, marker);
-  if (existing.byteLength > 0) {
-    setValueBindingType(inout bindings, marker, "inout");
-  }
 }
 
 // A call spelled `values.slice(start, end)` passed directly where a Slice
@@ -4360,6 +4356,7 @@ function inferMatchExpressionNodeType(
     markRegionControlFlow(inout armBindings, "branch");
     if (borrowedMatch && subjectRoot.byteLength > 0) {
       borrowMatchValueBindingInPlace(inout armBindings, subjectRoot);
+      markVariableInUse(inout armBindings, subjectRoot, "match");
     }
     if (optionalViewSubject && subjectRoot.byteLength > 0) {
       markExpressionRootMoved(inout armBindings, subjectRoot, tree, subjectIndex);
@@ -9686,7 +9683,6 @@ function inferSignatureCallType(
       }
     }
     if (receiverMode == "inout" || receiverMode == "out" || receiverMode == "move") {
-      markClosureCaptureMutation(inout bindings, receiverRoot);
       let mutationPath = receiverRoot.copyBytes(0, receiverRoot.byteLength);
       if (receiverMode == "inout" && tree.nodes[calleeIndex].kind == ExpressionKind.memberExpression
         && tree.nodes[calleeIndex].children.length == 1) {
@@ -9694,6 +9690,8 @@ function inferSignatureCallType(
         mutationPath = expressionOwnedMutationPath(module, modules, moduleIndex, tree,
           receiverNode, bindings, true);
       }
+      const givesUpReceiver = receiverMode != "inout";
+      recordVariableChange(receiverRoot, mutationPath, givesUpReceiver, inout bindings, inout evidence);
       let receiverAt = calleeIndex;
       if (tree.nodes[calleeIndex].kind == ExpressionKind.memberExpression
         && tree.nodes[calleeIndex].children.length == 1) receiverAt = tree.nodes[calleeIndex].children[0];
@@ -9782,10 +9780,11 @@ function inferSignatureCallType(
       root.byteLength > 0
       && (capability == "inout" || capability == "out" || capability == "move")
     ) {
-      markClosureCaptureMutation(inout bindings, root);
       const mutationPath = capability == "inout"
         ? accessPath.copyBytes(0, accessPath.byteLength)
         : root.copyBytes(0, root.byteLength);
+      const givesWhole = capability != "inout" || projectedFieldCount(tree, nodeIndex) == 0;
+      recordVariableChange(root, mutationPath, givesWhole, inout bindings, inout evidence);
       // A spawned inout borrow is checked as the child's loan instead.
       const childLoan = spawnedCall && capability == "inout";
       if (!childLoan) {
@@ -10385,6 +10384,9 @@ function inferSignatureCallType(
     }
     argumentIndex = argumentIndex + 1;
   }
+  const callsValue = callKind == "value";
+  try applyCallClosures(module, modules, moduleIndex, tree, calleeIndex, functionName, callsValue,
+    argumentNodes, argumentTypes, accesses, inout bindings, inout evidence);
   // A bare `Option.none` has no type of its own to give, so a type parameter
   // only it could bind cannot be inferred.
   let argumentTypesKnown = true;
@@ -13968,7 +13970,10 @@ function inferExpressionNodeKind(
     markRegionControlFlow(inout bodyBindings, "loop");
     if (collectionHasLength(iterableType)) {
       const root = expressionStorageRootName(tree, children[1]);
-      if (root.byteLength > 0) borrowValueBindingInPlace(inout bodyBindings, root);
+      if (root.byteLength > 0) {
+        borrowValueBindingInPlace(inout bodyBindings, root);
+        markVariableInUse(inout bodyBindings, root, "loop");
+      }
     }
     const patternChildren = copyIndices(tree.nodes[children[0]].children);
     for (const pattern of patternChildren) {
@@ -14315,6 +14320,7 @@ function inferExpressionNodeKind(
         captures.length > 0 && value != "move"
       );
     }
+    const outerEffects = evidence.closureEffectLog.length;
     let closureBindings = copyValueBindings(bindings);
     addValueBinding(inout closureBindings, "__z_native_closure_scope", "");
     const closureRegionControlFlow = regionControlFlowBindingName();
@@ -14545,7 +14551,6 @@ function inferExpressionNodeKind(
           addValueBinding(inout closureBindings, sharedCapture, "true");
         }
       } else {
-        captureValueBindingNarrowing(inout bindings, capture);
         let visiting = Array<String>();
         if (typeHasCleanup(modules, moduleIndex, captureType, visiting)) {
           borrowClosureBindingInPlace(inout closureBindings, capture);
@@ -14608,6 +14613,8 @@ function inferExpressionNodeKind(
       );
     }
     const mainThreadUses = evidence.mainThreadUses;
+    let nextRun = copyValueBindings(closureBindings);
+    const failures = evidence.report.failures;
     if (bodyKind == "block") {
       const statements = copyIndices(node.statements);
       try inferStatementSequence(
@@ -14667,18 +14674,38 @@ function inferExpressionNodeKind(
         );
       }
     }
+    // One call can't overlap itself: a worker's body, or a callback C or
+    // Objective-C promises to call one time.
+    const calledOnce = runsOnce
+      || valueBindingType(bindings, `__z_native_called_once_${node.offset}`) == "true"
+      || valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`) == "once";
+    const endsCheck = endNarrowingForNextRun(outerEffects, evidence, inout nextRun);
+    if (endsCheck && !calledOnce && evidence.report.failures == failures) {
+      let runBindings = copyValueBindings(nextRun);
+      let runEvidence = emptySemanticEvidence();
+      if (bodyKind == "block") {
+        const statements = copyIndices(node.statements);
+        try inferStatementSequence(module, modules, moduleIndex, arena, statements,
+          inout runBindings, inout runEvidence, returnType);
+      } else {
+        for (const child of children) {
+          if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) continue;
+          const result = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, child,
+            inout runBindings, inout runEvidence);
+          try requireExpressionType(module, modules, moduleIndex, tree, child, returnType, result, runBindings);
+        }
+      }
+    }
     for (const capture of captures) {
+      if (value != "move" && valueBindingIsNarrowed(nextRun, capture)) {
+        captureValueBindingNarrowing(inout bindings, capture);
+      }
       const captureModeName = closureCaptureModeBindingName(capture);
       const mode = valueBindingType(
         closureBindings,
         captureModeName
       );
       if (mode != "in") {
-        // One call can't overlap itself: a worker's body, or a callback C or
-        // Objective-C promises to call one time.
-        const calledOnce = runsOnce
-          || valueBindingType(bindings, `__z_native_called_once_${node.offset}`) == "true"
-          || valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`) == "once";
         if (closureSignature.threadContract == "thread.any" && !calledOnce) {
           throw resolutionError(
             ModuleResolveErrorKind.typeMismatch,
@@ -14701,6 +14728,8 @@ function inferExpressionNodeKind(
         addValueBinding(inout bindings, evidenceName, mode);
       }
     }
+    finishClosureEffects(node.offset, outerEffects, value == "move", bindings, inout evidence);
+    try applyWrittenClosure(module, tree, index, inout bindings, evidence);
     if (objectiveCCallbackExecutor.byteLength > 0) {
       const blockThreads = valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`);
       const usesMain = evidence.mainThreadUses > mainThreadUses;
@@ -17239,6 +17268,7 @@ function inferExpressionNodeKind(
                 tree.nodes[receiverIndex].column
               );
             }
+            recordVariableChange(receiverRoot, receiverRoot, false, inout bindings, inout evidence);
             return "void";
           }
           if (methodName != "create") {
@@ -19166,6 +19196,18 @@ function checkStatement(
       none => {}
     }
     match (in arena.nodes[index].expression) {
+      some(expression) => match (in expression.tree) {
+        some(tree) => {
+          if (tree.nodes[tree.root].kind == ExpressionKind.closureExpression) {
+            const namedMarker = namedClosureBindingName(tree.nodes[tree.root].offset);
+            addValueBinding(inout bindings, namedMarker, "true");
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+    match (in arena.nodes[index].expression) {
       some(expression) => inferred = try inferExpressionTypeExpected(
         module,
         modules,
@@ -19485,6 +19527,18 @@ function checkStatement(
       );
     } else {
       addValueBinding(inout bindings, arena.nodes[index].name, stored);
+    }
+    match (in arena.nodes[index].expression) {
+      some(expression) => match (in expression.tree) {
+        some(tree) => {
+          const written = view tree.nodes[tree.root];
+          if (written.kind == ExpressionKind.closureExpression) {
+            nameClosureEffects(written.offset, inout bindings, evidence);
+          }
+        }
+        none => {}
+      }
+      none => {}
     }
     if (typeIsClassReference(module, modules, moduleIndex, stored)) {
       match (in arena.nodes[index].expression) {
@@ -19997,7 +20051,8 @@ function checkStatement(
                   }
                 }
               }
-              markClosureCaptureMutation(inout bindings, mutationRoot);
+              const assignsVariable = tree.nodes[root].kind == ExpressionKind.identifierExpression;
+              recordVariableChange(mutationRoot, mutationPath, assignsVariable, inout bindings, inout evidence);
               try requireNoChildTaskLoanForMutation(module, tree, root, bindings, mutationRoot,
                 mutationPath, "mutate");
               const liveView = liveViewBindingForStoragePath(
@@ -20950,7 +21005,10 @@ function checkLoopHeader(
           some(tree) => {
             const rootIndex = tree.root;
             const root = expressionStorageRootName(tree, rootIndex);
-            if (root.byteLength > 0) borrowValueBindingInPlace(inout loopBindings, root);
+            if (root.byteLength > 0) {
+              borrowValueBindingInPlace(inout loopBindings, root);
+              markVariableInUse(inout loopBindings, root, "loop");
+            }
             let shared = false;
             const placeType = storagePlaceType(module, modules, moduleIndex, tree, rootIndex, bindings, inout shared);
             const asyncContext = valueBindingType(bindings, "__z_native_async_context");

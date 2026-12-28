@@ -4589,6 +4589,46 @@ count = 42;
 const observed = read(); // 42
 ```
 
+Calling a closure that borrows counts as making the changes in its body. A
+change that can't be written at some place can't be made there by calling a
+closure either:
+
+```z
+let items = Array<String>("one", "two");
+const reset = (): void => { items = Array<String>(); };
+
+for (const item of items) {
+  // reset();                 // rejected: it changes "items", which this loop is reading
+  console.log(item);
+}
+reset();                      // accepted
+```
+
+The same goes for a value that `match (in value)` looks into, for one with a live
+`view`, and for one that the same call lends as `in` or `inout`:
+
+```z
+function each(in items: Array<String>, in work: () => void): void { work(); }
+
+// each(items, (): void => { items = Array<String>(); });
+//                            // rejected: the call is using "items"
+```
+
+A check ends where a closure may take it back. `forget()` below stores null, so
+`link` may be null again after it:
+
+```z
+let link: Foundation.NSURL | null = start;
+const forget = (): void => { clear(out link); };
+if (link != null) {
+  open(link);
+  forget();
+  // open(link);              // rejected: link may be null
+}
+```
+
+A `move` closure has its own copies, so calling it changes nothing outside it.
+
 The native compiler executes synchronous borrowed scalar and cleanup-free
 value-aggregate captures with stack-backed environments, including mutation
 through `inout` helpers. Cleanup-bearing borrowed captures and environments
