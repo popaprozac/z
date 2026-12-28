@@ -56,7 +56,7 @@ function callAccessRelativeContains(
   return child.byteAt(childStart + parentLength) == 46;
 }
 
-function callAccessAliasPathsOverlap(
+export function callAccessAliasPathsOverlap(
   in leftRoot: String,
   in left: String,
   in rightRoot: String,

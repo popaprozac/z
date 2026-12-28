@@ -66,6 +66,8 @@ import {
 } from "./semantic-closure-effects.zs";
 import {
   NativeCallAccess,
+  callAccessAliasPathsOverlap,
+  callAccessPathsOverlap,
   pendingAsyncCallShape,
   pendingAsyncCallType,
   pendingThrowingCallShape,
@@ -207,6 +209,7 @@ import {
   valueBindingInitialization,
   valueBindingClassAlias,
   valueBindingClassAliasIsContained,
+  valueBindingIndex,
   valueBindingIsBorrowed,
   valueBindingIsMatchBorrowed,
   valueBindingIsInstanceNarrowed,
@@ -7155,6 +7158,16 @@ function valueArgumentCopies(
       break;
     }
   }
+  return typeIsCopiedOnUse(modules, moduleIndex, bindings, typeName);
+}
+
+// Whether using a value of this type, such as a number, makes a copy.
+function typeIsCopiedOnUse(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in bindings: Array<NativeValueBinding>,
+  in typeName: String
+): boolean {
   if (typeName.byteLength == 0) return false;
   // A type parameter of the body being checked is settled per instance,
   // and each instance is checked again with its real type.
@@ -9774,10 +9787,12 @@ function inferSignatureCallType(
           receiverNode, bindings, true);
       }
       const givesUpReceiver = receiverMode != "inout";
-      recordVariableChange(receiverRoot, mutationPath, givesUpReceiver, inout bindings, inout evidence);
       let receiverAt = calleeIndex;
       if (tree.nodes[calleeIndex].kind == ExpressionKind.memberExpression
         && tree.nodes[calleeIndex].children.length == 1) receiverAt = tree.nodes[calleeIndex].children[0];
+      const place = givesUpReceiver ? copy receiverRoot : copy receiverPath;
+      recordVariableChange(tree, receiverAt, receiverRoot, mutationPath, place, givesUpReceiver, inout bindings,
+        inout evidence);
       try requireNoChildTaskLoanForMutation(module, tree, receiverAt, bindings, receiverRoot,
         receiverRoot, "mutate");
       const liveView = liveViewBindingForStoragePath(bindings, receiverRoot, mutationPath);
@@ -9867,7 +9882,8 @@ function inferSignatureCallType(
         ? accessPath.copyBytes(0, accessPath.byteLength)
         : root.copyBytes(0, root.byteLength);
       const givesWhole = capability != "inout" || projectedFieldCount(tree, nodeIndex) == 0;
-      recordVariableChange(root, mutationPath, givesWhole, inout bindings, inout evidence);
+      recordVariableChange(tree, nodeIndex, root, mutationPath, mutationPath, givesWhole, inout bindings,
+        inout evidence);
       // A spawned inout borrow is checked as the child's loan instead.
       const childLoan = spawnedCall && capability == "inout";
       if (!childLoan) {
@@ -10007,6 +10023,7 @@ function inferSignatureCallType(
     }
   }
   let argumentTypes = Array<String>();
+  const firstChange = evidence.variableChanges.length;
   let argumentIndex: usize = 0;
   while (argumentIndex < argumentCount) {
     const nodeIndex = argumentNodes[argumentIndex];
@@ -10470,6 +10487,25 @@ function inferSignatureCallType(
   const callsValue = callKind == "value";
   try applyCallClosures(module, modules, moduleIndex, tree, calleeIndex, functionName, callsValue,
     argumentNodes, argumentTypes, accesses, inout bindings, inout evidence);
+  // console formats its arguments one after another, as a template does.
+  const formats = stringStartsWith(functionName, "console.");
+  let lentIndex: usize = 0;
+  while (lentIndex + 1 < argumentCount && lentIndex < signature.parameterModes.length) {
+    const lentMode = view signature.parameterModes[lentIndex];
+    let lentNode = argumentNodes[lentIndex];
+    const lendsSlice = stringStartsWith(signature.parameterTypes[lentIndex], "Slice<");
+    if (lendsSlice) {
+      match (sliceRangeReceiverNode(tree, lentNode)) {
+        some(receiver) => lentNode = receiver;
+        none => {}
+      }
+    }
+    if (lentMode == "in" || lentMode == "inout" || lendsSlice) {
+      try requireLentUnchanged(module, modules, moduleIndex, tree, lentNode, argumentNodes[lentIndex + 1],
+        firstChange, "this call", formats, bindings, evidence);
+    }
+    lentIndex = lentIndex + 1;
+  }
   // A bare `Option.none` has no type of its own to give, so a type parameter
   // only it could bind cannot be inferred.
   let argumentTypesKnown = true;
@@ -11462,6 +11498,151 @@ function requireIntrinsicArrayMethodRules(
   }
 }
 
+// The place an expression reads, as it is written: `box.items[0]`.
+function placeSpelling(in tree: ExpressionTree, index: usize): String {
+  const node = view tree.nodes[index];
+  if (node.children.length == 0) return copy node.value;
+  const owner = placeSpelling(tree, node.children[0]);
+  if (node.kind == ExpressionKind.memberExpression) return `${owner}.${node.value}`;
+  if (node.kind != ExpressionKind.indexExpression || node.children.length != 2) return owner;
+  const position = view tree.nodes[node.children[1]];
+  return position.children.length == 0 ? `${owner}[${position.value}]` : `${owner}[...]`;
+}
+
+// The node written first in the expression at `index`.
+function firstWrittenNode(in tree: ExpressionTree, index: usize): usize {
+  let first = index;
+  for (const child of tree.nodes[index].children) {
+    const inner = firstWrittenNode(tree, child);
+    if (tree.nodes[inner].offset < tree.nodes[first].offset) first = inner;
+  }
+  return first;
+}
+
+// Whether the place at `index` goes through an Objective-C property: a message
+// answers it, so what it gives isn't stored in the variable it starts from.
+function readsObjectiveCProperty(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  let current = index;
+  while (tree.nodes[current].children.length > 0) {
+    const owner = tree.nodes[current].children[0];
+    if (tree.nodes[current].kind == ExpressionKind.memberExpression) {
+      const ownerType = storagePathTypeName(modules, moduleIndex, tree, owner, bindings);
+      const member = identifierLookupName(tree.nodes[current].value);
+      match (aggregateFieldShape(modules, moduleIndex, ownerType, member)) {
+        some(field) => if (field.objectiveCGetter.byteLength > 0) return true;
+        none => if (typeIsNativeObjCReference(modules, moduleIndex, ownerType)) return true;
+      }
+    }
+    current = owner;
+  }
+  return false;
+}
+
+// What the expression at `lent` names is lent to `user` until all of `user` is
+// done, so what is written from `next` on may neither change nor move it.
+// `firstChange` is where the changes made in `user` start in the log. With
+// `readsCopies`, a value that copies, such as a number, was read already.
+function requireLentUnchanged(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  lent: usize,
+  next: usize,
+  firstChange: usize,
+  in user: String,
+  readsCopies: boolean,
+  in bindings: Array<NativeValueBinding>,
+  in evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const node = view tree.nodes[lent];
+  const root = expressionStorageRootName(tree, lent);
+  const variable = valueBindingIndex(bindings, root);
+  if (root.byteLength == 0 || variable == bindings.length) return;
+  const type = storagePathTypeName(modules, moduleIndex, tree, lent, bindings);
+  if (readsCopies && typeIsCopiedOnUse(modules, moduleIndex, bindings, type)) return;
+  if (readsObjectiveCProperty(modules, moduleIndex, tree, lent, bindings)) return;
+  const later = firstWrittenNode(tree, next);
+  const line = bindings[variable].movedLine;
+  if (bindings[variable].ownership != NativeOwnershipState.available
+    && (line > tree.nodes[later].line
+      || (line == tree.nodes[later].line && bindings[variable].movedColumn >= tree.nodes[later].column))) {
+    const place = placeSpelling(tree, lent);
+    let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `cannot move "${root}" here: ${user} is still using "${place}"`, line, bindings[variable].movedColumn);
+    error.help = `copy "${place}" in its own statement first`;
+    throw error;
+  }
+  if (firstChange == evidence.variableChanges.length) return;
+  const path = node.kind == ExpressionKind.indexExpression
+    ? expressionOwnedMutationPath(module, modules, moduleIndex, tree, lent, bindings, false)
+    : expressionDirectFieldPath(tree, lent);
+  const identity = bindings[variable].classAliasIdentity;
+  let index = firstChange;
+  while (index < evidence.variableChanges.length) {
+    const change = view evidence.variableChanges[index];
+    index = index + 1;
+    if (change.offset < tree.nodes[later].offset || change.variable >= bindings.length) continue;
+    const changedRoot = view bindings[change.variable].name;
+    const sameObject = identity > 0 && bindings[change.variable].classAliasIdentity == identity;
+    if (change.variable == variable
+      ? !callAccessPathsOverlap(path, change.path)
+      : !sameObject || !callAccessAliasPathsOverlap(root, path, changedRoot, change.path)) continue;
+    const place = placeSpelling(tree, lent);
+    let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      `cannot change "${change.path}" here: ${user} is still using "${place}"`, change.line, change.column);
+    error.help = "make the change in its own statement first";
+    throw error;
+  }
+}
+
+// The same for what a method's receiver, an operator's left side, an index's
+// list, or an earlier part of a template lends to the rest of the expression.
+// A call checks its arguments itself: it knows which ones it borrows.
+function requireOperandsUnchanged(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  firstChange: usize,
+  in bindings: Array<NativeValueBinding>,
+  in evidence: ModuleSemanticEvidence
+): void throws ModuleResolveError {
+  const node = view tree.nodes[index];
+  if (node.children.length < 2) return;
+  if (node.kind == ExpressionKind.callExpression) {
+    const callee = view tree.nodes[node.children[0]];
+    if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1) return;
+    try requireLentUnchanged(module, modules, moduleIndex, tree, callee.children[0], node.children[1], firstChange,
+      "this call", false, bindings, evidence);
+    return;
+  }
+  // The right side of `&&`, `||`, and `??` runs once the left side has been read.
+  if (node.kind != ExpressionKind.templateExpression && node.kind != ExpressionKind.indexExpression
+    && (node.kind != ExpressionKind.binaryExpression
+      || node.value == "&&" || node.value == "||" || node.value == "??")) return;
+  if (node.kind == ExpressionKind.binaryExpression && (node.value == "==" || node.value == "!=")) {
+    // Comparing two objects takes a reference to the left one first.
+    const left = storagePathTypeName(modules, moduleIndex, tree, node.children[0], bindings);
+    if (typeIsClassReference(module, modules, moduleIndex, left)
+      && !isNativeObjectiveCObjectType(modules, moduleIndex, left)) return;
+  }
+  const readsCopies = node.kind != ExpressionKind.indexExpression;
+  let position: usize = 1;
+  while (position < node.children.length) {
+    try requireLentUnchanged(module, modules, moduleIndex, tree, node.children[position - 1], node.children[position],
+      firstChange, "this expression", readsCopies, bindings, evidence);
+    position = position + 1;
+  }
+}
+
 function inferExpressionNodeType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -11472,8 +11653,10 @@ function inferExpressionNodeType(
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
+  const firstChange = evidence.variableChanges.length;
   const inferred = try inferExpressionNodeKind(module, modules, moduleIndex, arena, tree, index,
     inout bindings, inout evidence);
+  try requireOperandsUnchanged(module, modules, moduleIndex, tree, index, firstChange, bindings, evidence);
   // Lowering may run an operand written before a match value or a nested
   // `try` ahead of it, into a temporary of the operand's type.
   let holdsInnerPrelude = false;
@@ -14441,6 +14624,7 @@ function inferExpressionNodeKind(
       );
     }
     const outerEffects = evidence.closureEffectLog.length;
+    const outerChanges = evidence.variableChanges.length;
     let closureBindings = copyValueBindings(bindings);
     addValueBinding(inout closureBindings, "__z_native_closure_scope", "");
     const closureRegionControlFlow = regionControlFlowBindingName();
@@ -14852,7 +15036,7 @@ function inferExpressionNodeKind(
         addValueBinding(inout bindings, evidenceName, mode);
       }
     }
-    finishClosureEffects(node.offset, outerEffects, value == "move", bindings, inout evidence);
+    finishClosureEffects(node.offset, outerEffects, outerChanges, value == "move", bindings, inout evidence);
     try applyWrittenClosure(module, tree, index, inout bindings, evidence);
     if (objectiveCCallbackExecutor.byteLength > 0) {
       const blockThreads = valueBindingType(bindings, `__z_native_objc_block_threads_${node.offset}`);
@@ -17439,7 +17623,8 @@ function inferExpressionNodeKind(
                 tree.nodes[receiverIndex].column
               );
             }
-            recordVariableChange(receiverRoot, receiverRoot, false, inout bindings, inout evidence);
+            recordVariableChange(tree, receiverIndex, receiverRoot, receiverRoot, receiverRoot, false, inout bindings,
+              inout evidence);
             return "void";
           }
           if (methodName != "create") {
@@ -20223,7 +20408,8 @@ function checkStatement(
                 }
               }
               const assignsVariable = tree.nodes[root].kind == ExpressionKind.identifierExpression;
-              recordVariableChange(mutationRoot, mutationPath, assignsVariable, inout bindings, inout evidence);
+              recordVariableChange(tree, root, mutationRoot, mutationPath, mutationPath, assignsVariable, inout bindings,
+                inout evidence);
               try requireNoChildTaskLoanForMutation(module, tree, root, bindings, mutationRoot,
                 mutationPath, "mutate");
               const liveView = liveViewBindingForStoragePath(

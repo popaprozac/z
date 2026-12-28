@@ -1711,6 +1711,21 @@ index, so `this.strings[target].append(this.small.slice(0, count))` is accepted
 while two elements of one collection (`this.strings[a]` and `this.strings[b]`)
 still overlap, since their indexes are not compared.
 
+What a call borrows stays borrowed until the call is done, so a later argument
+may not change or move it either, however deep the change is. A method borrows
+its receiver, and `==`, a template, and an index borrow what is written before
+the change in the same way. A number is copied when it is read, unless it is
+passed to an `in` parameter, and comparing two objects with `==` keeps the one
+read first:
+
+```z
+same(items[0], put(inout items));
+//                       ^ cannot change "items" here: this call is still using "items[0]"
+
+const added = put(inout items);     // make the change in its own statement first
+same(items[0], added);
+```
+
 Cost: none. The check is compile-time only, and an accepted copy is the copy
 the by-value parameter already made.
 
