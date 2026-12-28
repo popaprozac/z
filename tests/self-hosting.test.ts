@@ -5290,7 +5290,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     optionEmission.stdout,
-    /userId\(Z___z_Option_User const \*option_\).*?const Z___z_Option_User \* const _z_stage1_match_\d+ = &\(\(\*option_\)\);.*?_z_stage1_match_\d+->payload\.some.*?return _z_stage1_match_payload_/s,
+    /userId\(Z___z_Option_User const \*option_\).*?const Z___z_Option_User \* const _z_stage1_match_\d+ = &\(\(\*option_\)\);.*?= Z_User_retain\(_z_stage1_match_\d+->payload\.some\);.*?_z_stage1_return_\d+ = _z_stage1_match_payload_\w+->id_;.*?Z_User_release\(_z_stage1_match_payload_/s,
   );
   assert.doesNotMatch(optionEmission.stdout, /Option\.(?:some|none)/);
   const optionExecutable = resolve(directory, "option");

@@ -137,7 +137,7 @@ import { validateSpecializedExpressions } from "./semantic-specialization-expres
 import { checkGenericAggregateInstance, checkGenericInstance, checkNativeObjCSubclassInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
-import { asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -691,6 +691,12 @@ export enum LoweredStatementKind {
   yieldStatement,
 }
 
+// `parent` is the field or element read whose first operand reads the object.
+struct PlaceOwner {
+  parent: usize;
+  type: LoweredType;
+}
+
 // Where generated C keeps the pointer that a COM object gave for another of
 // its interfaces, with the reference that came with it.
 export struct LoweredQuerySlot {
@@ -728,6 +734,9 @@ export struct LoweredStatement {
   // Declared ahead of this statement. They end with it, or with its block.
   querySlots: Array<LoweredQuerySlot> = Array<LoweredQuerySlot>();
   querySlotsEnd: boolean = false;
+  // A `for` item or a match payload that is one counted reference to what the
+  // collection or the subject owns: the binding takes one of its own.
+  holdsBinding: boolean = false;
 }
 
 export struct LoweredCleanup {
@@ -8117,6 +8126,13 @@ function planMatchCleanup(
             let armLive = Array<LoweredCleanup>();
             appendCleanupCopies(inout armLive, live);
             let patternCleanups = Array<LoweredCleanup>();
+            match (heldPlaceCleanup(statements[loweredIndex], expressions)) {
+              some(held) => {
+                armLive.push(copyCleanup(held));
+                patternCleanups.push(move held);
+              }
+              none => {}
+            }
             if (statements[loweredArm].matchBindingNeedsCleanup) {
               const payloadType = match (in statements[loweredArm].type) {
                 some(type) => LoweredType({
@@ -8609,13 +8625,22 @@ function planCleanupStatement(
     || arena.nodes[sourceIndex].kind == StatementKind.forStatement
   ) {
     // The binding of a loop over a generator or an iterator owns each value
-    // it is given. It is released when the pass ends, however the pass ends,
-    // unless the body moved it.
+    // it is given, and that of a loop over a collection its own reference to
+    // an item that is one. It is released when the pass ends, however the
+    // pass ends, unless the body moved it.
     let passLive = Array<LoweredCleanup>();
     appendCleanupCopies(inout passLive, live);
     let passValueCleanups = Array<LoweredCleanup>();
     appendCleanupCopies(inout passValueCleanups, valueCleanups);
     let passCleanups = Array<LoweredCleanup>();
+    // The loop releases what it reads its place through after its last pass.
+    match (heldPlaceCleanup(statements[loweredIndex], expressions)) {
+      some(held) => {
+        if (insideValue) passValueCleanups.push(copyCleanup(held));
+        passLive.push(move held);
+      }
+      none => {}
+    }
     // A generator the loop itself made is destroyed after the loop; a
     // `return` or a propagated error inside the body leaves before that.
     if (
@@ -8644,7 +8669,7 @@ function planCleanupStatement(
       }
       match (yieldedType) {
         some(type) => {
-          const bindingName = copy arena.nodes[sourceIndex].name;
+          const bindingName = copy statements[loweredIndex].name;
           const moved = cleanupIndexMovesBinding(moveIndex, bindingName, arena.nodes[sourceIndex].nameOffset);
           let guard = "";
           if (moved) {
@@ -9472,6 +9497,291 @@ function holdForeignTemporary(
   const owned = wrapOwnedStorageType(program, importedTypes, tree, made, type, value, inout output);
   return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
     type.name, Array<usize>(owned), Array<String>("foreign"));
+}
+
+// Whether the value is read from a field or an element, which another name for
+// the object that holds it can replace. What a local, a parameter or the
+// receiver names stays while they are in scope.
+function readsReplaceablePlace(in output: Array<LoweredExpression>, value: usize): boolean {
+  return output[value].kind == LoweredExpressionKind.fieldValue
+    || output[value].kind == LoweredExpressionKind.arrayIndex
+    || output[value].kind == LoweredExpressionKind.arrayMutableIndex;
+}
+
+// Whether a value of the type is one reference to something counted: a class
+// object, a stored function, a trait value, a Mutex, or a C handle whose type
+// declares `share`.
+function typeIsCountedReference(in importedTypes: Array<LoweredImportedType>, in type: LoweredType): boolean {
+  return type.kind == LoweredTypeKind.classType || type.kind == LoweredTypeKind.functionType
+    || type.kind == LoweredTypeKind.traitType || type.kind == LoweredTypeKind.mutexType
+    || importedHandleShares(importedTypes, type);
+}
+
+// What a call runs on, runs, or is lent can be replaced in the field or element
+// it was read from while the call runs, and that reference can be the last
+// one. So the statement takes one of its own.
+function holdReference(
+  in importedTypes: Array<LoweredImportedType>,
+  in type: LoweredType,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (!readsReplaceablePlace(output, value) || !typeIsCountedReference(importedTypes, type)) return value;
+  return takeReference(type, value, inout output);
+}
+
+// A reference to `value` for the statement, given back after it.
+function takeReference(in type: LoweredType, value: usize, inout output: Array<LoweredExpression>): usize {
+  const taken = pushExpression(inout output, LoweredExpressionKind.retainValue,
+    type.name, Array<usize>(value), Array<String>());
+  let label = "shared";
+  if (type.kind == LoweredTypeKind.classType) label = "class";
+  if (type.kind == LoweredTypeKind.foreignHandleType) label = "foreign";
+  return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+    type.name, Array<usize>(taken), Array<String>(label));
+}
+
+// The call after `?.` can empty the Option its payload was read from, so it
+// runs on a reference of its own.
+function takeOptionalPayload(
+  in importedTypes: Array<LoweredImportedType>,
+  in type: LoweredType,
+  start: usize,
+  in name: String,
+  inout output: Array<LoweredExpression>
+): void {
+  if (!typeIsCountedReference(importedTypes, type)) return;
+  const end = output.length;
+  let caller = start;
+  while (caller < end) {
+    if (output[caller].kind == LoweredExpressionKind.methodCall && output[caller].children.length > 0) {
+      const receiver = output[caller].children[0];
+      if (output[receiver].kind == LoweredExpressionKind.localValue && output[receiver].value == name) {
+        // Any payload but a class object is reached through its address.
+        const direct = type.kind == LoweredTypeKind.classType;
+        const read = direct ? receiver : pushExpression(inout output, LoweredExpressionKind.unaryOperation,
+          "*", Array<usize>(receiver), Array<String>("primitive-view-load"));
+        const held = takeReference(type, read, inout output);
+        output[caller].children[0] = held;
+        if (!direct) output[caller].labels[0] = "struct";
+        return;
+      }
+    }
+    caller = caller + 1;
+  }
+}
+
+// The expression that reads the class object a place lies in, `app.page` for
+// `app.page.rows[2].name`, when that is itself read from a field or element.
+// `output.length` when the place lies in no object, or in one a name holds.
+function placeOwnerRead(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  in output: Array<LoweredExpression>
+): PlaceOwner throws String {
+  let owner = PlaceOwner({ parent: output.length, type: LoweredType({ kind: LoweredTypeKind.voidType, name: "" }) });
+  let node = input;
+  let place = value;
+  while (true) {
+    while (tree.nodes[node].kind == ExpressionKind.argumentReferenceExpression && tree.nodes[node].children.length == 1) {
+      node = tree.nodes[node].children[0];
+    }
+    const kind = tree.nodes[node].kind;
+    if (kind != ExpressionKind.memberExpression && kind != ExpressionKind.indexExpression) return owner;
+    // A slice, a view or C text of a place still points into it.
+    while (!readsReplaceablePlace(output, place)) {
+      if (output[place].kind != LoweredExpressionKind.viewProjection
+        && output[place].kind != LoweredExpressionKind.cstringProjection
+        && output[place].kind != LoweredExpressionKind.arraySlice) return owner;
+      if (output[place].children.length == 0) return owner;
+      place = output[place].children[0];
+    }
+    if (tree.nodes[node].children.length == 0 || output[place].children.length == 0) return owner;
+    const parent = place;
+    node = tree.nodes[node].children[0];
+    place = output[place].children[0];
+    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, node)) {
+      some(resolved) => {
+        // What a view names is lent already, by rules of its own.
+        if (stringStartsWith(resolved, "view ")) return owner;
+        const type = try lowerModuleTypeName(program, importedTypes, resolved);
+        if (type.kind == LoweredTypeKind.classType) {
+          if (readsReplaceablePlace(output, place)) {
+            owner.parent = parent;
+            owner.type = type;
+          }
+          return owner;
+        }
+      }
+      none => return owner;
+    }
+  }
+  return owner;
+}
+
+// What a `for` or a `match` reads its place through, `app.page` for
+// `app.page.items`: its body can replace that, so the statement takes a
+// reference of its own ahead of it and reads the place through that one. Gives
+// the expression that takes it, for the statement's `secondExpression`.
+function holdStatementPlace(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): Option<usize> throws String {
+  const owner = try placeOwnerRead(program, importedTypes, evidence, tree, input, value, output);
+  if (owner.parent >= output.length) return Option<usize>.none;
+  const taken = pushExpression(inout output, LoweredExpressionKind.retainValue,
+    owner.type.name, Array<usize>(output[owner.parent].children[0]), Array<String>());
+  const name = heldPlaceName(taken);
+  const held = pushExpression(inout output, LoweredExpressionKind.localValue,
+    name, Array<usize>(), Array<String>());
+  output[owner.parent].children[0] = held;
+  return Option.some(taken);
+}
+
+// The hidden C variable that holds what the expression `taken` took.
+export function heldPlaceName(taken: usize): String {
+  return `_z_stage1_hold_${taken}`;
+}
+
+// Whether a `for` steps a generator or an iterator. Each pass steps the one its
+// place holds then, as the body may assign a new one, so each pass takes its own
+// reference, for the step alone.
+function holdsEachStep(in statement: LoweredStatement): boolean {
+  return loweredStatementHasLabel(statement, "generator")
+    || (statement.labels.length >= 4 && statement.labels[1] == "iterator");
+}
+
+// Releases what a `for` over a collection or a `match` reads its place through.
+export function heldPlaceCleanup(in statement: LoweredStatement, in expressions: Array<LoweredExpression>): Option<LoweredCleanup> {
+  if (statement.kind != LoweredStatementKind.matchStatement
+    && (statement.kind != LoweredStatementKind.forStatement || holdsEachStep(statement))) return Option<LoweredCleanup>.none;
+  return heldReferenceCleanup(statement, expressions);
+}
+
+// Releases what a pass took for the step of a generator or an iterator.
+export function heldStepCleanup(in statement: LoweredStatement, in expressions: Array<LoweredExpression>): Option<LoweredCleanup> {
+  if (!holdsEachStep(statement)) return Option<LoweredCleanup>.none;
+  return heldReferenceCleanup(statement, expressions);
+}
+
+function heldReferenceCleanup(in statement: LoweredStatement, in expressions: Array<LoweredExpression>): Option<LoweredCleanup> {
+  return match (in statement.secondExpression) {
+    some(taken) => Option.some(LoweredCleanup({
+      name: heldPlaceName(taken),
+      type: LoweredType({
+        kind: expressionHasLabel(expressions[taken], "trait") ? LoweredTypeKind.traitType : LoweredTypeKind.classType,
+        name: copy expressions[taken].value,
+      }),
+      guard: "",
+    }));
+    none => Option<LoweredCleanup>.none;
+  };
+}
+
+// A lent argument, or the struct a method runs on: the object it is or lies in
+// is held for the statement.
+function holdLentPlace(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in mode: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  // A Slice is passed by value, and points into the array it was made from.
+  if ((mode == "value" || mode == "move") && output[value].kind != LoweredExpressionKind.arraySlice) return value;
+  if (mode != "inout" && mode != "out" && readsReplaceablePlace(output, value)) {
+    const lent = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
+      && tree.nodes[input].children.length == 1 ? tree.nodes[input].children[0] : input;
+    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, lent)) {
+      some(resolved) => {
+        if (stringStartsWith(resolved, "view ")) return value;
+        const type = try lowerModuleTypeName(program, importedTypes, resolved);
+        if (typeIsCountedReference(importedTypes, type)) return holdReference(importedTypes, type, value, inout output);
+      }
+      none => {}
+    }
+  }
+  const owner = try placeOwnerRead(program, importedTypes, evidence, tree, input, value, output);
+  if (owner.parent >= output.length) return value;
+  const held = holdReference(importedTypes, owner.type, output[owner.parent].children[0], inout output);
+  output[owner.parent].children[0] = held;
+  return value;
+}
+
+// Whether evaluating the expression calls anything.
+function expressionCalls(in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.callExpression) return true;
+  // A closure's body runs when it is called.
+  if (kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (expressionCalls(tree, child)) return true;
+  }
+  return false;
+}
+
+// A built-in method, a template, an element read and a comparison of text look
+// at an operand after another one ran: `app.page.rows.push(next(app))`, where
+// `next` can replace the page. The object such an operand lies in is held for
+// the statement. When nothing else in the expression calls, nothing is.
+function holdOperandPlaces(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): void throws String {
+  const kind = tree.nodes[index].kind;
+  let operands = Array<usize>();
+  if (kind == ExpressionKind.callExpression) {
+    const callee = tree.nodes[index].children[0];
+    if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1) return;
+    operands.push(tree.nodes[callee].children[0]);
+    let argument: usize = 1;
+    while (argument < tree.nodes[index].children.length) {
+      operands.push(tree.nodes[index].children[argument]);
+      argument = argument + 1;
+    }
+  } else if (kind == ExpressionKind.templateExpression || kind == ExpressionKind.indexExpression
+    || output[value].kind == LoweredExpressionKind.stringEqual) {
+    for (const child of tree.nodes[index].children) {
+      operands.push(child);
+    }
+  }
+  if (operands.length < 2 || output[value].children.length != operands.length) return;
+  let calling: usize = 0;
+  for (const operand of operands) {
+    if (expressionCalls(tree, operand)) calling = calling + 1;
+  }
+  if (calling == 0) return;
+  let position: usize = 0;
+  while (position < operands.length) {
+    const operand = operands[position];
+    if (calling > 1 || !expressionCalls(tree, operand)) {
+      const place = output[value].children[position];
+      const owner = try placeOwnerRead(program, importedTypes, evidence, tree, operand, place, output);
+      if (owner.parent < output.length) {
+        const read = output[owner.parent].children[0];
+        const held = holdReference(importedTypes, owner.type, read, inout output);
+        output[owner.parent].children[0] = held;
+      }
+    }
+    position = position + 1;
+  }
 }
 
 // The C handle type a type name stands for, also when it may be null or is
@@ -15369,6 +15679,7 @@ function lowerExpressionContextual(
     contextualTypeName,
     inout output
   );
+  try holdOperandPlaces(program, importedTypes, evidence, tree, index, value, inout output);
   if (tree.nodes[index].kind == ExpressionKind.callExpression) {
     match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
       some(typeName) => {
@@ -15657,6 +15968,7 @@ function lowerOptionalAccess(
   rewriteLoweredMatchPayloadBinding(
     inout output, noStatements, innerStart, 0, "__z_optional_payload", payloadName, true
   );
+  if (call) takeOptionalPayload(importedTypes, payloadType, innerStart, payloadName, inout output);
 
   let sourceForm = "place";
   if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) sourceForm = "temporary";
@@ -16654,6 +16966,8 @@ function lowerExpressionNode(
         if (parameterModes[argument] == "in") {
           value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
         }
+        value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput,
+          parameterModes[argument], value, inout output);
         children.push(value);
         labels.push(parameterModes[argument].copyBytes(
           0,
@@ -19215,7 +19529,7 @@ function lowerExpressionNode(
               importedTypes,
               resultTypeName
             );
-            const receiver = try lowerExpression(
+            let receiver = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -19223,6 +19537,8 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            // The closure can replace the field the Mutex was read from.
+            receiver = try holdLentPlace(program, importedTypes, evidence, tree, receiverInput, "in", receiver, inout output);
             const parameterName = tree.nodes[parameterInput].value.copyBytes(
               0,
               tree.nodes[parameterInput].value.byteLength
@@ -21705,6 +22021,12 @@ function lowerExpressionNode(
         && !expressionNamesStorage(tree, receiverInput)
         && !moduleTypeNeedsCleanup(program, importedTypes, receiverType)
       ) receiver = lendCleanupFreeTemporary(receiverType.name, receiver, inout output);
+      // A method runs on the object, also when it changes it, and not on the
+      // field that names it.
+      const receiverHold = receiverType.kind == LoweredTypeKind.classType && receiverMode == "inout"
+        ? "in" : copy receiverMode;
+      receiver = try holdLentPlace(program, importedTypes, evidence, tree, receiverInput,
+        receiverHold, receiver, inout output);
       let children = Array<usize>();
       children.push(receiver);
       const parameterModes = resolvedCallParameterModes(
@@ -21813,6 +22135,10 @@ function lowerExpressionNode(
           parameterModes.length >= argument
           && parameterModes[argument - 1] == "in"
         ) value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
+        if (parameterModes.length >= argument) {
+          value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput,
+            parameterModes[argument - 1], value, inout output);
+        }
         children.push(value);
         let argumentMode = parameterModes.length >= argument
           ? parameterModes[argument - 1].copyBytes(
@@ -22245,6 +22571,10 @@ function lowerExpressionNode(
         && (parameterModes[argument - 1] == "in" || parameterModes[argument - 1] == "inValue")) {
         value = try holdForeignTemporary(program, importedTypes, evidence, tree, argumentInput, value, inout output);
       }
+      if (parameterModes.length >= argument) {
+        value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput,
+          parameterModes[argument - 1], value, inout output);
+      }
       if (ownHandle) {
         match (loweredHandleType(program, importedTypes, parameterTypes[argument - 1])) {
           some(parameterType) => value = pushExpression(inout output, LoweredExpressionKind.handleCast,
@@ -22304,6 +22634,7 @@ function lowerExpressionNode(
           || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
           || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)) {
           value = lendReturnedText(tree, argumentInput, value, inout output);
+          value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput, "in", value, inout output);
           let projectionChildren = Array<usize>();
           projectionChildren.push(value);
           value = pushExpression(
@@ -22510,6 +22841,8 @@ function lowerExpressionNode(
       && foreignTarget.byteLength == 0
     ) {
       if (stringStartsWith(callableCalleeType, "Function_")) {
+        const storedType = LoweredType({ kind: LoweredTypeKind.functionType, name: copy callableCalleeType });
+        children[0] = holdReference(importedTypes, storedType, children[0], inout output);
         return pushExpression(
           inout output,
           LoweredExpressionKind.functionCall,
@@ -22529,6 +22862,8 @@ function lowerExpressionNode(
           for (const mode of signature.parameterModes) {
             callableLabels.push(mode.copyBytes(0, mode.byteLength));
           }
+          const storedType = LoweredType({ kind: LoweredTypeKind.functionType, name: copy callableIdentity });
+          children[0] = holdReference(importedTypes, storedType, children[0], inout output);
           return pushExpression(
             inout output,
             LoweredExpressionKind.functionCall,
@@ -26664,10 +26999,16 @@ function lowerMatchTree(
   }
   let consuming = tree.nodes[root].value != "in"
     && !evidence.borrowedMatchOffsets.has(tree.nodes[root].offset);
+  let foreign = false;
   match (in foreignPlan) {
-    some(_) => consuming = false;
+    some(_) => {
+      consuming = false;
+      foreign = true;
+    }
     none => {}
   }
+  // An arm can wait only while nothing can replace the subject.
+  let suspends = false;
   let armStatements = Array<usize>();
   let armPosition: usize = 1;
   while (armPosition < tree.nodes[root].children.length) {
@@ -26777,7 +27118,19 @@ function lowerMatchTree(
       emittedPayloadBinding,
       pointerPayload
     );
-    const matchBindingNeedsCleanup = match (in payloadType) {
+    let armSuspends = false;
+    for (const bodyIndex of tree.nodes[arm].statements) {
+      if (statementTreeSuspends(arena, bodyIndex)) armSuspends = true;
+    }
+    if (armSuspends) suspends = true;
+    let holdsBinding = false;
+    if (!consuming && !nicheViewOption && !armSuspends && !foreign) {
+      match (in payloadType) {
+        some(type) => holdsBinding = typeIsCountedReference(importedTypes, type);
+        none => {}
+      }
+    }
+    const ownsPayload = match (in payloadType) {
       some(type) => !nicheViewOption && consuming
         // A value arm can return/throw before reaching select. Track the
         // payload through every exit; a move clears its existing live guard.
@@ -26820,7 +27173,8 @@ function lowerMatchTree(
       liveFlag: "",
       labels,
       matchConsumesSubject: false,
-      matchBindingNeedsCleanup,
+      matchBindingNeedsCleanup: ownsPayload || holdsBinding,
+      holdsBinding,
       foreignMatchMember: foreignMember,
       foreignMatchValues: foreignValues,
       foreignMatchFallback: foreignFallback,
@@ -26865,6 +27219,10 @@ function lowerMatchTree(
   const matched = matchedValue(
     program, importedTypes, evidence, tree.nodes[root].offset, matchType, subject, inout expressions
   );
+  let heldPlace = Option<usize>.none;
+  if (!consuming && !suspends) {
+    heldPlace = try holdStatementPlace(program, importedTypes, evidence, tree, subjectInput, subject, inout expressions);
+  }
   const outputIndex = statements.length;
   statements.push(LoweredStatement({
     kind: LoweredStatementKind.matchStatement,
@@ -26872,7 +27230,7 @@ function lowerMatchTree(
     name: declaration.name.copyBytes(0, declaration.name.byteLength),
     type: Option.some(move matchType),
     expression: Option.some(matched),
-    secondExpression: Option<usize>.none,
+    secondExpression: heldPlace,
     children: armStatements,
     cleanups: Array<LoweredCleanup>(),
     liveFlag: "",
@@ -35780,6 +36138,8 @@ function lowerStatementCore(
   if (arena.nodes[index].kind == StatementKind.asyncScopeStatement) {
     labels.push("async-scope");
   }
+  let holdsBinding = false;
+  let heldPlace = Option<usize>.none;
   // `dispatch while` (docs/dispatch-loop-design.md).
   if (arena.nodes[index].kind == StatementKind.whileStatement && arena.nodes[index].dispatchLine > 0) {
     labels.push("dispatch");
@@ -36005,6 +36365,34 @@ function lowerStatementCore(
           if (asyncIteration) labels.push("await");
           if (arena.nodes[index].kind == StatementKind.forTryAwaitStatement) labels.push("try");
           if (viewIterable) labels.push("view");
+          // A loop can wait only while nothing can replace what it reads.
+          if (!asyncIteration && !statementTreeSuspends(arena, index)) {
+            match (in type) {
+              some(elementType) => holdsBinding = !steps && iterableType.kind != LoweredTypeKind.generatorType
+                && typeIsCountedReference(importedTypes, elementType);
+              none => {}
+            }
+            if (holdsBinding) labels.push("owned");
+            const readPlace = match (in expression) {
+              some(value) => value;
+              none => throw "native lowering lost a for statement's iterable";
+            };
+            const traitIterator = iterableType.kind == LoweredTypeKind.traitType;
+            if (steps && (traitIterator || iterableType.kind == LoweredTypeKind.classType)
+              && readsReplaceablePlace(expressions, readPlace)) {
+              let takenLabels = Array<String>();
+              if (traitIterator) takenLabels.push("trait");
+              const taken = pushExpression(inout expressions, LoweredExpressionKind.retainValue,
+                iterableType.name, Array<usize>(readPlace), takenLabels);
+              const heldName = heldPlaceName(taken);
+              const held = pushExpression(inout expressions, LoweredExpressionKind.localValue,
+                heldName, Array<usize>(), Array<String>());
+              heldPlace = Option.some(taken);
+              expression = Option.some(held);
+            } else {
+              heldPlace = try holdStatementPlace(program, importedTypes, evidence, tree, root, readPlace, inout expressions);
+            }
+          }
           if (arena.nodes[index].objectBindings.length > 0) {
             for (const binding of arena.nodes[index].objectBindings) {
               labels.push(forFieldBindingLabel(binding.fieldName, binding.bindingName));
@@ -36033,13 +36421,14 @@ function lowerStatementCore(
     name: move loweredName,
     type,
     expression,
-    secondExpression,
+    secondExpression: kind == LoweredStatementKind.forStatement ? heldPlace : secondExpression,
     children,
     cleanups: Array<LoweredCleanup>(),
     liveFlag: "",
     labels,
     matchConsumesSubject: false,
     matchBindingNeedsCleanup: false,
+    holdsBinding,
     declarationOffset: arena.nodes[index].offset,
   }));
   if (kind == LoweredStatementKind.whileStatement || kind == LoweredStatementKind.forStatement) {

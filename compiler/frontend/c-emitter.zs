@@ -2,7 +2,8 @@
 
 import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
-import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, loopStepsStoredIterator,
+import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, heldPlaceCleanup, heldPlaceName, heldStepCleanup,
+  loopStepsStoredIterator,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -2805,6 +2806,7 @@ function appendAsyncTailSynchronousMatch(
   if (statement.foreignMatchDiscriminant.byteLength > 0) {
     throw "native async suffix does not support a foreign-union match yet";
   }
+  try appendPlaceHold(inout output, declaration, index, depth);
   const consumedLiveFlag = consumedMatchLiveFlag(
     declaration,
     statement
@@ -2917,6 +2919,7 @@ function appendAsyncTailSynchronousMatch(
           arm.labels[0]
         );
         output.append(" = ");
+        if (arm.holdsBinding) output.append(`Z_${type.name}_retain(`);
         if (loadViewValue) output.append("*(");
         if (objectiveCPayload) {
           output.append("(");
@@ -2943,6 +2946,7 @@ function appendAsyncTailSynchronousMatch(
           output.append(cPayloadMember(arm.name));
         }
         if (objectiveCPayload) output.append(")");
+        if (arm.holdsBinding) output.append(")");
         output.append(";\n");
       }
       none => {}
@@ -5860,8 +5864,8 @@ function appendTraitNarrowedRead(
 }
 
 // Moving a narrowed trait value's implementor out: the struct leaves its box,
-// which is freed, or the reference leaves the trait value, which is cleared
-// so a later drop of it does nothing.
+// or the reference leaves the trait value, which is cleared so a later drop of
+// it does nothing.
 function appendTraitNarrowedMove(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
@@ -5871,12 +5875,14 @@ function appendTraitNarrowedMove(
   const classImplementor = declaration.expressions[index].traitNarrowedClass;
   output.append(classImplementor ? `({ Z_${implementor} *_z_narrowed = ` : `({ Z_${implementor} _z_narrowed = `);
   appendBindingRead(inout output, declaration, index);
-  output.append("; ");
   if (!classImplementor) {
-    output.append("free((");
+    output.append(`, _z_emptied = {}; *(Z_${implementor} *)(`);
     appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
-    output.append(").data); ");
+    output.append(").data = _z_emptied; z_trait_box_taken((");
+    appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
+    output.append(").data)");
   }
+  output.append("; ");
   output.append("(");
   appendAsyncFrameBindingName(inout output, declaration, declaration.expressions[index].value);
   output.append(").data = NULL; (");
@@ -9057,6 +9063,7 @@ function appendBorrowedTemporaryInitializers(
     && !(declaration.expressions[index].labels.length == 1
       && (declaration.expressions[index].labels[0] == "discarded"
         || declaration.expressions[index].labels[0] == "class"
+        || declaration.expressions[index].labels[0] == "shared"
         || declaration.expressions[index].labels[0] == "foreign"))
   ) {
     throw "native C emission received an unsupported borrowed temporary type";
@@ -10183,10 +10190,39 @@ function appendForeignUnionMatchStatement(
   output.append("}\n");
 }
 
+// Takes what a `for` or a `match` reads its place through, ahead of it, or ahead
+// of each step of a generator or an iterator.
+function appendPlaceHold(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, depth: usize
+): void throws String {
+  match (in declaration.statements[index].secondExpression) {
+    some(taken) => {
+      try appendBorrowedTemporaryInitializers(inout output, declaration, taken, depth);
+      appendIndent(inout output, depth);
+      const pointer = labelsContain(declaration.expressions[taken].labels, "trait") ? "" : "*";
+      output.append(`Z_${declaration.expressions[taken].value} ${pointer}${heldPlaceName(taken)} = `);
+      try appendExpression(inout output, declaration, taken);
+      output.append(";\n");
+      appendBorrowedTemporaryCleanups(inout output, declaration, taken, depth);
+    }
+    none => {}
+  }
+}
+
+function appendStepRelease(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, depth: usize
+): void {
+  match (heldStepCleanup(declaration.statements[index], declaration.expressions)) {
+    some(held) => appendCleanup(inout output, held, depth);
+    none => {}
+  }
+}
+
 function appendEnumMatchStart(
   inout output: TextBuffer, in declaration: LoweredFunction,
   index: usize, depth: usize
 ): void throws String {
+  try appendPlaceHold(inout output, declaration, index, depth);
   if (declaration.statements[index].matchConsumesSubject) {
     match (in declaration.statements[index].expression) {
       some(subject) => try appendBorrowedTemporaryInitializers(
@@ -10352,7 +10388,8 @@ function appendEnumMatchArmStart(
       }
       output.append(payloadType);
       // A borrowed C++ payload binds by reference; a consumed one is moved out.
-      if (cppPayload && !cppConsumed) output.append(" &");
+      const holds = declaration.statements[arm].holdsBinding;
+      if (cppPayload && !cppConsumed && !holds) output.append(" &");
       if (constantClassPayload) output.append(" const");
       if (
         nicheViewOption
@@ -10367,6 +10404,7 @@ function appendEnumMatchArmStart(
         declaration.statements[arm].labels[0]
       );
       output.append(" = ");
+      if (holds) output.append(`Z_${type.name}_retain(`);
       if (loadViewValue) output.append("*(");
       const objectiveCPayload = type.kind
         == LoweredTypeKind.foreignObjCType;
@@ -10405,6 +10443,7 @@ function appendEnumMatchArmStart(
       }
       if (objectiveCPayload) output.append(")");
       if (cppConsumed) output.append(")");
+      if (holds) output.append(")");
       output.append(";\n");
       if (declaration.statements[arm].liveFlag.byteLength > 0) {
         appendIndent(inout output, depth + 2);
@@ -10723,6 +10762,11 @@ function appendStatementItself(
       );
       none => {}
     }
+    // The place itself can hold an object while its index is worked out.
+    match (in declaration.statements[index].expression) {
+      some(target) => try appendBorrowedTemporaryInitializers(inout output, declaration, target, depth);
+      none => {}
+    }
     if (declaration.statements[index].cleanups.length > 0) {
       if (declaration.statements[index].cleanups.length != 1) {
         throw "native C emission received ambiguous owned replacement cleanup";
@@ -10786,6 +10830,10 @@ function appendStatementItself(
         output.append(declaration.statements[index].cleanups[0].guard);
         output.append(" = true;\n");
       }
+      match (in declaration.statements[index].expression) {
+        some(target) => appendBorrowedTemporaryCleanups(inout output, declaration, target, depth);
+        none => {}
+      }
       return;
     }
     appendIndent(inout output, depth);
@@ -10806,6 +10854,10 @@ function appendStatementItself(
         value,
         depth
       );
+      none => {}
+    }
+    match (in declaration.statements[index].expression) {
+      some(target) => appendBorrowedTemporaryCleanups(inout output, declaration, target, depth);
       none => {}
     }
     return;
@@ -11044,50 +11096,19 @@ function appendStatementItself(
       return;
     }
   }
-  if (declaration.statements[index].kind == LoweredStatementKind.forStatement
-    && labelsContain(declaration.statements[index].labels, "generator")) {
-    try appendGeneratorForStatement(inout output, declaration, index, depth);
-    return;
-  }
-  if (declaration.statements[index].kind == LoweredStatementKind.forStatement
-    && declaration.statements[index].labels.length >= 4
-    && declaration.statements[index].labels[1] == "iterator") {
-    try appendIteratorForStatement(inout output, declaration, index, depth);
-    return;
-  }
   if (declaration.statements[index].kind == LoweredStatementKind.forStatement) {
-    // An object pattern adds one label per binding after the loop's own.
-    let loopLabels: usize = 0;
-    for (const label of declaration.statements[index].labels) {
-      const boundName = forFieldBindingName(label);
-      if (boundName.byteLength == 0) loopLabels = loopLabels + 1;
+    match (heldPlaceCleanup(declaration.statements[index], declaration.expressions)) {
+      some(held) => {
+        appendIndent(inout output, depth);
+        output.append("{\n");
+        try appendPlaceHold(inout output, declaration, index, depth + 1);
+        try appendForStatement(inout output, declaration, index, depth + 1);
+        appendCleanup(inout output, held, depth + 1);
+        appendIndent(inout output, depth);
+        output.append("}\n");
+      }
+      none => try appendForStatement(inout output, declaration, index, depth);
     }
-    if (
-      declaration.statements[index].children.length != 1
-      || loopLabels < 1
-      || loopLabels > 4
-    ) {
-      throw "native C emission received a malformed for statement";
-    }
-    const position = `_z_stage1_for_${index}`;
-    appendIndent(inout output, depth);
-    output.append("for (size_t ");
-    output.append(position);
-    output.append(" = 0; ");
-    output.append(position);
-    output.append(" < ");
-    try appendCollectionLoopLength(inout output, declaration, index);
-    output.append("; ");
-    output.append(position);
-    output.append(" += 1) {\n");
-    appendIndent(inout output, depth + 1);
-    try appendCollectionLoopBindings(inout output, declaration, index, position, depth + 1);
-    const body = declaration.statements[index].children[0];
-    try appendBranch(inout output, declaration, body, depth + 1);
-    appendIndent(inout output, depth);
-    output.append("}\n");
-    appendIndent(inout output, depth);
-    output.append(`_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
     return;
   }
   if (
@@ -11151,6 +11172,54 @@ function appendStatementItself(
   throw "native C emission does not support this lowered statement yet";
 }
 
+// A `for`: over a generator, an iterator, or a collection.
+function appendForStatement(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, depth: usize
+): void throws String {
+  if (labelsContain(declaration.statements[index].labels, "generator")) {
+    try appendGeneratorForStatement(inout output, declaration, index, depth);
+    return;
+  }
+  if (declaration.statements[index].labels.length >= 4
+    && declaration.statements[index].labels[1] == "iterator") {
+    try appendIteratorForStatement(inout output, declaration, index, depth);
+    return;
+  }
+  // An object pattern adds one label per binding after the loop's own.
+  let loopLabels: usize = 0;
+  for (const label of declaration.statements[index].labels) {
+    const boundName = forFieldBindingName(label);
+    if (boundName.byteLength == 0) loopLabels = loopLabels + 1;
+  }
+  if (
+    declaration.statements[index].children.length != 1
+    || loopLabels < 1
+    || loopLabels > 5
+  ) {
+    throw "native C emission received a malformed for statement";
+  }
+  const position = `_z_stage1_for_${index}`;
+  appendIndent(inout output, depth);
+  output.append("for (size_t ");
+  output.append(position);
+  output.append(" = 0; ");
+  output.append(position);
+  output.append(" < ");
+  try appendCollectionLoopLength(inout output, declaration, index);
+  output.append("; ");
+  output.append(position);
+  output.append(" += 1) {\n");
+  appendIndent(inout output, depth + 1);
+  try appendCollectionLoopBindings(inout output, declaration, index, position, depth + 1);
+  const body = declaration.statements[index].children[0];
+  try appendBranch(inout output, declaration, body, depth + 1);
+  appendCleanups(inout output, declaration.statements[index].cleanups, depth + 1);
+  appendIndent(inout output, depth);
+  output.append("}\n");
+  appendIndent(inout output, depth);
+  output.append(`_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
+}
+
 // A collection loop's binding and its pattern's, as C locals of one pass.
 function appendCollectionLoopBindings(
   inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in position: String, depth: usize
@@ -11165,7 +11234,10 @@ function appendCollectionLoopBindings(
   output.append("__attribute__((unused)) ");
   // An Objective-C binding is a const pointer to a mutable object, so it
   // converts to an ordinary object pointer when returned, passed, or stored.
-  if (element.kind == LoweredTypeKind.foreignObjCType) {
+  if (statement.holdsBinding) {
+    output.append(elementType);
+    output.append(" ");
+  } else if (element.kind == LoweredTypeKind.foreignObjCType) {
     output.append(elementType);
     output.append(" const ");
   } else {
@@ -11175,8 +11247,16 @@ function appendCollectionLoopBindings(
   }
   appendCBindingName(inout output, statement.name);
   output.append(" = ");
+  if (statement.holdsBinding) output.append(`Z_${element.name}_retain(`);
   try appendCollectionLoopElement(inout output, declaration, index, position);
+  if (statement.holdsBinding) output.append(")");
   output.append(";\n");
+  if (statement.liveFlag.byteLength > 0) {
+    appendIndent(inout output, depth);
+    output.append("bool ");
+    appendCBindingName(inout output, statement.liveFlag);
+    output.append(" = true;\n");
+  }
   appendLoopPatternBindings(inout output, statement, depth);
 }
 
@@ -11309,19 +11389,23 @@ function appendGeneratorForStatement(
   const made = generatorLoopTemporaryName(index);
   appendIndent(inout output, depth);
   output.append("{\n");
+  if (!place) try appendBorrowedTemporaryInitializers(inout output, declaration, iterable, depth + 1);
   appendIndent(inout output, depth + 1);
   if (!place) {
     output.append(`Z_${handle} ${made} = `);
     try appendExpression(inout output, declaration, iterable);
     output.append(";\n");
+    appendBorrowedTemporaryCleanups(inout output, declaration, iterable, depth + 1);
     appendIndent(inout output, depth + 1);
   }
   output.append("for (;;) {\n");
+  try appendPlaceHold(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
   output.append(`Z_${step} ${generator}_step = Z_${handle}_next(`);
   if (place) try appendAddressOf(inout output, declaration, iterable);
   else output.append(`&${made}`);
   output.append(");\n");
+  appendStepRelease(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
   output.append(`if (${generator}_step.tag != Z_${step}Tag_some) break;\n`);
   try appendSteppedLoopPass(inout output, declaration, index, `${generator}_step`, depth + 2);
@@ -11359,20 +11443,24 @@ function appendIteratorForStatement(
   const iterator = `_z_stage1_iterator_${index}`;
   appendIndent(inout output, depth);
   output.append("{\n");
+  if (!place) try appendBorrowedTemporaryInitializers(inout output, declaration, iterable, depth + 1);
   appendIndent(inout output, depth + 1);
   if (!place) {
     output.append(`Z_${owner} ${iterator}_owned = `);
     try appendExpression(inout output, declaration, iterable);
     output.append(";\n");
+    appendBorrowedTemporaryCleanups(inout output, declaration, iterable, depth + 1);
     appendIndent(inout output, depth + 1);
   }
   output.append("for (;;) {\n");
+  try appendPlaceHold(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
   output.append(`Z_${step} ${iterator}_step = ${next}(`);
   if (!place) output.append(`&${iterator}_owned`);
   else if (labelsContain(statement.labels, "class")) try appendExpression(inout output, declaration, iterable);
   else try appendAddressOf(inout output, declaration, iterable);
   output.append(");\n");
+  appendStepRelease(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
   output.append(`if (${iterator}_step.tag != Z_${step}Tag_some) break;\n`);
   try appendSteppedLoopPass(inout output, declaration, index, `${iterator}_step`, depth + 2);
@@ -14998,7 +15086,18 @@ function appendYieldFrameStatement(
     return;
   }
   if (frameCollectionLoop(declaration, index)) {
-    try appendFrameCollectionLoop(inout output, program, declaration, index, depth);
+    match (heldPlaceCleanup(statement, declaration.expressions)) {
+      some(held) => {
+        appendIndent(inout output, depth);
+        output.append("{\n");
+        try appendPlaceHold(inout output, declaration, index, depth + 1);
+        try appendFrameCollectionLoop(inout output, program, declaration, index, depth + 1);
+        appendCleanup(inout output, held, depth + 1);
+        appendIndent(inout output, depth);
+        output.append("}\n");
+      }
+      none => try appendFrameCollectionLoop(inout output, program, declaration, index, depth);
+    }
     return;
   }
   if (statement.kind == LoweredStatementKind.ifStatement
@@ -15178,6 +15277,7 @@ function appendFrameCollectionLoop(
     output.append(";\n");
   } else try appendCollectionLoopBindings(inout output, declaration, index, position, depth + 1);
   try appendYieldFrameStatement(inout output, program, scoped, statement.children[0], depth + 1);
+  appendYieldFrameCleanups(inout output, program, scoped, statement.cleanups, depth + 1);
   appendIndent(inout output, depth);
   output.append(`}\n_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
   for (const macro of macros) {
@@ -29768,8 +29868,9 @@ function appendFunctionTypeHelpers(
 
 // A trait value: `data` is a class reference, a retained Objective-C object,
 // or a boxed struct the value owns (or, lent to an `in` parameter, a place it
-// views), and `vtable` holds its implementor's drop and one entry per callable
-// requirement.
+// views), and `vtable` holds its implementor's drop, its keep and one entry per
+// callable requirement. What `keep` took, `drop` gives back: a call through a
+// stored trait value keeps what it holds, which the call can replace there.
 struct TraitImplementationUse {
   traitName: String;
   implementor: String;
@@ -29817,7 +29918,7 @@ function traitRequirementHasSlot(
 
 function appendTraitVtableTypes(inout output: TextBuffer, in program: LoweredProgram): void throws String {
   for (const declaration of program.traits) {
-    output.append(`struct Z_${declaration.name}__vtable {\n  void (*drop)(void *data);\n`);
+    output.append(`struct Z_${declaration.name}__vtable {\n  void (*drop)(void *data);\n  void (*keep)(void *data);\n`);
     for (const requirement of declaration.requirements) {
       if (!traitRequirementHasSlot(program, declaration.name, requirement)) continue;
       if (requirement.asynchronous) {
@@ -29886,10 +29987,19 @@ function appendTraitDeinitPrototypes(inout output: TextBuffer, in program: Lower
 // Each trait's deinit and dispatch helpers, then, per implementor converted to
 // it, the thunks, vtable, and box its trait values use.
 function appendTraitRuntime(inout output: TextBuffer, in program: LoweredProgram): void throws String {
+  if (program.traits.length > 0) {
+    // A struct's box starts with the number of calls that keep it, and whether
+    // the struct has left it. While a call keeps the box, it stays, emptied.
+    output.append("#define Z_TRAIT_BOX_HEADER 16\n");
+    output.append("static __attribute__((unused)) size_t *z_trait_box_header(void *data) {\n  return (size_t *)(void *)((char *)data - Z_TRAIT_BOX_HEADER);\n}\n\n");
+    output.append("static __attribute__((unused)) void z_trait_box_taken(void *data) {\n  size_t *header = z_trait_box_header(data);\n  if (header[0] == 0) {\n    free(header);\n    return;\n  }\n  header[0] -= 1;\n  header[1] = 1;\n}\n\n");
+  }
   for (const declaration of program.traits) {
     const name = copy declaration.name;
     output.append(`static __attribute__((unused)) void Z_${name}_deinit(Z_${name} *self) {\n`);
     output.append("  if (self->vtable != NULL) self->vtable->drop(self->data);\n  self->data = NULL;\n  self->vtable = NULL;\n}\n\n");
+    output.append(`static __attribute__((unused)) Z_${name} Z_${name}_retain(Z_${name} value) {\n`);
+    output.append("  if (value.vtable != NULL) value.vtable->keep(value.data);\n  return value;\n}\n\n");
     for (const requirement of declaration.requirements) {
       // An await site starts an async entry through its own helper.
       if (requirement.asynchronous) continue;
@@ -29988,6 +30098,12 @@ function appendTraitObjectThunkCall(
   output.append("]");
 }
 
+// `value` is the struct that leaves the box. What it leaves behind is empty.
+function appendTraitBoxTake(inout output: TextBuffer, in implementorType: String): void {
+  output.append(`  ${implementorType} value = *(${implementorType} *)data, emptied = {};\n`);
+  output.append(`  *(${implementorType} *)data = emptied;\n  z_trait_box_taken(data);\n`);
+}
+
 function appendTraitImplementation(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -30003,9 +30119,20 @@ function appendTraitImplementation(
     output.append(`  ${implementorType}_release((${implementorType} *)data);\n`);
   } else {
     const valueType = LoweredType({ kind: LoweredTypeKind.structType, name: copy use.implementor });
-    if (loweredTypeNeedsDeinit(program, valueType)) output.append(`  ${implementorType}_deinit((${implementorType} *)data);\n`);
-    output.append("  free(data);\n");
+    output.append("  size_t *header = z_trait_box_header(data);\n  if (header[0] > 0) {\n    header[0] -= 1;\n    return;\n  }\n");
+    if (loweredTypeNeedsDeinit(program, valueType)) {
+      output.append(`  if (header[1] == 0) ${implementorType}_deinit((${implementorType} *)data);\n`);
+    }
+    // Freeing the box does not release the Objective-C objects in it.
+    if (typeContainsObjectiveCStrongSlot(program, valueType)) {
+      output.append(`  ${implementorType} emptied = {};\n  *(${implementorType} *)data = emptied;\n`);
+    }
+    output.append("  free(header);\n");
   }
+  output.append(`}\n\nstatic void ${prefix}_keep(void *data) {\n`);
+  if (use.objectImplementor) output.append("  CFRetain(data);\n");
+  else if (use.classImplementor) output.append(`  (void)${implementorType}_retain((${implementorType} *)data);\n`);
+  else output.append("  z_trait_box_header(data)[0] += 1;\n");
   output.append("}\n\n");
   for (const requirement of declaration.requirements) {
     if (!traitRequirementHasSlot(program, use.traitName, requirement)) continue;
@@ -30030,7 +30157,8 @@ function appendTraitImplementation(
         throw `native C emission cannot dispatch the consuming requirement ${use.traitName}.${requirement.name} to class ${use.implementor}`;
       }
       // The call consumes the trait value: the struct leaves its box.
-      output.append(`  ${implementorType} value = *(${implementorType} *)data;\n  free(data);\n  ${returns}${target}(value`);
+      appendTraitBoxTake(inout output, implementorType);
+      output.append(`  ${returns}${target}(value`);
     } else {
       const constness = requirement.receiverMode == LoweredParameterMode.input ? "const " : "";
       output.append(`  ${returns}${target}((${constness}${implementorType} *)data`);
@@ -30038,7 +30166,7 @@ function appendTraitImplementation(
     appendTraitForwardedArguments(inout output, requirement);
     output.append(");\n}\n\n");
   }
-  output.append(`static const Z_${use.traitName}__vtable ${prefix}_vtable = { ${prefix}_drop`);
+  output.append(`static const Z_${use.traitName}__vtable ${prefix}_vtable = { ${prefix}_drop, ${prefix}_keep`);
   for (const requirement of declaration.requirements) {
     if (traitRequirementHasSlot(program, use.traitName, requirement)) output.append(`, ${prefix}_${requirement.name}`);
   }
@@ -30047,8 +30175,8 @@ function appendTraitImplementation(
   // Zeroed storage, then an assignment: under ARC the box retains the struct's
   // object fields before the parameter's copy releases them.
   output.append(`static __attribute__((unused)) Z_${use.traitName} ${prefix}_box(${implementorType} value) {\n`);
-  output.append(`  ${implementorType} *data = (${implementorType} *)calloc(1, sizeof(${implementorType}));\n`);
-  output.append(`  if (data == NULL) abort();\n  *data = value;\n  return (Z_${use.traitName}){ data, &${prefix}_vtable };\n}\n\n`);
+  output.append(`  char *box = (char *)calloc(1, Z_TRAIT_BOX_HEADER + sizeof(${implementorType}));\n  if (box == NULL) abort();\n`);
+  output.append(`  ${implementorType} *data = (${implementorType} *)(void *)(box + Z_TRAIT_BOX_HEADER);\n  *data = value;\n  return (Z_${use.traitName}){ data, &${prefix}_vtable };\n}\n\n`);
 }
 
 // An async entry starts the implementor method's general frame. A consuming
@@ -30085,7 +30213,8 @@ function appendTraitAsyncThunk(
   try appendTraitParameterDeclarations(inout output, requirement);
   output.append(") {\n");
   if (consuming) {
-    output.append(`  ${implementorType} value = *(${implementorType} *)data;\n  free(data);\n  return ${start}(executor, value`);
+    appendTraitBoxTake(inout output, implementorType);
+    output.append(`  return ${start}(executor, value`);
   } else output.append(`  return ${start}(executor, (const ${implementorType} *)data`);
   let index: usize = 0;
   for (const parameter of requirement.parameters) {

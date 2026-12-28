@@ -4721,6 +4721,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "holds shared", "released shared", "holds a pair", "released right", "released left",
     "holds an array", "released second", "released first", "work 4", "released work", "holds risky", "released risky", "",
   ].join("\n"));
+  // What a call, a loop, or a match uses stays alive when the code it runs
+  // replaces the field it came from: each "freed" line follows the last use.
+  const heldObjects = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-held-objects.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(heldObjects.status, 0, heldObjects.stderr);
+  assert.equal(heldObjects.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-held-objects.txt"), "utf8"));
   // A closure that can run again keeps the Option it captured, and releases what
   // it holds once.
   const capturedOption = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-option-match.zs")], {
@@ -7470,6 +7478,9 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-objc-subclass-properties.zs", "true renamed false\ntrue false false\n4 false\n"],
       // A local with the name of a class the body sends a message to.
       ["tests/fixtures/native-objc-local-names.zs", "true true 3\n"],
+      // A struct held as a trait value: its Objective-C object is released with
+      // it, whether the value is dropped, consumed, or moved out.
+      ["tests/fixtures/native-objc-trait-structs.zs", "finished 59 true\nmoved 59\nleft false false false\n"],
       // A type parameter that an Objective-C class bounds: no type met such a
       // bound, and the body could call methods on it but not read properties.
       ["tests/fixtures/native-objc-class-bounds.zs", [
@@ -14208,10 +14219,11 @@ test("shares reference-counted handles natively", () => {
   assert.equal(run.status, 0, run.stderr);
   // Reference counts after a claimed result, an adopted full one, and a
   // borrowed one; then copies; then the container's release; then a borrowed
-  // object no one has claimed. `live 0`: every reference Z took was released.
+  // object no one has claimed. A handle read from a field or an array has one
+  // more while the statement uses it. `live 0`: every reference Z took was released.
   assert.equal(
     run.stdout.split("\n").slice(-9).join("\n"),
-    "1 1 2\n3 2 3\nmissing\nfound 3 4\n3 3 3\nheld 2\nleft 1\nlive 0\n",
+    "1 1 2\n3 3 3\nmissing\nfound 3 4\n3 4 3\nheld 2\nleft 1\nlive 0\n",
   );
 
   const contractPath = resolve(project, "native-shared-handles.h.zd");
