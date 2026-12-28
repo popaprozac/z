@@ -1,0 +1,36 @@
+text 1, long enough to be on the heap
+0 left
+0 left
+text 3, long enough to be on the heap
+nothing yet | text 5, long enough to be on the heap
+text 1, long enough to be on the heap
+text 2, long enough to be on the heap
+text 7, long enough to be on the heap
+text 7, long enough to be on the heap
+4 passes
+text 6, long enough to be on the heap
+text 7, long enough to be on the heap
+3 1
+text 1, long enough to be on the heap
+text 2, long enough to be on the heap
+text 8, long enough to be on the heap
+text 8, long enough to be on the heap
+8
+text 40, long enough to be on the heap text 42, long enough to be on the heap
+text 8, long enough to be on the heap text 8, long enough to be on the heap
+text 60, long enough to be on the heap
+text 50, long enough to be on the heap
+text 50, long enough to be on the heap
+text 6, long enough to be on the heap
+text 70, long enough to be on the heap
+text 70, long enough to be on the heap 1
+text 70, long enough to be on the heap 1
+text 70, long enough to be on the heap
+text 7, long enough to be on the heap
+text 1, long enough to be on the heap
+37
+38
+0 left
+text 7, long enough to be on the heap
+0 left
+74 0 0

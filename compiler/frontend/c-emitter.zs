@@ -2,8 +2,9 @@
 
 import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
-import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, heldPlaceCleanup, heldPlaceName, heldPlaceType,
-  heldStepCleanup, loopStepsStoredIterator,
+import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
+  heldItemCleanup, heldPlaceCleanup, heldPlaceName, heldPlaceType, heldStepCleanup, loopStepsStoredIterator, callWaits,
+  readMarkCleanup, ReadMark,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -2960,6 +2961,7 @@ function appendAsyncTailSynchronousMatch(
       appendCBindingName(inout output, arm.liveFlag);
       output.append(" __attribute__((unused)) = true;\n");
     }
+    try appendReadMark(inout output, declaration, armIndex, depth + 2);
     for (const child of arm.children) {
       try appendAsyncTailPrefixStatement(
         inout output,
@@ -3111,6 +3113,8 @@ function appendAsyncTailPrefixStatement(
   }
   if (
     statement.kind == LoweredStatementKind.assignmentStatement
+    || statement.kind == LoweredStatementKind.readEndStatement
+    || statement.kind == LoweredStatementKind.readStartStatement
     || statement.kind == LoweredStatementKind.expressionStatement
     || statement.kind == LoweredStatementKind.whileStatement
     || statement.kind == LoweredStatementKind.forStatement
@@ -5414,6 +5418,19 @@ function appendCleanup(
     output.append("free(self);\n");
     return;
   }
+  if (cleanup.endsRead) {
+    output.append(`z_read_end(&${cleanup.name});\n`);
+    return;
+  }
+  if (cleanup.resets && cleanup.guard.byteLength == 0) {
+    output.append(`Z_${cleanup.type.name}_release(${cleanup.name}); ${cleanup.name} = NULL;\n`);
+    return;
+  }
+  if (cleanup.resets) {
+    const release = cleanup.type.kind == LoweredTypeKind.classType ? "release(" : "deinit(&";
+    output.append(`if (${cleanup.guard}) { ${cleanup.guard} = false; Z_${cleanup.type.name}_${release}${cleanup.name}); }\n`);
+    return;
+  }
   if (cleanup.guard.byteLength > 0) {
     output.append("if (");
     output.append(cleanup.guard);
@@ -5463,6 +5480,10 @@ function appendAsyncFrameCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
+  if (cleanup.endsRead || cleanup.resets) {
+    appendCleanup(inout output, cleanup, depth);
+    return;
+  }
   appendIndent(inout output, depth);
   if (cleanup.guard.byteLength > 0) {
     output.append("if (");
@@ -5559,6 +5580,7 @@ function stableIndexOperand(
   in declaration: LoweredFunction,
   index: usize
 ): boolean {
+  if (declaration.expressions[index].placeMarks.length > 0) return false;
   const kind = declaration.expressions[index].kind;
   if (
     kind == LoweredExpressionKind.localValue
@@ -5905,7 +5927,111 @@ function appendQueryTake(
   output.append("))");
 }
 
+// A place with a mark is written with what the mark does.
 function appendExpression(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize
+): void throws String {
+  if (declaration.expressions[index].placeMarks.length > 0) try appendMarkedPlace(inout output, declaration, index);
+  else try appendReadingExpression(inout output, declaration, index);
+}
+
+// An expression whose operands have marks: the C variables for those reads end
+// with it. Any other is written as it is.
+function appendReadingExpression(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  const kind = declaration.expressions[index].kind;
+  // The frame has the variables of a call that waits.
+  if (declaration.expressions[index].lentReads.length == 0 || callWaits(kind)) {
+    try appendExpressionItself(inout output, declaration, index);
+    return;
+  }
+  // An item stays a place, for what goes on from it.
+  const place = kind == LoweredExpressionKind.arrayIndex || kind == LoweredExpressionKind.arrayMutableIndex;
+  output.append(place ? "(*({ " : "({ ");
+  for (const read of declaration.expressions[index].lentReads) {
+    output.append(`z_read_mark ${read} __attribute__((cleanup(z_read_end))); ${read}.link = NULL; `);
+  }
+  if (place) output.append("&(");
+  try appendExpressionItself(inout output, declaration, index);
+  output.append(place ? "); }))" : "; })");
+}
+
+// The object that a `view` made here points into, held until the view ends.
+function appendKeptObject(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  const type = view declaration.expressions[index].value;
+  const name = view declaration.expressions[index].labels[0];
+  output.append(`({ Z_${type} *z_kept = Z_${type}_retain(`);
+  try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+  output.append(`); Z_${type}_release(${name}); ${name} = z_kept; z_kept; })`);
+}
+
+// The place itself, after its change was allowed, and its reads noted.
+function appendMarkedPlace(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  const mark = view declaration.expressions[index].placeMarks[0];
+  const line = readSourceLine(declaration, index);
+  // A list lent as a Slice is a value of its own.
+  const made = declaration.expressions[index].kind == LoweredExpressionKind.arraySlice;
+  output.append(made ? "({ Z_PLACE z_place = " : "(*({ Z_PLACE z_place = &(");
+  try appendReadingExpression(inout output, declaration, index);
+  output.append(made ? "; " : "); ");
+  if (mark.breaksContents || mark.breaksAddress) {
+    output.append("z_change(");
+    appendStorage(inout output, mark.slice);
+    output.append(`, ${mark.breaksContents ? "true" : "false"}, ${mark.breaksAddress ? "true" : "false"}, `);
+    appendCStringLiteral(inout output, mark.name);
+    output.append(", ");
+    appendCStringLiteral(inout output, line);
+    output.append("); ");
+  }
+  for (const read of declaration.expressions[index].placeMarks) {
+    if (read.reads.byteLength == 0) continue;
+    output.append(read.restarts ? `z_read_end(&${read.reads}); ` : `if (${read.reads}.link == NULL) `);
+    appendReadBegin(inout output, read.reads, read.slice, line, read.by, read.needsContents, read.needsAddress);
+    output.append(" ");
+  }
+  if (mark.itemOf.byteLength > 0) {
+    const item = made ? "&z_place" : "z_place";
+    output.append(`z_read_item(&${mark.itemOf}, `);
+    if (mark.slice.byteLength > 0) output.append(`z_place.data, z_place.length * sizeof(*Z_${mark.slice}_at_unchecked(${item}, 0))`);
+    else output.append("z_place, sizeof(*z_place)");
+    output.append("); ");
+  }
+  output.append(made ? "z_place; })" : "z_place; }))");
+}
+
+function appendReadBegin(
+  inout output: TextBuffer, in name: String, in slice: String, in line: String, in by: String,
+  needsContents: boolean, needsAddress: boolean
+): void {
+  output.append(`z_read_begin(&${name}, `);
+  appendStorage(inout output, slice);
+  output.append(", ");
+  appendCStringLiteral(inout output, line);
+  output.append(`, "${by}", ${needsContents ? "true" : "false"}, ${needsAddress ? "true" : "false"});`);
+}
+
+// Where the storage of the place `z_place` points at starts, and its size.
+function appendStorage(inout output: TextBuffer, in slice: String): void {
+  if (slice.byteLength == 0) output.append("z_place, sizeof(*z_place)");
+  else output.append(`z_place->data, z_place->length * sizeof(*Z_${slice}_at_unchecked(z_place, 0))`);
+}
+
+function appendFrameReadEnds(inout output: TextBuffer, in declaration: LoweredFunction, call: usize, depth: usize): void {
+  if (call >= declaration.expressions.length) return;
+  for (const read of declaration.expressions[call].lentReads) {
+    appendIndent(inout output, depth);
+    output.append(`z_read_end(&frame->${read});\n`);
+  }
+}
+
+function appendExpressionItself(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize
@@ -7305,6 +7431,10 @@ function appendExpression(
     output.append("(");
     try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
     output.append(")");
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.keptObject) {
+    try appendKeptObject(inout output, declaration, index);
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.retainValue) {
@@ -10223,6 +10353,164 @@ function appendForeignUnionMatchStatement(
   output.append("}\n");
 }
 
+// Notes that this pass or arm reads what its places own.
+function appendReadMark(
+  inout output: TextBuffer, in declaration: LoweredFunction, reader: usize, depth: usize
+): void throws String {
+  const statement = view declaration.statements[reader];
+  appendReadVariables(inout output, statement, depth);
+  const by = statement.kind == LoweredStatementKind.forStatement ? "loop" : "match";
+  for (const read of statement.reads) {
+    appendIndent(inout output, depth);
+    try appendReadStart(inout output, declaration, read, by);
+    output.append("\n");
+  }
+}
+
+// The variables that a reader's marks are. Those in a frame may be left from an
+// earlier pass.
+function appendReadVariables(inout output: TextBuffer, in statement: LoweredStatement, depth: usize): void {
+  for (const read of statement.reads) {
+    appendIndent(inout output, depth);
+    if (statement.readsInFrame) output.append(`z_read_end(&${read.name});\n`);
+    else output.append(`z_read_mark ${read.name}; ${read.name}.link = NULL;\n`);
+  }
+  if (statement.kind != LoweredStatementKind.readStartStatement) return;
+  for (const kept of statement.cleanups) {
+    if (statement.readsInFrame) appendCleanup(inout output, kept, depth);
+    else {
+      appendIndent(inout output, depth);
+      output.append(`Z_${kept.type.name} *${kept.name} = NULL;\n`);
+    }
+  }
+}
+
+function appendReadStart(
+  inout output: TextBuffer, in declaration: LoweredFunction, in read: ReadMark, in by: String
+): void throws String {
+  output.append("{ Z_PLACE z_place = &(");
+  try appendExpressionItself(inout output, declaration, read.place);
+  output.append("); ");
+  const line = readSourceLine(declaration, read.place);
+  appendReadBegin(inout output, read.name, read.slice, line, by, read.needsContents, read.needsAddress);
+  output.append(" }");
+}
+
+// What a frame keeps while its function waits, besides the locals: the marks of
+// what it reads, and the objects it reads that through.
+function frameKeeps(in source: LoweredFunction): Array<LoweredCleanup> {
+  let kept = Array<LoweredCleanup>();
+  let index: usize = 0;
+  while (index < source.statements.length) {
+    const statement = view source.statements[index];
+    if (statement.readsInFrame) {
+      for (const read of statement.reads) {
+        let ends = readMarkCleanup(index);
+        ends.name = copy read.name;
+        kept.push(move ends);
+      }
+      if (statement.kind == LoweredStatementKind.readStartStatement) {
+        for (const release of statement.cleanups) {
+          kept.push(copy release);
+        }
+      }
+    }
+    if (statement.holdsInFrame) {
+      match (heldPlaceCleanup(statement, source.expressions)) {
+        some(held) => kept.push(held);
+        none => {}
+      }
+    }
+    match (heldItemCleanup(statement, index)) {
+      some(held) => kept.push(held);
+      none => {}
+    }
+    index = index + 1;
+  }
+  return kept;
+}
+
+function appendFrameKeptFields(inout output: TextBuffer, in kept: Array<LoweredCleanup>): void throws String {
+  for (const field of kept) {
+    if (field.endsRead) output.append(`  z_read_mark ${field.name};\n`);
+    else output.append(`  ${try cType(field.type)} ${field.name};\n`);
+    if (field.guard.byteLength > 0) output.append(`  bool ${field.guard};\n`);
+  }
+}
+
+// Reads end before the frame releases anything, and what they went through is
+// released after everything else.
+function appendFrameKeptCleanups(
+  inout output: TextBuffer, in kept: Array<LoweredCleanup>, reads: boolean
+): void {
+  for (const cleanup of kept) {
+    if (cleanup.endsRead == reads) appendCleanup(inout output, cleanup, 1);
+  }
+}
+
+function appendFrameKeptMacros(inout output: TextBuffer, in kept: Array<LoweredCleanup>, define: boolean): void {
+  for (const field of kept) {
+    if (!define) {
+      output.append(`#undef ${field.name}\n`);
+      if (field.guard.byteLength > 0) output.append(`#undef ${field.guard}\n`);
+      continue;
+    }
+    output.append(`#define ${field.name} (frame->${field.name})\n`);
+    if (field.guard.byteLength > 0) output.append(`#define ${field.guard} (frame->${field.guard})\n`);
+  }
+}
+
+// `log.zs:12`, for the message of a program that stops.
+function readSourceLine(in declaration: LoweredFunction, place: usize): String {
+  let start = declaration.sourcePath.byteLength;
+  while (start > 0 && declaration.sourcePath.byteAt(start - 1) != 47 && declaration.sourcePath.byteAt(start - 1) != 92) {
+    start = start - 1;
+  }
+  const file = declaration.sourcePath.copyBytes(start, declaration.sourcePath.byteLength);
+  return `${file}:${declaration.expressions[place].line}`;
+}
+
+// The reads in progress on this thread, and what a change of a place that one
+// of them may use asks first. An object that is changed stays on its thread.
+function appendReadMarkHelpers(inout output: TextBuffer, in program: LoweredProgram): void {
+  let marked = false;
+  for (const declaration of program.functions) {
+    for (const statement of declaration.statements) {
+      if (statement.reads.length > 0 || statement.stepReads.length > 0) marked = true;
+    }
+    for (const expression of declaration.expressions) {
+      if (expression.lentReads.length > 0) marked = true;
+    }
+  }
+  if (!marked) return;
+  output.append("typedef struct z_read_mark {\n  struct z_read_mark *next;\n  struct z_read_mark **link;\n");
+  output.append("  const char *start;\n  const char *end;\n  const char *item;\n  const char *item_end;\n");
+  output.append("  const char *at;\n  const char *by;\n  bool needs_contents;\n  bool needs_address;\n} z_read_mark;\n\n");
+  output.append("#ifdef __cplusplus\n#define Z_PLACE auto\nstatic thread_local z_read_mark *z_reads;\n#else\n#define Z_PLACE __auto_type\nstatic _Thread_local z_read_mark *z_reads;\n#endif\n\n");
+  output.append("static inline void z_read_begin(z_read_mark *read, const void *place, size_t size, const char *at, const char *by, bool needs_contents, bool needs_address) {\n");
+  output.append("  read->next = z_reads;\n  read->link = &z_reads;\n  read->start = (const char *)place;\n  read->end = read->start + size;\n");
+  output.append("  read->item = NULL;\n  read->item_end = NULL;\n  read->at = at;\n  read->by = by;\n");
+  output.append("  read->needs_contents = needs_contents;\n  read->needs_address = needs_address;\n");
+  output.append("  if (read->next != NULL) read->next->link = &read->next;\n  z_reads = read;\n}\n\n");
+  output.append("// The item of the list that `read` marks, for a call that can change it.\n");
+  output.append("static inline __attribute__((unused)) void z_read_item(z_read_mark *read, const void *item, size_t size) {\n");
+  output.append("  read->item = (const char *)item;\n  read->item_end = read->item + size;\n}\n\n");
+  output.append("// A read that ended after its last use ends again where its pass or arm does.\n");
+  output.append("static inline void z_read_end(z_read_mark *read) {\n  if (read->link == NULL) return;\n  *read->link = read->next;\n");
+  output.append("  if (read->next != NULL) read->next->link = read->link;\n  read->link = NULL;\n}\n\n");
+  output.append("// A change in an item that a call was lent is one of what its list owns.\n");
+  output.append("static __attribute__((noinline, cold)) void z_check_reads(const char *start, const char *end, bool contents, bool address, const char *name, const char *at) {\n");
+  output.append("  for (const z_read_mark *read = z_reads; read != NULL; read = read->next) {\n");
+  output.append("    if (start < read->item_end && read->item < end && !(start <= read->start && read->end <= end)) {\n");
+  output.append("      z_check_reads(read->start, read->end, true, false, name, at);\n    }\n");
+  output.append("    if (!(contents && read->needs_contents) && !(address && read->needs_address)) continue;\n");
+  output.append("    if (end <= read->start || read->end <= start) continue;\n");
+  output.append("    fprintf(stderr, \"Z runtime error: %s: this changes \\\"%s\\\", which the %s at %s is still reading\\n\", at, name, read->by, read->at);\n");
+  output.append("    abort();\n  }\n}\n\n");
+  output.append("static inline __attribute__((unused)) void z_change(const void *place, size_t size, bool contents, bool address, const char *name, const char *at) {\n");
+  output.append("  if (z_reads != NULL) z_check_reads((const char *)place, (const char *)place + size, contents, address, name, at);\n}\n\n");
+}
+
 // Takes what a `for` or a `match` reads its place through, ahead of it, or ahead
 // of each step of a generator or an iterator.
 function appendPlaceHold(
@@ -10233,9 +10521,11 @@ function appendPlaceHold(
       try appendBorrowedTemporaryInitializers(inout output, declaration, taken, depth);
       appendIndent(inout output, depth);
       const pointer = labelsContain(declaration.expressions[taken].labels, "trait") ? "" : "*";
-      output.append(`Z_${declaration.expressions[taken].value} ${pointer}${heldPlaceName(taken)} = `);
+      const inFrame = declaration.statements[index].holdsInFrame;
+      if (!inFrame) output.append(`Z_${declaration.expressions[taken].value} ${pointer}`);
+      output.append(`${heldPlaceName(taken)} = `);
       try appendExpression(inout output, declaration, taken);
-      output.append(";\n");
+      output.append(inFrame ? `; ${heldPlaceName(taken)}_live = true;\n` : ";\n");
       appendBorrowedTemporaryCleanups(inout output, declaration, taken, depth);
     }
     none => {}
@@ -10507,6 +10797,7 @@ function appendEnumMatchArmStart(
         output.append(`${access}${boundField};\n`);
         bound = bound + 1;
       }
+      try appendReadMark(inout output, declaration, arm, depth + 2);
     }
     none => {}
   }
@@ -10668,6 +10959,18 @@ function appendStatementItself(
     appendTestOperandCleanups(inout output, declaration, index, depth);
     return;
   }
+  if (declaration.statements[index].kind == LoweredStatementKind.readEndStatement) {
+    if (declaration.statements[index].name.byteLength > 0) {
+      appendIndent(inout output, depth);
+      output.append(`z_read_end(&${declaration.statements[index].name});\n`);
+    }
+    appendCleanups(inout output, declaration.statements[index].cleanups, depth);
+    return;
+  }
+  if (declaration.statements[index].kind == LoweredStatementKind.readStartStatement) {
+    appendReadVariables(inout output, declaration.statements[index], depth);
+    return;
+  }
   if (declaration.statements[index].kind == LoweredStatementKind.localStatement) {
     try appendLocalStatementStorage(
       inout output,
@@ -10823,6 +11126,10 @@ function appendStatementItself(
           depth
         );
         none => {}
+      }
+      for (const read of declaration.statements[index].storeEndsReads) {
+        appendIndent(inout output, depth);
+        output.append(`z_read_end(&${read});\n`);
       }
       // Resolve the owned destination only after the replacement succeeds.
       // Indexed and computed paths must not be replayed for cleanup/store.
@@ -11291,6 +11598,7 @@ function appendCollectionLoopBindings(
     output.append(" = true;\n");
   }
   appendLoopPatternBindings(inout output, statement, depth);
+  try appendReadMark(inout output, declaration, index, depth);
 }
 
 // An object pattern's bindings read the fields of the loop's element. Like
@@ -11403,6 +11711,17 @@ function appendSteppedLoopPass(
   appendCleanups(inout output, statement.cleanups, depth);
 }
 
+// The marks of what a loop steps, around the call that runs one step.
+function appendStepReads(inout output: TextBuffer, in declaration: LoweredFunction, loop: usize): void throws String {
+  if (declaration.statements[loop].stepReads.length == 0) return;
+  output.append("({ ");
+  for (const read of declaration.statements[loop].stepReads) {
+    output.append(`z_read_mark ${read.name} __attribute__((cleanup(z_read_end))); `);
+    try appendReadStart(inout output, declaration, read, "loop");
+    output.append(" ");
+  }
+}
+
 // `for (const x of generator)`: step it until it reports none. A stored
 // generator advances in place, found again at each pass, as the body may
 // replace what holds it; a fresh one belongs to the loop.
@@ -11434,10 +11753,12 @@ function appendGeneratorForStatement(
   output.append("for (;;) {\n");
   try appendPlaceHold(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
-  output.append(`Z_${step} ${generator}_step = Z_${handle}_next(`);
+  output.append(`Z_${step} ${generator}_step = `);
+  try appendStepReads(inout output, declaration, index);
+  output.append(`Z_${handle}_next(`);
   if (place) try appendAddressOf(inout output, declaration, iterable);
   else output.append(`&${made}`);
-  output.append(");\n");
+  output.append(statement.stepReads.length > 0 ? "); });\n" : ");\n");
   appendStepRelease(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
   output.append(`if (${generator}_step.tag != Z_${step}Tag_some) break;\n`);
@@ -11488,11 +11809,13 @@ function appendIteratorForStatement(
   output.append("for (;;) {\n");
   try appendPlaceHold(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
-  output.append(`Z_${step} ${iterator}_step = ${next}(`);
+  output.append(`Z_${step} ${iterator}_step = `);
+  try appendStepReads(inout output, declaration, index);
+  output.append(`${next}(`);
   if (!place) output.append(`&${iterator}_owned`);
   else if (labelsContain(statement.labels, "class")) try appendExpression(inout output, declaration, iterable);
   else try appendAddressOf(inout output, declaration, iterable);
-  output.append(");\n");
+  output.append(statement.stepReads.length > 0 ? "); });\n" : ");\n");
   appendStepRelease(inout output, declaration, index, depth + 2);
   appendIndent(inout output, depth + 2);
   output.append(`if (${iterator}_step.tag != Z_${step}Tag_some) break;\n`);
@@ -13275,6 +13598,10 @@ function appendYieldFrameCleanups(
   let remaining = cleanups.length;
   while (remaining > 0) {
     remaining = remaining - 1;
+    if (cleanups[remaining].endsRead || cleanups[remaining].resets) {
+      appendCleanup(inout output, cleanups[remaining], depth);
+      continue;
+    }
     let cleanup = copy cleanups[remaining];
     const local = frameLocalNamed(declaration, cleanup.name);
     if (local < declaration.statements.length) cleanup.guard = copy declaration.statements[local].liveFlag;
@@ -14352,6 +14679,7 @@ function appendYieldFrameArgument(
 function appendYieldFrameHoldReleases(
   inout output: TextBuffer, in declaration: LoweredFunction, expression: usize, depth: usize
 ): void {
+  appendFrameReadEnds(inout output, declaration, expression, depth);
   const holds = yieldFrameHolds(declaration, expression);
   let remaining = holds.length;
   while (remaining > 0) {
@@ -14763,15 +15091,24 @@ function appendYieldFrameArmStart(
   output.append(`_${armStatement.name}: {\n`);
   appendIndent(inout output, depth + 1);
   appendAsyncFrameBindingName(inout output, declaration, armStatement.labels[0]);
-  output.append(` = _z_stage1_match_${index}`);
+  output.append(" = ");
+  if (armStatement.holdsBinding) {
+    match (in armStatement.type) {
+      some(type) => output.append(`Z_${type.name}_retain(`);
+      none => throw "native async frame lost a match payload type";
+    }
+  }
+  output.append(`_z_stage1_match_${index}`);
   if (!matchStatement.matchConsumesSubject || labelsContain(matchStatement.labels, "view-subject")) {
     output.append("->payload.");
   } else output.append(".payload.");
-  output.append(`${cPayloadMember(armStatement.name)};\n`);
+  output.append(cPayloadMember(armStatement.name));
+  output.append(armStatement.holdsBinding ? ");\n" : ";\n");
   if (yieldFrameArmOwnsPayload(program, declaration, arm)) {
     appendIndent(inout output, depth + 1);
     output.append(`_z_stage1_live_${armStatement.labels[0]} = true;\n`);
   }
+  try appendReadMark(inout output, declaration, arm, depth + 1);
 }
 
 // The statements of a suspending arm with an object pattern. The pattern's
@@ -15441,6 +15778,14 @@ function appendFrameCollectionLoop(
     output.append(`${position}_binding = `);
     try appendCollectionLoopElement(inout output, declaration, index, position);
     output.append(";\n");
+    match (heldItemCleanup(statement, index)) {
+      some(held) => {
+        appendIndent(inout output, depth + 1);
+        output.append(`${held.name} = Z_${held.type.name}_retain(${position}_binding); ${held.guard} = true;\n`);
+      }
+      none => {}
+    }
+    try appendReadMark(inout output, declaration, index, depth + 1);
   } else try appendCollectionLoopBindings(inout output, declaration, index, position, depth + 1);
   try appendYieldFrameStatement(inout output, program, scoped, statement.children[0], depth + 1);
   appendYieldFrameCleanups(inout output, program, scoped, statement.cleanups, depth + 1);
@@ -15528,6 +15873,10 @@ function appendGeneratorYield(
   appendGeneratorStep(inout output, shape, variant, yieldedValue);
   output.append(";\n");
   appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
+  for (const read of declaration.statements[index].storeEndsReads) {
+    appendIndent(inout output, depth);
+    output.append(`z_read_end(&${read});\n`);
+  }
   appendIndent(inout output, depth);
   output.append(`frame->state = ${index + 1};\n`);
   appendIndent(inout output, depth);
@@ -15661,7 +16010,10 @@ function appendGeneratorHelpers(
       if (statement.liveFlag.byteLength > 0) output.append(`  bool ${statement.liveFlag};\n`);
     }
     try appendFrameCollectionLoopFields(inout output, program, source);
+    const kept = frameKeeps(source);
+    try appendFrameKeptFields(inout output, kept);
     output.append(`} ${name};\n`);
+    appendFrameKeptMacros(inout output, kept, true);
     for (const parameter of source.parameters) {
       output.append("#define _z_stage1_frame_binding_");
       appendCBindingName(inout output, parameter.name);
@@ -15699,7 +16051,9 @@ function appendGeneratorHelpers(
         none => {}
       }
     }
+    appendFrameKeptCleanups(inout output, kept, true);
     appendYieldFrameCleanups(inout output, program, declaration, cleanup, 1);
+    appendFrameKeptCleanups(inout output, kept, false);
     output.append(`}\nstatic Z_${step} ${name}_advance(void *context) {\n  ${name} *frame = (${name} *)context;\n  switch (frame->state) {\n    case 0: break;\n`);
     let resume: usize = 0;
     while (resume < declaration.statements.length) {
@@ -15760,6 +16114,7 @@ function appendGeneratorHelpers(
       if (statement.liveFlag.byteLength > 0) output.append(`#undef ${statement.liveFlag}\n`);
     }
     appendYieldFramePayloadMacros(inout output, payloads, false);
+    appendFrameKeptMacros(inout output, kept, false);
     output.append("\n");
   }
 }
@@ -16001,6 +16356,8 @@ function appendYieldFrameHelpers(
       if (receiverGuard.byteLength > 0) output.append(`  bool ${receiverGuard};\n`);
     }
     try appendFrameCollectionLoopFields(inout output, program, declaration);
+    const kept = frameKeeps(source);
+    try appendFrameKeptFields(inout output, kept);
     if (ownsChildren) output.append("  bool cancel_children;\n  bool unwinding;\n");
     if (yieldFrameLeavesScopes(source)) output.append("  uint32_t scope_leave;\n");
     for (const handleName of scopeHandleNames) {
@@ -16083,6 +16440,12 @@ function appendYieldFrameHelpers(
       }
     }
     // What the frame keeps for the calls and tasks it starts.
+    for (const waiting of source.expressions) {
+      if (!callWaits(waiting.kind)) continue;
+      for (const read of waiting.lentReads) {
+        output.append(`  z_read_mark ${read};\n`);
+      }
+    }
     for (const expression of source.expressions) {
       for (const taken of expression.frameHolds) {
         const heldName = heldPlaceName(taken);
@@ -16137,6 +16500,7 @@ function appendYieldFrameHelpers(
       }
     }
     output.append(`} ${name};\n`);
+    appendFrameKeptMacros(inout output, kept, true);
     for (const loop of streamLoops) {
       if (firstStreamLoopNamed(declaration, streamLoops, loop)) {
         output.append("#define _z_stage1_frame_binding_");
@@ -16253,7 +16617,14 @@ function appendYieldFrameHelpers(
       }
       borrowCleanup = borrowCleanup + 1;
     }
+    let waiting: usize = 0;
+    while (waiting < source.expressions.length) {
+      if (callWaits(source.expressions[waiting].kind)) appendFrameReadEnds(inout output, source, waiting, 1);
+      waiting = waiting + 1;
+    }
+    appendFrameKeptCleanups(inout output, kept, true);
     appendYieldFrameCleanups(inout output, program, declaration, cleanup, 1);
+    appendFrameKeptCleanups(inout output, kept, false);
     if (classReceiver) {
       output.append(`  if (frame->_z_receiver != NULL) { Z_${receiverTypeName}_release(frame->_z_receiver); frame->_z_receiver = NULL; }\n`);
     } else if (receiverGuard.byteLength > 0) {
@@ -16496,6 +16867,7 @@ function appendYieldFrameHelpers(
       hoistedUndef = hoistedUndef + 1;
     }
     appendYieldFramePayloadMacros(inout output, payloads, false);
+    appendFrameKeptMacros(inout output, kept, false);
     let borrowUndef: usize = 0;
     while (borrowUndef < borrowNames.length) {
       output.append(`#undef _z_stage1_frame_binding_${borrowNames[borrowUndef]}\n`);
@@ -35198,6 +35570,7 @@ function emitLoweredC(
     }
   }
   appendWeakRuntime(inout output);
+  appendReadMarkHelpers(inout output, program);
   try appendTypeDefinitions(inout output, program);
   if (program.objectiveCSubclasses.length > 0) {
     output.append(try emitNativeObjCSubclassInterfaces(program.objectiveCSubclasses));
