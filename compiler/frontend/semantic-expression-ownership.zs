@@ -254,6 +254,23 @@ export function requireOwnedClosureEnvironment(
 }
 
 // A closure that can run again gives away a value it captured.
+function capturedMoveError(in module: ParsedModule, in capture: String, line: usize, column: usize): ModuleResolveError {
+  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0203", module.path,
+    `cannot move captured value "${capture}" out of a closure that can run again`, line, column, capture.byteLength);
+}
+
+// It captured a reference, which plain use shares.
+export function sharedCaptureMoveError(
+  in module: ParsedModule,
+  in capture: String,
+  line: usize,
+  column: usize
+): ModuleResolveError {
+  let error = capturedMoveError(module, capture, line, column);
+  error.help = `use "${capture}" without move; the closure keeps its own reference`;
+  return error;
+}
+
 export function lentCaptureMoveError(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -263,8 +280,7 @@ export function lentCaptureMoveError(
   line: usize,
   column: usize
 ): ModuleResolveError {
-  let error = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0203", module.path,
-    `cannot move captured value "${capture}" out of a closure that can run again`, line, column, capture.byteLength);
+  let error = capturedMoveError(module, capture, line, column);
   let visiting = Array<String>();
   if (typeSupportsExplicitCopy(modules, moduleIndex, typeName, visiting)) {
     error.help = "copy it here, so each run has its own copy";
