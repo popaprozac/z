@@ -1614,6 +1614,35 @@ callee may use the argument:
 Function declarations and function types include the same capabilities. This
 keeps callbacks and ordinary functions substitutable.
 
+`inout` and `out` hand over the variable itself, so its type must be the
+parameter's own. A value that would convert for an ordinary parameter doesn't
+here, because the function may store any value of the parameter's type:
+
+```z
+function clear(out link: Foundation.NSURL | null): void { link = null; }
+
+let home: Foundation.NSURL = start;
+clear(out home);                       // rejected: home can't be null
+
+let link: Foundation.NSURL | null = start;
+if (link != null) {
+  open(link);
+  clear(out link);                     // accepted; link may be null from here on
+}
+```
+
+The same holds for a class and one that it extends, for a trait and a type that
+implements it, and for a function type that throws and one that doesn't. An
+`inout Slice<T>` still takes an array, since it borrows the array's elements and
+can't replace the array.
+
+`instanceof` proves what a variable holds, not what it is: inside
+`if (shape instanceof Square)`, `shape` can go to an `inout Shape` parameter, not
+to an `inout Square` one, and it's a plain `Shape` again after the call. A
+variable that a closure borrows after such a check can't be handed over that
+way, because the closure counts on what the check proved. A `move` closure takes
+its own copy.
+
 An inline dynamic Array may be borrowed by a synchronous call without a
 user-authored local:
 
@@ -4365,8 +4394,8 @@ for (const child of children) { total = total + child.measure(width); }
 - A trait value owns what it holds. It moves by default and cannot be copied
   with `copy`; dropping it runs the implementor's cleanup.
 - A stored implementor passed to an `in` parameter of the trait type is lent
-  without a box. An `inout` parameter of the trait type needs a binding of the
-  trait type, because the callee may store a different implementor.
+  without a box. An `inout` or `out` parameter of the trait type needs a binding
+  of the trait type, because the callee may store a different implementor.
 - Every non-static requirement without type parameters can be called. `inout
   this` needs a `let` binding, `move this` consumes the trait value, and a
   throwing requirement is called with `try` or `attempt`.

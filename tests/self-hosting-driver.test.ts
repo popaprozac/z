@@ -5124,6 +5124,56 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
   }
+  // `out` and `inout` take a variable of the parameter's own type, and a call
+  // that may store null, or another class, ends what a check had proved.
+  const outRefusal = resolve(directory, "out-exact-types.zs");
+  const found = "expected Foundation.NSURL, found Foundation.NSURL | null";
+  for (const [body, message] of [
+    ["let link: Foundation.NSURL = made(); clear(out link);",
+      "out parameter of type Foundation.NSURL | null needs a Foundation.NSURL | null binding, found Foundation.NSURL; the callee could store null"],
+    ["let text: Foundation.NSMutableString = Foundation.NSMutableString.string(); change(inout text);",
+      "inout parameter of type Foundation.NSString needs a Foundation.NSString binding, found Foundation.NSMutableString; the callee could store any Foundation.NSString"],
+    ["let work: () => void = calm; risk(inout work);",
+      "inout parameter of type () => void throws String needs a () => void throws String binding, found () => void; the callee could store any () => void throws String"],
+    ["let square: Square = Square({ size: 3 }); fresh(out square);",
+      "out parameter of trait type Shape needs a Shape binding, found Square; the callee could store a different implementor"],
+    ["let shape: Shape = Square({ size: 3 }); if (shape instanceof Square) grow(inout shape);",
+      'inout parameter of type Square needs a Square binding, found Shape; instanceof tells what "shape" holds, not what it is'],
+    ["let link = maybe(); if (link != null) { clear(out link); show(link); }", found],
+    ["let link = maybe(); if (link != null && drop(inout link)) show(link);", found],
+    ["let link = maybe(); if (link == null) return 1; if (early) clear(out link); show(link);", found],
+    ["let link = maybe(); if (link == null) return 1; for (const turn of [1, 2]) { show(link); clear(out link); }", found],
+    ["let link = maybe(); if (link == null) return 1; let turn = 0; while (turn < 2) { show(link); turn = turn + 1; if (early) { clear(out link); continue; } }", found],
+    ["let shape: Shape = Square({ size: 3 }); if (!(shape instanceof Square)) return 1; for (const turn of [1, 2]) { const size = shape.size; shape = Circle({ round: 9 }); }",
+      "type Shape has no field size"],
+    ["let link = maybe(); if (link != null) { const later = (): void => { show(link); }; clear(out link); later(); }",
+      'out parameter of type Foundation.NSURL | null could change "link", which a closure borrows as Foundation.NSURL; use a move closure'],
+  ] as const) {
+    writeFileSync(outRefusal, [
+      'import Foundation from "Foundation/Foundation.h";',
+      "trait Shape { function side(): i32; }",
+      "struct Square implements Shape { size: i32; function side(): i32 { return this.size; } }",
+      "struct Circle implements Shape { round: i32; function side(): i32 { return 0; } }",
+      "function clear(out link: Foundation.NSURL | null): void { link = null; }",
+      "function drop(inout link: Foundation.NSURL | null): boolean { link = null; return true; }",
+      "function change(inout text: Foundation.NSString): void { text = \"new\"; }",
+      "function calm(): void {}",
+      "function risk(inout work: () => void throws String): void {}",
+      "function fresh(out shape: Shape): void { shape = Circle({ round: 9 }); }",
+      "function grow(inout square: Square): void { square.size = square.size + 1; }",
+      'function made(): Foundation.NSURL { return Foundation.NSURL.fileURLWithPath("/a"); }',
+      "function maybe(): Foundation.NSURL | null { return made(); }",
+      "function show(in link: Foundation.NSURL): void {}",
+      `function use(early: boolean): i32 { ${body} return 0; }`,
+      "function main(): i32 { return use(true); }",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", outRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, body).toBe(1);
+    expect(refused.stderr, body).toContain(message);
+  }
   // What the bound does not give. A main-thread type is refused at the call
   // that chose it, with a note at the conversion.
   const boundedRefusal = resolve(directory, "trait-bounded-refusal.zs");
@@ -7152,6 +7202,11 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "find: book 4 no such page", "saved true", "save: book 6 bad options", "notes 2", "review: book 8 too short", "empty: book 1 a book needs pages",
         "empty: book 3 a book needs pages", "alive 0", "sum 3", "two: book 4 no such page", "strict 1",
         "verify: book 0 unchecked", "",
+      ].join("\n")],
+      // What `out` and `inout` accept, and a null check's end at a call.
+      ["tests/fixtures/native-out-exact-types.zs", [
+        "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
+        "square 3", "side -9", "items 7 2", "",
       ].join("\n")],
       // A subclass of a class that observes itself in its initializer: the
       // observation swaps in a runtime subclass of the Z class, which the
