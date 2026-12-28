@@ -1,0 +1,13 @@
+text 28
+both 2802 229 5
+format 5 35
+loop 28
+loop 29
+freed held
+freed a word that is long enough 4
+traits 29 28 28
+listed 28
+listed 30
+freed a word that is long enough 555
+thrown
+waited 28 28 28

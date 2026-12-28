@@ -7122,6 +7122,14 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
     "references 1 label", "shown 1 1", "name! name! made! name", "10 5", "10 4", "5 3 10", "one and owned text", "2",
     "now outside", "nested inside", "inside 1", "inside 2", "",
   ].join("\n"));
+  // A `try` as an argument: its value was passed on as it is, so C got a struct
+  // for its text, or for a trait value.
+  const tryArguments = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-try-arguments.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(tryArguments.status, 0, tryArguments.stderr);
+  assert.equal(tryArguments.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-try-arguments.txt"), "utf8"));
   // `lib.answer` is the header's, whatever the body names its own values.
   const namesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-local-names.zs")], {
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
