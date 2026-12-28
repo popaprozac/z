@@ -15272,6 +15272,27 @@ function inferExpressionNodeKind(
                 tree.nodes[calleeIndex].column
               );
             }
+            let givenOtherValue = children.length > 2;
+            if (children.length == 2) givenOtherValue = tree.nodes[children[1]].kind != ExpressionKind.objectExpression;
+            if (
+              givenOtherValue
+              && constructionKind == ModuleSymbolKind.structSymbol
+              && (signature.foreignKind.byteLength == 0 || signature.foreignKind == "record")
+              && !typeHasCustomConstructor(modules, moduleIndex, constructionType)
+            ) {
+              const built = sourceTypeDisplayName(modules, moduleIndex, constructionType);
+              let givenError = resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                `${built} construction requires one object literal`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
+              if (signature.fields.length > 0) {
+                givenError.help = `name the fields, as in ${built}({ ${signature.fields[0].name}: ... })`;
+              }
+              throw givenError;
+            }
             if (signature.foreignKind == "viewRecord") {
               throw resolutionError(
                 ModuleResolveErrorKind.typeMismatch,
