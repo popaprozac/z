@@ -342,7 +342,9 @@ export struct NativeForeignObjCMethodContract {
   direct: boolean;
   consumesSelf: boolean;
   variadic: boolean;
+  // With an `errorType`, the method takes an `NSError **` after `parameters`.
   returnType: String;
+  errorType: String = "";
   nativeReturnType: String;
   nativeResultType: String;
   required: boolean;
@@ -5601,6 +5603,16 @@ function relativeObjCTypeName(
     }
     none => {}
   }
+  if (stringStartsWith(typeName, "__z_objc:error:")) {
+    const target = typeName.copyBytes(15, typeName.byteLength);
+    return relativeObjCTypeName(declarations, target);
+  }
+  // Null until the method fills it.
+  if (stringStartsWith(typeName, "__z_objc:filled:")) {
+    const target = typeName.copyBytes(16, typeName.byteLength);
+    const relative = relativeObjCTypeName(declarations, target);
+    return `${relative} | null`;
+  }
   if (stringStartsWith(typeName, "__z_objc:nullable:")) {
     const target = typeName.copyBytes(18, typeName.byteLength);
     const relative = relativeObjCTypeName(declarations, target);
@@ -5726,11 +5738,14 @@ function anyThreadFunctionType(in typeName: String): String {
 }
 
 function objcMethodParameterCapability(
+  in declarations: RawForeignModuleDeclarations,
   in contracts: RawForeignContractSet,
   in method: RawForeignObjCMethod,
   in ownerType: String,
   parameterIndex: usize
 ): String {
+  const native = view declarations.objectiveCParameters[method.parameterStart + parameterIndex];
+  if (stringStartsWith(native.typeName, "__z_objc:filled:")) return "out";
   for (const contract of contracts.functions) {
     if (
       contract.name != `${ownerType}.${method.baseName}`
@@ -5773,6 +5788,7 @@ function selectorCallbackABI(
 function selectorCallbackObject(
   in declarations: RawForeignModuleDeclarations, in name: String
 ): boolean {
+  if (stringStartsWith(name, "__z_objc:filled:") || stringStartsWith(name, "__z_objc:error:")) return false;
   if (name == "id" || name == nativeObjCObjectTypeName || stringStartsWith(name, "__z_objc:")) return true;
   for (const object of declarations.objectiveCInterfaces) {
     if (name == object.exportName || name == object.typeName) return true;
@@ -5868,7 +5884,8 @@ function validateObjCMethodContract(
       continue;
     }
     const borrowed = parameter.capability == "in" && selectorCallbackObject(declarations, native.typeName);
-    if (parameter.capability != "value" && !borrowed) {
+    const filled = parameter.capability == "out" && stringStartsWith(native.typeName, "__z_objc:filled:");
+    if (parameter.capability != "value" && !borrowed && !filled) {
       throw `Objective-C parameter "${parameter.name}" cannot use ${parameter.capability} with native type "${native.nativeType}"`;
     }
   }
@@ -5965,11 +5982,18 @@ function normalizedObjCMethod(
 ): NativeForeignObjCMethodContract throws String {
   const selectorCallbacks = try normalizedSelectorCallbacks(declarations, method, ownerType, contracts, inout place);
   let parameters = Array<NativeForeignObjCParameterContract>();
+  let thrown = "";
   // Paired selector evidence is validated at the call, not erased into SEL.
   let representable = method.returnTypeName.byteLength > 0;
   let parameterIndex: usize = 0;
   while (parameterIndex < method.parameterCount) {
+    const raw = view declarations.objectiveCParameters[method.parameterStart + parameterIndex];
+    if (stringStartsWith(raw.typeName, "__z_objc:error:")) {
+      thrown = relativeObjCTypeName(declarations, raw.typeName);
+      break;
+    }
     const capability = objcMethodParameterCapability(
+      declarations,
       contracts,
       method,
       ownerType,
@@ -6015,6 +6039,11 @@ function normalizedObjCMethod(
     returnType = isNullableTypeName(returnType)
       ? `${ownerType} | null`
       : ownerType.copyBytes(0, ownerType.byteLength);
+  }
+  // `NO` and null are the failure, so neither is a result.
+  if (thrown.byteLength > 0) {
+    const result = nullableTargetType(returnType);
+    returnType = result.byteLength > 0 ? copy result : "void";
   }
   let asyncCallbackParameter = method.asyncCallbackParameter;
   let asyncResultParameter = method.asyncResultParameter;
@@ -6179,6 +6208,7 @@ function normalizedObjCMethod(
     consumesSelf: method.consumesSelf,
     variadic: method.variadic,
     returnType,
+    errorType: thrown,
     nativeReturnType: method.returnNativeType.copyBytes(
       0,
       method.returnNativeType.byteLength

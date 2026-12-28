@@ -14,6 +14,7 @@ import {
   iteratorStepMemberName,
   programsDeclareOverloads,
 } from "./semantic-overloads.zs";
+import { trimmedNativeSpelling } from "./foreign-contracts.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
@@ -607,6 +608,15 @@ export struct LoweredExpression {
   objectiveCAsyncCallbackParameter: Option<usize> = Option<usize>.none;
   objectiveCAsyncResultParameter: Option<usize> = Option<usize>.none;
   objectiveCAsyncErrorParameter: Option<usize> = Option<usize>.none;
+  // A message that reports its error through a last `NSError **`: the enum it
+  // makes, and whether a success holds the object the method returned.
+  objectiveCErrorResult: String = "";
+  objectiveCErrorValue: boolean = false;
+  // For each argument, the native type of the object the method fills, or "".
+  // Empty when it fills none.
+  objectiveCFilledTypes: Array<String> = Array<String>();
+  // The native type of what such a message returns, or "" for void.
+  objectiveCSentType: String = "";
   // A call whose result is `view T`: a pointer to the borrowed value.
   resultView: boolean = false;
   // C emission of a general async frame: this node reads the frame temporary
@@ -10931,7 +10941,47 @@ function lowerObjectiveCMessageCall(
     output[lowered].objectiveCHandoffParameterTypes = copy call.objectiveCParameterNativeTypes;
     output[lowered].objectiveCHandoffParameterObjects = copy call.objectiveCHandoffParameterObjects;
   }
+  if (resolutionIndex < evidence.callResolutions.length) {
+    const call = view evidence.callResolutions[resolutionIndex];
+    let filled = Array<String>();
+    let fills = false;
+    let parameter: usize = 0;
+    while (parameter < parameterModes.length) {
+      if (parameterModes[parameter] == "out" && parameter < parameterNativeTypes.length) {
+        filled.push(filledObjectType(parameterNativeTypes[parameter]));
+        fills = true;
+      } else {
+        filled.push("");
+      }
+      parameter = parameter + 1;
+    }
+    const reports = call.errorType.byteLength > 0 && !call.asynchronous;
+    if (reports) {
+      const resultName = `Result<${call.returnType}, ${call.errorType}>`;
+      const resultType = try lowerModuleTypeName(program, importedTypes, resultName);
+      output[lowered].objectiveCErrorResult = copy resultType.name;
+      output[lowered].objectiveCErrorValue = call.returnType != "void";
+    }
+    if (reports || fills) {
+      if (fills) output[lowered].objectiveCFilledTypes = move filled;
+      const returned = try lowerModuleTypeName(program, importedTypes, call.returnType);
+      if (returned.kind == LoweredTypeKind.foreignObjCType) output[lowered].objectiveCSentType = "id";
+      else if (call.objectiveCNativeReturnType != "void") {
+        output[lowered].objectiveCSentType = copy call.objectiveCNativeReturnType;
+      }
+    }
+  }
   return lowered;
+}
+
+// What a pointer to an object points at: `NSURL *__autoreleasing` in
+// `NSURL *__autoreleasing *`.
+function filledObjectType(in nativeType: String): String {
+  let end = nativeType.byteLength;
+  while (end > 0 && nativeType.byteAt(end - 1) != 42) {
+    end = end - 1;
+  }
+  return end == 0 ? "" : trimmedNativeSpelling(nativeType, 0, end - 1);
 }
 
 function resolvedGenericMethodSuffix(
@@ -21406,184 +21456,7 @@ function lowerExpressionNode(
       && tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
       && tree.nodes[calleeInput].children.length == 1
     ) {
-      let children = Array<usize>();
-      let labels = Array<String>();
-      if (callKind == "staticMethod") {
-        const receiverNativeType = resolvedObjectiveCReceiverNativeType(
-          evidence,
-          tree,
-          index
-        );
-        if (receiverNativeType.byteLength == 0) {
-          throw "native Objective-C lowering lost its class receiver";
-        }
-        children.push(pushExpression(
-          inout output,
-          LoweredExpressionKind.foreignValue,
-          receiverNativeType,
-          Array<usize>(),
-          Array<String>("class")
-        ));
-        labels.push("class");
-      } else {
-        const receiverInput = tree.nodes[calleeInput].children[0];
-        const receiver = try lowerExpression(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          receiverInput,
-          inout output
-        );
-        children.push(receiver);
-        labels.push("instance");
-      }
-      const parameterModes = resolvedCallParameterModes(
-        program,
-        evidence,
-        tree,
-        index
-      );
-      const parameterTypes = resolvedCallParameterTypes(
-        program,
-        evidence,
-        tree,
-        index
-      );
-      const parameterNativeTypes = resolvedObjectiveCParameterNativeTypes(
-        evidence,
-        tree,
-        index
-      );
-      let argument: usize = 1;
-      while (argument < tree.nodes[index].children.length) {
-        const argumentInput = tree.nodes[index].children[argument];
-        let value: usize = 0;
-        if (parameterTypes.length >= argument) {
-          value = try lowerExpressionExpected(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            argumentInput,
-            parameterTypes[argument - 1],
-            inout output
-          );
-        } else {
-          value = try lowerExpression(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            argumentInput,
-            inout output
-          );
-        }
-        if (
-          parameterTypes.length >= argument
-          && parameterNativeTypes.length >= argument
-          && nativeTypeIsObjectiveCBlock(
-            parameterNativeTypes[argument - 1]
-          )
-          && tree.nodes[argumentInput].kind != ExpressionKind.nullExpression
-        ) {
-          const parameterType = try lowerModuleTypeName(
-            program,
-            importedTypes,
-            parameterTypes[argument - 1]
-          );
-          if (parameterType.kind != LoweredTypeKind.functionType) {
-            throw "native Objective-C block lowering lost its callable type";
-          }
-          output[value].objectiveCBlockNativeType =
-            parameterNativeTypes[argument - 1].copyBytes(
-              0,
-              parameterNativeTypes[argument - 1].byteLength
-            );
-          output[value].objectiveCBlockMethod = resolvedObjectiveCMethodName(evidence, tree, index);
-          output[value].objectiveCBlockThread = blockThread(evidence, tree, argumentInput);
-        }
-        if (
-          parameterModes.length >= argument
-          && parameterModes[argument - 1] == "value"
-        ) {
-          if (parameterTypes.length >= argument) {
-            value = try wrapOwnedStorage(
-              program,
-              importedTypes,
-              tree,
-              argumentInput,
-              parameterTypes[argument - 1],
-              value,
-              inout output
-            );
-          } else {
-            value = wrapImplicitOwnedTransfer(
-              tree,
-              argumentInput,
-              value,
-              inout output
-            );
-          }
-        }
-        if (
-          parameterModes.length >= argument
-          && (
-            parameterModes[argument - 1] == "inout"
-            || parameterModes[argument - 1] == "out"
-          )
-        ) markMutableStorage(inout output, value);
-        if (
-          parameterTypes.length >= argument
-          && parameterTypes[argument - 1] == "cstring"
-        ) {
-          let requiresProjection = output[value].kind
-            == LoweredExpressionKind.stringValue
-            || tree.nodes[argumentInput].kind
-              == ExpressionKind.stringExpression
-            || tree.nodes[argumentInput].kind
-              == ExpressionKind.templateExpression;
-          match (evidenceResolvedExpressionTypeName(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            argumentInput
-          )) {
-            some(argumentType) => {
-              if (argumentType == "String") requiresProjection = true;
-            }
-            none => {}
-          }
-          if (requiresProjection) {
-            let projectionChildren = Array<usize>();
-            projectionChildren.push(value);
-            value = pushExpression(
-              inout output,
-              LoweredExpressionKind.cstringProjection,
-              "cstring",
-              projectionChildren,
-              Array<String>()
-            );
-          }
-        }
-        value = wrapObjCSelectorTarget(evidence, tree, argumentInput, value, inout output);
-        children.push(value);
-        labels.push(parameterModes.length >= argument
-          ? parameterModes[argument - 1].copyBytes(
-            0,
-            parameterModes[argument - 1].byteLength
-          )
-          : "value");
-        argument = argument + 1;
-      }
-      return pushExpression(
-        inout output,
-        LoweredExpressionKind.objectiveCMessageCall,
-        objectiveCSelector,
-        children,
-        labels
-      );
+      return try lowerObjectiveCMessageCall(program, importedTypes, evidence, tree, index, inout output);
     }
     let inferredNominalMethod = false;
     if (

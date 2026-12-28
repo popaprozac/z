@@ -320,7 +320,8 @@ function objcMethodSignature(
     namespace,
     method.returnType
   );
-  let errorType = "";
+  let errorType = method.errorType.byteLength > 0
+    ? localObjCTypeName(contracts, indices, namespace, method.errorType) : "";
   match (method.asyncCallbackParameter) {
     some(callbackIndex) => {
       if (callbackIndex < method.parameters.length) {

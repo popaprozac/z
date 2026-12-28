@@ -174,6 +174,38 @@ function objcSelectorLabelAt(in selector: String, target: usize): String {
   return "";
 }
 
+// Whether an Objective-C method takes an `NSError **` after its parameters,
+// which Z reads as `throws`.
+export function reportsObjCError(in method: ModuleMethodSignature): boolean {
+  return method.objectiveCSelector.byteLength > 0 && method.signature.errorType.byteLength > 0
+    && !method.signature.asynchronous;
+}
+
+// Whether another method of the class takes the same arguments and also reports
+// its error, as `arrayWithContentsOfURL:error:` does beside
+// `arrayWithContentsOfURL:`. Without the error parameter the two are called
+// alike, and Apple's headers replace the silent one with the other.
+function hasReportingTwin(in methods: Array<ModuleMethodSignature>, target: usize): boolean {
+  const silent = view methods[target];
+  if (silent.objectiveCSelector.byteLength == 0 || reportsObjCError(silent)) return false;
+  for (const method of methods) {
+    if (method.name == silent.name && method.staticMethod == silent.staticMethod && reportsObjCError(method)
+      && method.signature.parameterTypes.length == silent.signature.parameterTypes.length
+      && stringStartsWith(method.objectiveCSelector, silent.objectiveCSelector)) return true;
+  }
+  return false;
+}
+
+// Whether an Objective-C method writes an error or an object through a
+// pointer. Z calls these, but can't yet be the one that writes.
+export function fillsObjCObjects(in method: ModuleMethodSignature): boolean {
+  if (method.objectiveCSelector.byteLength == 0) return false;
+  for (const mode of method.signature.parameterModes) {
+    if (mode == "out") return true;
+  }
+  return reportsObjCError(method);
+}
+
 export function objcMethodLabelsMatch(
   in method: ModuleMethodSignature,
   in labels: Array<String>
@@ -1043,6 +1075,9 @@ export function methodCallShapeWithOptional(
           }
           let matched = Option<NativeMethodCallShape>.none;
           let matchCount: usize = 0;
+          // Methods whose native signature has exactly these arguments.
+          let plainCount: usize = 0;
+          let plain: usize = 0;
           let methodIndex: usize = 0;
           for (const method of typeSignature.methods) {
             const candidate = methodIndex;
@@ -1061,10 +1096,20 @@ export function methodCallShapeWithOptional(
               method.cppOverloaded
               && method.signature.parameterTypes.length != argumentCount
             ) continue;
+            if (hasReportingTwin(typeSignature.methods, candidate)) continue;
             matched = Option.some(methodShapeAt(modules, moduleIndex, location, typeSignature, candidate, ownerArguments));
             matchCount = matchCount + 1;
+            if (!reportsObjCError(method)) {
+              plain = candidate;
+              plainCount = plainCount + 1;
+            }
           }
           if (matchCount == 1) return matched;
+          // `writeToFile(path, true)` means `writeToFile:atomically:`. Labels
+          // reach `writeToFile:options:error:`.
+          if (matchCount > 1 && plainCount == 1) {
+            return Option.some(methodShapeAt(modules, moduleIndex, location, typeSignature, plain, ownerArguments));
+          }
           if (
             matchCount == 0
             && typeSignature.foreignObjCSuperName.byteLength > 0

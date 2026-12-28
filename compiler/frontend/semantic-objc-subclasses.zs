@@ -13,7 +13,7 @@ import {
   ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, objectiveCClassExtends, objectiveCSuperclass, rebaseTypeName,
   sourceTypeDisplayName, transparentTypeName, typeIsZTrait, typeSymbolLocation, weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
-import { objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
+import { fillsObjCObjects, objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
 import {
   NativeSuperclassCallSite, inspectNativeSubclassBodies, nativeInitializerSelector,
 } from "./semantic-objc-subclass-bodies.zs";
@@ -327,6 +327,9 @@ function validateOverrideContract(
       "variadic and block-receiving native overrides are not supported in the first tier",
       method.line, method.column);
   }
+  if (fillsObjCObjects(native)) throw subclassError(module,
+    `Objective-C selector "${native.objectiveCSelector}" gives its error or an object through a pointer, which an override can't do yet`,
+    method.line, method.column);
   let blockResult = false;
   match (nativeFunctionSignature(native.objectiveCNativeResultType)) { some(_) => blockResult = true; none => {} }
   if (blockResult || nativeObjCObjectType(modules, moduleIndex, native.objectiveCNativeResultType)) {
@@ -451,6 +454,9 @@ function validateSuperclassCallContract(
     "consuming superclass calls require a later ownership tier", call.line, call.column);
   if (method.signature.asynchronous || method.objectiveCVariadic) throw subclassError(module,
     "superclass calls must use a synchronous, non-variadic native ABI", call.line, call.column);
+  if (fillsObjCObjects(method)) throw subclassError(module,
+    `superclass calls to "${method.objectiveCSelector}", which gives its error or an object through a pointer, aren't supported yet`,
+    call.line, call.column);
   if (method.signature.returnType.byteLength == 0) throw subclassError(module,
     "unsupported superclass return ABI", call.line, call.column);
   for (const parameter of method.signature.parameterTypes) {

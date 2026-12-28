@@ -38,6 +38,7 @@ import {
 } from "./semantic-names.zs";
 import { nativeInitializerSelector, optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
 import {
+  fillsObjCObjects,
   methodCallShapeWithOptional,
   namedMethodShapes,
   overloadedMethodShapes,
@@ -322,6 +323,7 @@ import {
   nullableTargetType,
   qualifiedTypeBase,
   qualifiedTypeMember,
+  stringEndsWith,
   stringStartsWith,
   fixedArrayShape,
 } from "./semantic-type-shapes.zs";
@@ -2545,6 +2547,12 @@ function isStandardImport(in module: ParsedModule, in root: String): boolean {
     }
   }
   return false;
+}
+
+// Whether `null` is an answer to an Objective-C parameter that is a pointer to
+// an object: `NSURL * _Nullable __autoreleasing * _Nullable`.
+function nativePointerMayBeNull(in nativeType: String): boolean {
+  return stringEndsWith(nativeType, "_Nullable") || stringEndsWith(nativeType, "_Null_unspecified");
 }
 
 // Whether an Objective-C parameter's native spelling is a block whose own
@@ -5225,6 +5233,9 @@ function appendObjCProtocolAdapterPlan(
             );
             continue;
           }
+          if (fillsObjCObjects(requirement)) throw objcCodedError(module, tree, ownerNode, code,
+            `Objective-C protocol method "${requirement.objectiveCSelector}" gives its error or an object through a pointer, which a Z method can't do yet`
+          );
           let nativeParameterTypes = Array<String>();
           for (const nativeType of requirement.objectiveCParameterNativeTypes) {
             nativeParameterTypes.push(nativeType.copyBytes(
@@ -18405,6 +18416,13 @@ function inferExpressionNodeKind(
                   tree.nodes[argumentNodes[blockParameter]].kind == ExpressionKind.nullExpression
                   && nativeTypeIsNullableObjCBlock(method.objectiveCParameterNativeTypes[blockParameter])
                 ) callableSignature.parameterTypes[blockParameter] = `${nativeObjCObjectTypeName} | null`;
+                // A pointer the method fills an object through takes it too,
+                // and then the method has nowhere to write.
+                if (
+                  tree.nodes[argumentNodes[blockParameter]].kind == ExpressionKind.nullExpression
+                  && callableSignature.parameterModes[blockParameter] == "out"
+                  && nativePointerMayBeNull(method.objectiveCParameterNativeTypes[blockParameter])
+                ) callableSignature.parameterModes[blockParameter] = "value";
                 blockParameter = blockParameter + 1;
               }
             }

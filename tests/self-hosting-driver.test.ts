@@ -7143,6 +7143,16 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // An override of a selector declared only in a deprecated NSObject
       // category builds under -Werror.
       ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
+      // `NSError **` as `throws`, for each kind of result, and the objects that
+      // methods fill through other pointers. Nothing stays alive.
+      ["tests/fixtures/native-objc-errors.zs", [
+        "opened 2", "open: book 4 no such page", "page 2", "page: book 12 no such page", "closed", "close: book 9 stuck",
+        "burn: z.objc 0 burn: failed without giving an error", "took", "filled 7", "note taken", "take: book 5 too thin",
+        "peek 1 0", "peeked 8", "peek 1", "nothing there", "last 3", "open false true", "open false false", "count 3 true",
+        "find: book 4 no such page", "saved true", "save: book 6 bad options", "notes 2", "review: book 8 too short", "empty: book 1 a book needs pages",
+        "empty: book 3 a book needs pages", "alive 0", "sum 3", "two: book 4 no such page", "strict 1",
+        "verify: book 0 unchecked", "",
+      ].join("\n")],
       // A subclass of a class that observes itself in its initializer: the
       // observation swaps in a runtime subclass of the Z class, which the
       // generated initializer took for a foreign object and aborted.
@@ -7274,6 +7284,41 @@ async function main(): i32 {
       });
       assert.equal(refused.status, 1, `${body}: ${refused.stderr}`);
       assert.ok(refused.stderr.includes(message), `${body}: ${refused.stderr}`);
+    }
+    // Z calls methods that give an error or an object through a pointer, but
+    // can't be the one that gives it yet.
+    const errors = resolve(directory, "objc-errors");
+    mkdirSync(errors);
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-objc-errors.h"), resolve(errors, "native-objc-errors.h"));
+    const strict = (member: string) => `@thread(main)
+class Strict extends library.Reader {
+  constructor() { super.init(); }
+  ${member}
+}`;
+    for (const [declarations, body, message] of [
+      ["", "book.open(1);", "throwing call requires `attempt` or `try`"],
+      ["", "book.last(null);", '"library.Book.last" requires out <mutable binding> for parameter 1'],
+      [strict('override function check(value: i32): void as "check:error:" {}'), "",
+        'Objective-C selector "check:error:" gives its error or an object through a pointer, which an override can\'t do yet'],
+      [strict('override function run(): i32 as "run" { super.verify(1); return 1; }'), "",
+        'superclass calls to "verify:error:", which gives its error or an object through a pointer, aren\'t supported yet'],
+      ["class Own implements library.Checker { function check(value: i32): boolean { return true; } }",
+        "const own = new Own({});\n  const adapter = objc.adapt<library.Checker>(own);",
+        'Objective-C protocol method "check:error:" gives its error or an object through a pointer, which a Z method can\'t do yet'],
+    ] as const) {
+      writeFileSync(resolve(errors, "main.zs"), `import objc from "std/objc";
+import library from "./native-objc-errors.h";
+${declarations}
+function use(in book: library.Book): void {
+  ${body}
+}
+function main(): i32 { return 0; }
+`);
+      const refused = spawnSync(driver, ["check", resolve(errors, "main.zs")], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, `${declarations}${body}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(message), `${declarations}${body}: ${refused.stderr}`);
     }
     // A class's own `thread` line: only `share`, and not on a main-only class.
     const blockContract = readFileSync(resolve(blockThreads, "native-objc-block-threads.h.zd"), "utf8");
@@ -10178,6 +10223,16 @@ test("builds and caches a foreign-header project through the standalone native d
   assert.equal(foreignExecution.status, 42, foreignExecution.stderr);
 }, 300_000);
 
+// The TypeScript reader takes these for the first class they name: a pointer that
+// a method fills, any other pointer to an object, a block that Z has no type
+// for, and one that a comma in `NSDictionary<K, V>` cuts in two.
+const notItsClass = new RegExp([
+  "__z_objc:(?:error|filled):",
+  "__(?:unsafe_unretained|strong) \\*(?: _Nullable| _Nonnull)?0{16}",
+  "\\([*^].*\\)0{16}",
+  "\\([*^].*<[^<>()]*,[^<>()]*>.*\\)[0-9a-f]{16}\\(argument1: ",
+].join("|"));
+
 // Checks that the compiler reads each header as the TypeScript reader does, and
 // returns the path of the module in `project` that imports them.
 function assertReadersAgree(driver: string, project: string, headers: readonly string[]): string {
@@ -10206,7 +10261,8 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
     const actual = read.get(declaration.moduleName);
     if (actual === expected) continue;
     const lines = (actual ?? "").split("\n");
-    const line = expected.split("\n").findIndex((text, index) => text !== lines[index]);
+    const line = expected.split("\n").findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? ""));
+    if (line < 0 && lines.length === expected.split("\n").length) continue;
     assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
   }
   assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);

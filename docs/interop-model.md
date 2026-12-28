@@ -1005,6 +1005,48 @@ errors, conditional C ownership transfer, instance block contracts,
 ownership-bearing callback values, and native cancellation hooks still require
 richer metadata.
 
+### Objective-C errors and filled objects
+
+Cocoa methods report failure through a last `NSError **` parameter, and return
+`NO` or `nil`. Natively, Z reads such a method as one that throws, with no
+`.zd` entry. The error parameter is gone, `BOOL` becomes `void`, and an object
+that may be null becomes one that isn't:
+
+```z
+// + (nullable instancetype)stringWithContentsOfFile:encoding:error:
+function load(in path: Foundation.NSString): Foundation.NSString throws Foundation.NSError {
+  return try Foundation.NSString.stringWithContentsOfFile(path, encoding: 4);
+}
+```
+
+The result alone decides whether the method failed, as Cocoa's rule says: a
+method may write an error and still succeed. A method that fails without giving
+an error throws an `NSError` of domain `z.objc` that names the method.
+
+A method keeps its own result, and gives its error through an `out` argument,
+when its result can't mean failure, such as an `NSInteger`, or when the header
+marks it `NS_SWIFT_NOTHROW`. Any other pointer that a method fills with an
+object is an `out` argument too. It takes a variable whose type allows null, or
+the literal `null` where the header says that the pointer may be null. A method
+that takes a C array of objects, or a pointer marked `__strong`, isn't available:
+
+```z
+let trashed: Foundation.NSURL | null = null;
+try files.trashItemAtURL(url, resultingItemURL: out trashed);
+try files.trashItemAtURL(other, resultingItemURL: null);
+```
+
+Two rules choose between methods that are called alike once the error is gone:
+
+- A method that differs from another only by its error parameter replaces it, so
+  `arrayWithContentsOfURL(url)` means `arrayWithContentsOfURL:error:`.
+- A call without labels means the method whose selector has exactly those
+  arguments. `data.writeToFile(path, true)` is `writeToFile:atomically:`, and
+  `try data.writeToFile(path, options: 1)` is `writeToFile:options:error:`.
+
+Z can call these methods, but a Z class can't override or implement one yet, nor
+call its superclass's. Stage 0 has none of this.
+
 ## COM objects
 
 The native compiler reads a COM interface from its C header alone, with no

@@ -352,6 +352,17 @@ struct ObjCOwner {
   className: String;
 }
 
+// Whether a method reports failure the way Cocoa does: an `NSError **` last,
+// and `NO` or null when it fails. `NS_SWIFT_NOTHROW` says that a method with
+// this shape doesn't.
+function reportsError(
+  in header: CHeader, index: usize, in returned: ObjCType, in last: ObjCType
+): boolean {
+  if (!last.filled || last.name != `${header.moduleName}.NSError`) return false;
+  if (hasChild(header.nodes, index, "SwiftErrorAttr")) return false;
+  return returned.name == "boolean" || (returned.object && returned.name.startsWith("__z_objc:nullable:"));
+}
+
 function appendMethod(
   inout output: TextBuffer,
   inout header: CHeader,
@@ -412,7 +423,14 @@ function appendMethod(
     } else {
       appendText(inout output, type_.native);
     }
-    appendText(inout output, type_.name);
+    if (type_.filled) {
+      const failure = at + 1 == parameters.length && reportsError(header, index, returned, type_);
+      const kind = failure ? "error" : "filled";
+      const filled = `__z_objc:${kind}:${type_.name}`;
+      appendText(inout output, filled);
+    } else {
+      appendText(inout output, type_.name);
+    }
     appendFlag(inout output, declared && hasChild(header.nodes, parameter, "NSConsumedAttr"));
     appendNames(inout output, protocols);
     output.append("\n");
