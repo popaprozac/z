@@ -4325,6 +4325,43 @@ function intrinsicViewOptionPayloadName(in name: String): Option<String> {
   return Option.some(name.copyBytes(prefix.byteLength, name.byteLength));
 }
 
+// The value written in an enum case, `Shape.ready(value)`, built as the type
+// the case holds. The caller takes ownership of it.
+function lowerCasePayload(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in payloadTypeName: String,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (tree.nodes[input].kind == ExpressionKind.objectExpression) {
+    // `Shape.ready({ status: 200 })`: the literal is the payload struct's own
+    // construction, spelled without its name.
+    const construction = constructionOfLiteral(tree, input, payloadTypeName);
+    return try lowerExpression(program, importedTypes, evidence, construction, construction.root, inout output);
+  }
+  if (stringStartsWith(payloadTypeName, "view ")) {
+    return try lowerExpression(program, importedTypes, evidence, tree, input, inout output);
+  }
+  return try lowerExpressionExpected(program, importedTypes, evidence, tree, input, payloadTypeName, inout output);
+}
+
+// The type of what `Option.some`, `Result.success`, or `Result.failure` holds.
+function intrinsicVariantPayloadTypeName(in name: String, in variant: String): Option<String> {
+  match (genericTypeShape(name)) {
+    some(generic) => {
+      if (generic.base == "Result" && generic.arguments.length == 2) {
+        if (variant == "success") return Option.some(copy generic.arguments[0]);
+        return Option.some(copy generic.arguments[1]);
+      }
+    }
+    none => {}
+  }
+  return optionPayloadTypeName(name);
+}
+
 function optionPayloadTypeName(in name: String): Option<String> {
   match (genericTypeShape(name)) {
     some(generic) => {
@@ -13120,19 +13157,18 @@ function buildsBareOption(in tree: ExpressionTree, index: usize): boolean {
 }
 
 function contextualIntrinsicTypeName(
+  in program: Program,
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
   index: usize,
   in sourceName: String
 ): String {
-  if (sourceName != "Option") {
-    return sourceName.copyBytes(0, sourceName.byteLength);
-  }
+  if (sourceName != "Option" && sourceName != "Result") return resolvedLocalTypeAlias(program, sourceName);
   match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(name) => {
       match (genericTypeShape(name)) {
         some(generic) => {
-          if (generic.base == "Option") return name.copyBytes(
+          if (generic.base == sourceName) return name.copyBytes(
             0,
             name.byteLength
           );
@@ -20578,12 +20614,13 @@ function lowerExpressionNode(
       const enumName = typeExpressionName(tree, enumInput);
       if (enumName.byteLength > 0) {
         const intrinsicName = contextualIntrinsicTypeName(
+          program,
           evidence,
           tree,
           index,
           enumName
         );
-        const intrinsic = try intrinsicOptionDeclaration(
+        const intrinsic = try intrinsicEnumDeclaration(
           program,
           importedTypes,
           intrinsicName
@@ -20599,38 +20636,13 @@ function lowerExpressionNode(
                     }
                     const payloadInput = tree.nodes[index].children[1];
                     const payloadTypeName = match (
-                      optionPayloadTypeName(intrinsicName)
+                      intrinsicVariantPayloadTypeName(intrinsicName, variant.name)
                     ) {
                       some(name) => name;
-                      none => throw `native Option lowering lost the payload type for ${intrinsicName}`;
+                      none => throw `native lowering lost the payload type of ${intrinsicName}.${variant.name}`;
                     };
-                    let payload: usize = 0;
-                    if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
-                      // `Option<Options>.some({ label: "x" })`: as for a
-                      // declared enum, the literal is the payload struct's
-                      // own construction, spelled without its name.
-                      const construction = constructionOfLiteral(tree, payloadInput, payloadTypeName);
-                      payload = try lowerExpression(program, importedTypes, evidence, construction,
-                        construction.root, inout output);
-                    } else if (
-                      tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
-                      || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                        payloadInput, payloadTypeName)
-                    ) {
-                      // A closure literal or a function named by an identifier
-                      // is built from the payload's function type.
-                      payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
-                        payloadInput, payloadTypeName, inout output);
-                    } else {
-                      payload = try lowerExpression(
-                        program,
-                        importedTypes,
-                        evidence,
-                        tree,
-                        payloadInput,
-                        inout output
-                      );
-                    }
+                    let payload = try lowerCasePayload(program, importedTypes, evidence, tree,
+                      payloadInput, payloadTypeName, inout output);
                     payload = try wrapOwnedStorage(
                       program,
                       importedTypes,
@@ -20669,33 +20681,8 @@ function lowerExpressionNode(
                       throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                     }
                     const payloadInput = tree.nodes[index].children[1];
-                    let payload: usize = 0;
-                    if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
-                      // `Shape.ready({ status: 200 })`: the literal is the
-                      // payload struct's own construction, spelled without
-                      // its name.
-                      const construction = constructionOfLiteral(tree, payloadInput, payloadSource.name);
-                      payload = try lowerExpression(program, importedTypes, evidence, construction,
-                        construction.root, inout output);
-                    } else if (
-                      buildsBareOption(tree, payloadInput)
-                      // A closure literal is built from the payload's function type.
-                      || tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
-                      || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                        payloadInput, payloadSource.name)
-                    ) {
-                      payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
-                        payloadInput, payloadSource.name, inout output);
-                    } else {
-                      payload = try lowerExpression(
-                        program,
-                        importedTypes,
-                        evidence,
-                        tree,
-                        payloadInput,
-                        inout output
-                      );
-                    }
+                    let payload = try lowerCasePayload(program, importedTypes, evidence, tree,
+                      payloadInput, payloadSource.name, inout output);
                     // The payload takes the value as any owner does: owned
                     // storage moves in, and a shared reference (a class
                     // handle) is retained, since its binding stays usable.
@@ -20746,32 +20733,8 @@ function lowerExpressionNode(
                     throw `native enum payload construction for ${enumName}.${variant.name} requires one value`;
                   }
                   const payloadInput = tree.nodes[index].children[1];
-                  let payload: usize = 0;
-                  if (tree.nodes[payloadInput].kind == ExpressionKind.objectExpression) {
-                    // As for a local enum: the literal is the payload
-                    // struct's own construction, spelled without its name.
-                    const construction = constructionOfLiteral(tree, payloadInput, payloadType.name);
-                    payload = try lowerExpression(program, importedTypes, evidence, construction,
-                      construction.root, inout output);
-                  } else if (
-                    buildsBareOption(tree, payloadInput)
-                    // A closure literal is built from the payload's function type.
-                    || tree.nodes[payloadInput].kind == ExpressionKind.closureExpression
-                    || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                      payloadInput, payloadType.name)
-                  ) {
-                    payload = try lowerExpressionExpected(program, importedTypes, evidence, tree,
-                      payloadInput, payloadType.name, inout output);
-                  } else {
-                    payload = try lowerExpression(
-                      program,
-                      importedTypes,
-                      evidence,
-                      tree,
-                      payloadInput,
-                      inout output
-                    );
-                  }
+                  let payload = try lowerCasePayload(program, importedTypes, evidence, tree,
+                    payloadInput, payloadType.name, inout output);
                   payload = wrapOwnedStorageType(
                     program,
                     importedTypes,
@@ -23028,6 +22991,7 @@ function lowerExpressionNode(
     }
     if (tree.nodes[receiverInput].kind == ExpressionKind.identifierExpression) {
       const intrinsicName = contextualIntrinsicTypeName(
+        program,
         evidence,
         tree,
         index,
@@ -32559,7 +32523,7 @@ function appendEnumMatchPrelude(
           || tree.nodes[callee].children.length != 1) return;
         const receiver = tree.nodes[callee].children[0];
         const sourceName = typeExpressionName(tree, receiver);
-        const typeName = contextualIntrinsicTypeName(evidence, tree, current, sourceName);
+        const typeName = contextualIntrinsicTypeName(program, evidence, tree, current, sourceName);
         let declaration = try intrinsicEnumDeclaration(program, importedTypes, typeName);
         const hasIntrinsic = match (in declaration) { some(_) => true; none => false; };
         if (!hasIntrinsic) {
@@ -39905,14 +39869,27 @@ function collectIntrinsicEnums(
 }
 
 // Registers the Result enums collected from `first` on: a table already
-// holding the earlier ones passes where it stopped.
+// holding the earlier ones passes where it stopped. An instance holding a
+// Result, `Option<Result<T, E>>`, was collected before that Result was known
+// here, and after it in `enums`: ask again whether it owns what it holds.
 function appendIntrinsicEnumImportedTypes(
-  in enums: Array<LoweredEnum>,
+  in program: Program,
   first: usize,
+  inout enums: Array<LoweredEnum>,
   inout importedTypes: Array<LoweredImportedType>
 ): void {
   let index = first;
   while (index < enums.length) {
+    if (!enums[index].needsDeinit && !stringStartsWith(enums[index].name, "__z_NicheViewOption_")) {
+      let owns = false;
+      for (const variant of enums[index].variants) {
+        match (in variant.payload) {
+          some(payload) => if (moduleEnumPayloadNeedsCleanup(program, importedTypes, payload)) owns = true;
+          none => {}
+        }
+      }
+      if (owns) enums[index].needsDeinit = true;
+    }
     const declaration = view enums[index];
     index = index + 1;
     if (!stringStartsWith(declaration.name, "__z_Result_")) continue;
@@ -44036,7 +44013,7 @@ function appendLoweredProgramBody(
   // Result<T, E> lowers to a collision-safe intrinsic enum name. Preserve its
   // variants in the same lookup table as imported/source enums so a local
   // inferred as that emitted identity can still be matched with payloads.
-  appendIntrinsicEnumImportedTypes(enums, 0, inout importedTypes);
+  appendIntrinsicEnumImportedTypes(program, 0, inout enums, inout importedTypes);
   const registeredResultEnums = enums.length;
   for (const declaration of program.enums) {
     const emittedName = privateTypeNeedsMangle(
@@ -44395,7 +44372,7 @@ function appendLoweredProgramBody(
     // A Result only instances infer, such as Result<T, E> of a call at this
     // instance's T, is collected after the module's table was built; cleanup
     // planning needs it there to see that the Result owns its payload.
-    appendIntrinsicEnumImportedTypes(enums, registeredResultEnums, inout methodImportedTypes);
+    appendIntrinsicEnumImportedTypes(program, registeredResultEnums, inout enums, inout methodImportedTypes);
     for (const source of aggregate.constructors) {
       for (const parameter of source.parameters) {
         try collectProgramFunctionTypeName(
@@ -45183,7 +45160,7 @@ function appendDeferredGenericMethod(
       inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
     // The owner's table holds no Result enums: cleanup planning finds the
     // instance's, such as Result<T, E> at its T, only once they are added.
-    appendIntrinsicEnumImportedTypes(enums, 0, inout methodImportedTypes);
+    appendIntrinsicEnumImportedTypes(program, 0, inout enums, inout methodImportedTypes);
     try collectInstanceFunctionTypes(program, methodImportedTypes, method, evidence, inferredTypes, inout functionTypes);
     const ownerName = semanticMethodOwnerName(
       aggregate.name,
@@ -45289,7 +45266,7 @@ function appendDeferredGenericFunction(
     inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
   // The owner's table holds no Result enums: cleanup planning finds the
   // instance's, such as Result<T, E> at its T, only once they are added.
-  appendIntrinsicEnumImportedTypes(enums, 0, inout specializedTypes);
+  appendIntrinsicEnumImportedTypes(program, 0, inout enums, inout specializedTypes);
   try collectInstanceFunctionTypes(program, specializedTypes, declaration, evidence, inferredTypes, inout functionTypes);
   const suffix = try genericCallableSpecializationSuffix(
     program,

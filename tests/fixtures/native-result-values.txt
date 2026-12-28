@@ -1,0 +1,26 @@
+loaded
+failed: not loaded
+skipped
+8
+-1 is too low
+finished
+not finished
+failed: kept
+failed: nothing stored
+stored
+wrapped
+5
+nested
+inside 3
+named
+none
+one one
+node two
+freed two
+freed one
+node three
+no slot
+empty
+freed three
+later
+failed: never
