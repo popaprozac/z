@@ -4975,6 +4975,9 @@ or throws a typed `String` OS failure. Returned paths and text contents must be
 valid UTF-8; `readBytes` deliberately accepts arbitrary file bytes.
 Both reads go on until the file ends, whatever size the system reports, so a
 pipe or a file under Linux's `/proc` is read whole.
+A path is UTF-8 on every system. On Windows the native compiler gives it to
+the system as UTF-16, so a name outside the computer's own encoding, such as
+`größe` or `日本`, works there too.
 `fs.lock(path)` blocks the current OS thread until it owns an exclusive
 interprocess lock associated with that file. Its move-only `fs.Lock` result
 releases the operating-system lock deterministically on scope exit, including
@@ -5040,7 +5043,8 @@ it works by path, so don't use it there on a tree that an untrusted process can
 change: a directory swapped for a link at the right moment would be followed.
 
 `process.args()` returns an owned `Array<String>` containing
-the arguments after the executable name. `process.run(program, arguments)`
+the arguments after the executable name, as UTF-8 on every system and, on
+Windows, with `*` and `?` left as they are. `process.run(program, arguments)`
 borrows a stored fixed array or `Array<String>` as a non-escaping
 `Slice<String>`, launches the executable directly without a shell, inherits the
 parent standard streams, and returns its exit code. Failure to launch or wait is

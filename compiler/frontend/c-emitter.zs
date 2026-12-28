@@ -31824,10 +31824,57 @@ function programTestCount(in program: LoweredProgram): usize {
   return count;
 }
 
+// Whether a program names files or programs, or reads its arguments, which
+// Windows takes and gives as UTF-16. `fs.list` and its deletes convert their own.
+function programUsesWindowsText(in program: LoweredProgram): boolean {
+  return programUsesStandardCall(program, "fs.lock")
+    || programUsesStandardCall(program, "fs.readBytes")
+    || programUsesStandardCall(program, "fs.readText")
+    || programUsesStandardCall(program, "fs.writeText")
+    || programUsesStandardCall(program, "fs.writeBytes")
+    || programUsesStandardCall(program, "fs.replace")
+    || programUsesStandardCall(program, "fs.exists")
+    || programUsesStandardCall(program, "fs.isDirectory")
+    || programUsesStandardCall(program, "fs.createDirectories")
+    || programUsesStandardCall(program, "fs.realPath")
+    || programUsesStandardCall(program, "process.args")
+    || programUsesStandardCall(program, "process.run");
+}
+
 function appendSystemStandardRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
 ): void {
+  if (programUsesWindowsText(program)) {
+    output.append(`#if defined(_WIN32)
+// Declared here, for <windows.h> also defines names that other headers use.
+#if defined(__cplusplus)
+extern "C" {
+#endif
+__declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const wchar_t *path);
+__declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
+__declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *line, int *count);
+__declspec(dllimport) void *__stdcall LocalFree(void *memory);
+#if defined(__cplusplus)
+}
+#endif
+
+// UINT32_MAX when nothing is there.
+static __attribute__((unused)) uint32_t z_stage1_fs_attributes(const char *path) {
+  wchar_t *wide = z_com_wide(path);
+  const uint32_t attributes = (uint32_t)GetFileAttributesW(wide);
+  free(wide);
+  return attributes;
+}
+
+static __attribute__((unused)) bool z_stage1_fs_is_windows_directory(const char *path) {
+  const uint32_t attributes = z_stage1_fs_attributes(path);
+  return attributes != UINT32_MAX && (attributes & 0x10u) != 0;
+}
+#endif
+
+`);
+  }
   if (programUsesStandardCall(program, "String.fromBytes")) {
     output.append("static __attribute__((unused)) Z___z_Result_String___z_std_text_Utf8Error z_stage1_string_from_bytes(Z___z_Slice_u8 bytes) {\n");
     output.append("  const size_t offset = z_stage1_string_utf8_valid_prefix((const char *)bytes.data, bytes.length);\n");
@@ -31887,7 +31934,9 @@ function appendSystemStandardRuntime(
     output.append("  }\n");
     output.append("  const char *native_path = path->data != NULL ? path->data : \"\";\n");
     output.append("#if defined(_WIN32)\n");
-    output.append("  HANDLE handle = CreateFileA(native_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n");
+    output.append("  wchar_t *wide_path = z_com_wide(native_path);\n");
+    output.append("  HANDLE handle = CreateFileW(wide_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n");
+    output.append("  free(wide_path);\n");
     output.append("  if (handle == INVALID_HANDLE_VALUE) return (Z___z_Result_FsLock_String){ .tag = Z___z_Result_FsLock_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"could not open filesystem lock\") } };\n");
     output.append("  OVERLAPPED range = {};\n");
     output.append("  if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &range)) {\n");
@@ -31909,9 +31958,23 @@ function appendSystemStandardRuntime(
     output.append("#endif\n");
     output.append("}\n\n");
   }
+  if (usesReadBytes || usesReadText || usesWriteBytes || usesWriteText) {
+    output.append(`static FILE *z_stage1_fs_open(const char *path, bool write) {
+#if defined(_WIN32)
+  wchar_t *wide = z_com_wide(path);
+  FILE *file = _wfopen(wide, write ? L"wb" : L"rb");
+  free(wide);
+  return file;
+#else
+  return fopen(path, write ? "wb" : "rb");
+#endif
+}
+
+`);
+  }
   if (usesReadBytes || usesReadText) {
     output.append("static __attribute__((unused)) int z_stage1_fs_read_to_end(const char *path, char **data, size_t *length, size_t *capacity) {\n");
-    output.append("  FILE *file = fopen(path, \"rb\");\n");
+    output.append("  FILE *file = z_stage1_fs_open(path, false);\n");
     output.append("  if (file == NULL) return errno;\n");
     output.append("  // The size only says how much to reserve. A file under /proc reports 0, a\n");
     output.append("  // pipe has none, and a file may change while it is read.\n");
@@ -31991,7 +32054,7 @@ function appendSystemStandardRuntime(
     output.append("    return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"path contains an embedded null byte\") } };\n");
     output.append("  }\n");
     output.append("  const char *native_path = path->data != NULL ? path->data : \"\";\n");
-    output.append("  FILE *file = fopen(native_path, \"wb\");\n");
+    output.append("  FILE *file = z_stage1_fs_open(native_path, true);\n");
     output.append("  if (file == NULL) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
     output.append("  const char *data = contents != NULL && contents->data != NULL ? contents->data : \"\";\n");
     output.append("  const size_t length = contents != NULL ? contents->length : 0;\n");
@@ -32010,7 +32073,7 @@ function appendSystemStandardRuntime(
     output.append("    return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"path contains an embedded null byte\") } };\n");
     output.append("  }\n");
     output.append("  const char *native_path = path->data != NULL ? path->data : \"\";\n");
-    output.append("  FILE *file = fopen(native_path, \"wb\");\n");
+    output.append("  FILE *file = z_stage1_fs_open(native_path, true);\n");
     output.append("  if (file == NULL) return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
     output.append("  const size_t length = bytes != NULL ? bytes->length : 0;\n");
     output.append("  if (length > 0 && fwrite(bytes->data, 1, length, file) != length) {\n");
@@ -32035,17 +32098,22 @@ function appendSystemStandardRuntime(
     output.append("#if defined(_WIN32)\n");
     output.append("  // Another process, such as a virus scanner, can hold a file open for a moment, so a\n");
     output.append("  // refusal is retried for about a second. A directory in the way is never replaced.\n");
-    output.append("  for (DWORD wait = 1; !MoveFileExA(native_source, native_destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); wait *= 2) {\n");
+    output.append("  wchar_t *wide_source = z_com_wide(native_source);\n");
+    output.append("  wchar_t *wide_destination = z_com_wide(native_destination);\n");
+    output.append("  for (DWORD wait = 1; !MoveFileExW(wide_source, wide_destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); wait *= 2) {\n");
     output.append("    const DWORD code = GetLastError();\n");
-    output.append("    const DWORD attributes = GetFileAttributesA(native_destination);\n");
-    output.append("    const bool directory = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;\n");
+    output.append("    const bool directory = z_stage1_fs_is_windows_directory(native_destination);\n");
     output.append("    if ((code != ERROR_ACCESS_DENIED && code != ERROR_SHARING_VIOLATION) || directory || wait > 512) {\n");
+    output.append("      free(wide_source);\n");
+    output.append("      free(wide_destination);\n");
     output.append("      char message[96];\n");
     output.append("      (void)snprintf(message, sizeof(message), \"could not atomically replace filesystem path (Windows error %lu)\", (unsigned long)code);\n");
     output.append("      return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(message) } };\n");
     output.append("    }\n");
     output.append("    Sleep(wait);\n");
     output.append("  }\n");
+    output.append("  free(wide_source);\n");
+    output.append("  free(wide_destination);\n");
     output.append("#else\n");
     output.append("  if (rename(native_source, native_destination) != 0) {\n");
     output.append("    return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
@@ -32058,7 +32126,7 @@ function appendSystemStandardRuntime(
     output.append("static __attribute__((unused)) bool z_stage1_fs_exists(const Z_String *path) {\n");
     output.append("  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) return false;\n");
     output.append("#if defined(_WIN32)\n");
-    output.append("  return _access(path->data != NULL ? path->data : \"\", 0) == 0;\n");
+    output.append("  return z_stage1_fs_attributes(path->data != NULL ? path->data : \"\") != UINT32_MAX;\n");
     output.append("#else\n");
     output.append("  return access(path->data != NULL ? path->data : \"\", F_OK) == 0;\n");
     output.append("#endif\n");
@@ -32067,11 +32135,11 @@ function appendSystemStandardRuntime(
   if (usesIsDirectory) {
     output.append("static __attribute__((unused)) bool z_stage1_fs_is_directory(const Z_String *path) {\n");
     output.append("  if (path == NULL || (path->length > 0 && memchr(path->data, '\\0', path->length) != NULL)) return false;\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  return z_stage1_fs_is_windows_directory(path->data != NULL ? path->data : \"\");\n");
+    output.append("#else\n");
     output.append("  struct stat status;\n");
     output.append("  if (stat(path->data != NULL ? path->data : \"\", &status) != 0) return false;\n");
-    output.append("#if defined(_WIN32)\n");
-    output.append("  return (status.st_mode & _S_IFDIR) != 0;\n");
-    output.append("#else\n");
     output.append("  return S_ISDIR(status.st_mode);\n");
     output.append("#endif\n");
     output.append("}\n\n");
@@ -32089,17 +32157,19 @@ function appendSystemStandardRuntime(
     output.append("static __attribute__((unused)) int z_stage1_fs_create_one_directory(const char *path) {\n");
     output.append("  if (path == NULL || path[0] == '\\0') return 0;\n");
     output.append("#if defined(_WIN32)\n");
-    output.append("  if (_mkdir(path) == 0) return 0;\n");
+    output.append("  wchar_t *wide_path = z_com_wide(path);\n");
+    output.append("  const int made = _wmkdir(wide_path);\n");
+    output.append("  const int code = errno;\n");
+    output.append("  free(wide_path);\n");
+    output.append("  if (made == 0) return 0;\n");
+    output.append("  if (code != EEXIST) return code;\n");
+    output.append("  return z_stage1_fs_is_windows_directory(path) ? 0 : ENOTDIR;\n");
     output.append("#else\n");
     output.append("  if (mkdir(path, 0777) == 0) return 0;\n");
-    output.append("#endif\n");
     output.append("  const int code = errno;\n");
     output.append("  if (code != EEXIST) return code;\n");
     output.append("  struct stat status;\n");
     output.append("  if (stat(path, &status) != 0) return errno;\n");
-    output.append("#if defined(_WIN32)\n");
-    output.append("  return (status.st_mode & _S_IFDIR) != 0 ? 0 : ENOTDIR;\n");
-    output.append("#else\n");
     output.append("  return S_ISDIR(status.st_mode) ? 0 : ENOTDIR;\n");
     output.append("#endif\n");
     output.append("}\n\n");
@@ -32507,10 +32577,22 @@ static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tr
     output.append("    return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"path contains an embedded null byte\") } };\n");
     output.append("  }\n");
     output.append("#if defined(_WIN32)\n");
-    output.append("  char *resolved = _fullpath(NULL, path->data != NULL ? path->data : \"\", 0);\n");
+    output.append("  wchar_t *wide_path = z_com_wide(path->data != NULL ? path->data : \"\");\n");
+    output.append("  wchar_t *resolved = _wfullpath(NULL, wide_path, 0);\n");
+    output.append("  const int code = errno;\n");
+    output.append("  free(wide_path);\n");
+    output.append("  if (resolved == NULL) return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(code)) } };\n");
+    output.append("  Z_String result = z_com_string(resolved);\n");
+    output.append("  wchar_t *again = z_com_wide(result.data != NULL ? result.data : \"\");\n");
+    output.append("  const bool exact = wcscmp(resolved, again) == 0;\n");
+    output.append("  free(again);\n");
+    output.append("  free(resolved);\n");
+    output.append("  if (!exact) {\n");
+    output.append("    Z_String_deinit(&result);\n");
+    output.append("    return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(\"canonical path is not valid UTF-8\") } };\n");
+    output.append("  }\n");
     output.append("#else\n");
     output.append("  char *resolved = realpath(path->data != NULL ? path->data : \"\", NULL);\n");
-    output.append("#endif\n");
     output.append("  if (resolved == NULL) return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(errno)) } };\n");
     output.append("  const size_t length = strlen(resolved);\n");
     output.append("  if (!z_stage1_string_is_valid_utf8(resolved, length)) {\n");
@@ -32519,19 +32601,36 @@ static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tr
     output.append("  }\n");
     output.append("  Z_String result = z_stage1_string_from_cstring(resolved);\n");
     output.append("  free(resolved);\n");
+    output.append("#endif\n");
     output.append("  return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_success, .payload = { .success = result } };\n");
     output.append("}\n\n");
   }
   if (usesProcessArgs) {
     output.append("static __attribute__((unused)) Z___z_Array_String z_stage1_process_args(void) {\n");
     output.append("  Z___z_Array_String result = { NULL, 0, 0 };\n");
-    output.append("  if (z_stage1_process_argc <= 1 || z_stage1_process_argv == NULL) return result;\n");
-    output.append("  result.length = (size_t)(z_stage1_process_argc - 1);\n");
-    output.append("  result.capacity = result.length;\n");
-    output.append("  result.data = (__typeof__(result.data))calloc(result.capacity, sizeof(Z_String));\n");
-    output.append("  if (result.data == NULL) abort();\n");
-    output.append("  Z_String *items = (Z_String *)result.data;\n");
-    output.append("  for (size_t index = 0; index < result.length; index += 1) items[index] = z_stage1_string_from_cstring(z_stage1_process_argv[index + 1]);\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  // main receives them in the system's own encoding, which can't say every name.\n");
+    output.append("  int count = 0;\n");
+    output.append("  wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);\n");
+    output.append("  if (arguments == NULL) abort();\n");
+    output.append("#else\n");
+    output.append("  const int count = z_stage1_process_argv == NULL ? 0 : z_stage1_process_argc;\n");
+    output.append("#endif\n");
+    output.append("  if (count > 1) {\n");
+    output.append("    result.length = (size_t)(count - 1);\n");
+    output.append("    result.capacity = result.length;\n");
+    output.append("    result.data = (__typeof__(result.data))calloc(result.capacity, sizeof(Z_String));\n");
+    output.append("    if (result.data == NULL) abort();\n");
+    output.append("    Z_String *items = (Z_String *)result.data;\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("    for (size_t index = 0; index < result.length; index += 1) items[index] = z_com_string(arguments[index + 1]);\n");
+    output.append("#else\n");
+    output.append("    for (size_t index = 0; index < result.length; index += 1) items[index] = z_stage1_string_from_cstring(z_stage1_process_argv[index + 1]);\n");
+    output.append("#endif\n");
+    output.append("  }\n");
+    output.append("#if defined(_WIN32)\n");
+    output.append("  (void)LocalFree(arguments);\n");
+    output.append("#endif\n");
     output.append("  return result;\n");
     output.append("}\n\n");
   }
@@ -32628,11 +32727,20 @@ static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tr
     output.append("  native_argv[0] = (char *)(program->data != NULL ? program->data : \"\");\n");
     output.append("  for (size_t index = 0; index < arguments.length; index += 1) native_argv[index + 1] = (char *)(items[index].data != NULL ? items[index].data : \"\");\n");
     output.append("#if defined(_WIN32)\n");
-    output.append("  for (size_t index = 0; index <= arguments.length; index += 1) native_argv[index] = z_stage1_process_quoted_argument(native_argv[index]);\n");
-    output.append("  const intptr_t status = _spawnvp(_P_WAIT, program->data != NULL ? program->data : \"\", (const char * const *)native_argv);\n");
-    output.append("  const int code = errno;\n");
-    output.append("  for (size_t index = 0; index <= arguments.length; index += 1) free(native_argv[index]);\n");
+    output.append("  wchar_t **wide_argv = (__typeof__(wide_argv))calloc(arguments.length + 2, sizeof(wchar_t *));\n");
+    output.append("  if (wide_argv == NULL) abort();\n");
+    output.append("  for (size_t index = 0; index <= arguments.length; index += 1) {\n");
+    output.append("    char *quoted = z_stage1_process_quoted_argument(native_argv[index]);\n");
+    output.append("    wide_argv[index] = z_com_wide(quoted);\n");
+    output.append("    free(quoted);\n");
+    output.append("  }\n");
+    output.append("  wchar_t *wide_program = z_com_wide(native_argv[0]);\n");
     output.append("  free(native_argv);\n");
+    output.append("  const intptr_t status = _wspawnvp(_P_WAIT, wide_program, (const wchar_t * const *)wide_argv);\n");
+    output.append("  const int code = errno;\n");
+    output.append("  free(wide_program);\n");
+    output.append("  for (size_t index = 0; index <= arguments.length; index += 1) free(wide_argv[index]);\n");
+    output.append("  free(wide_argv);\n");
     output.append("  if (status == -1) return (Z___z_Result_i32_String){ .tag = Z___z_Result_i32_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring(strerror(code)) } };\n");
     output.append("  return (Z___z_Result_i32_String){ .tag = Z___z_Result_i32_StringTag_success, .payload = { .success = (int32_t)status } };\n");
     output.append("#else\n");
@@ -34048,6 +34156,9 @@ function emitLoweredC(
   if (usesCreateDirectories) {
     output.append("#if defined(_WIN32)\n#include <direct.h>\n#endif\n");
   }
+  if (programUsesWindowsText(program)) {
+    output.append("#if defined(_WIN32)\n#include <wchar.h>\n#endif\n");
+  }
   if (usesStandardStreams) {
     output.append("#include <errno.h>\n#if defined(_WIN32)\n#include <fcntl.h>\n#include <io.h>\n#else\n#include <unistd.h>\n#endif\n");
   }
@@ -34072,8 +34183,9 @@ function emitLoweredC(
   }
   if (programUsesThreadBoundForeignCallbacks(program)) appendForeignCallbackThreadSupport(inout output);
   if (usesProcessArguments) {
-    output.append("static int z_stage1_process_argc = 0;\n");
-    output.append("static char **z_stage1_process_argv = NULL;\n\n");
+    // Windows asks the system for the command line and never reads these.
+    output.append("static __attribute__((unused)) int z_stage1_process_argc = 0;\n");
+    output.append("static __attribute__((unused)) char **z_stage1_process_argv = NULL;\n\n");
   }
   output.append("static inline __attribute__((unused)) int32_t z_stage1_checked_add_i32(int32_t left, int32_t right) {\n");
   output.append("  int32_t result;\n");
@@ -34771,6 +34883,11 @@ function emitLoweredC(
   appendEmbeddedBytesDefinitions(inout output, program);
   try appendModuleConstants(inout output, program);
   if (comCallsUseText(program.foreignFunctions)) appendComText(inout output);
+  else if (programUsesWindowsText(program)) {
+    output.append("#if defined(_WIN32)\n");
+    appendComText(inout output);
+    output.append("#endif\n\n");
+  }
   let comHandlers = Array<String>();
   for (const foreign of program.foreignFunctions) {
     if (followsComRules(foreign.comCall)) {

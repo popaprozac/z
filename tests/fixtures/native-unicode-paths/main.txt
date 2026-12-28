@@ -1,0 +1,15 @@
+names 3
+directory true true
+file false true false
+replaced 2 bytes with déjà vu, false
+locked
+absolute 9
+größe
+другой.bin
+ключ.lock
+No such file or directory
+removed true
+[café]
+[日本 語]
+[😀 "quoted"]
+[*.zs]

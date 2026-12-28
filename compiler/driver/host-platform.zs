@@ -88,19 +88,32 @@ function compilerFileStep(operation: i32, byte: u8): cstring {
   }
   if (path == NULL) return "";
   path[length] = 0;
+#if defined(_WIN32)
+  static wchar_t *wide = NULL;
+  const int units = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  wide = (wchar_t *)realloc(wide, (size_t)units * sizeof(wchar_t));
+  if (wide == NULL) abort();
+  (void)MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, units);
+#endif
   if (operation == 3) {
+#if defined(_WIN32)
+    _wremove(wide);
+#else
     remove(path);
+#endif
     return "";
   }
   if (operation == 5) {
-    struct stat dated;
-    if (stat(path, &dated) != 0) return "";
 #if defined(_WIN32)
+    struct _stat64 dated;
+    if (_wstat64(wide, &dated) != 0) return "";
     FILETIME time;
     GetSystemTimeAsFileTime(&time);
     const long long now = (long long)((((unsigned long long)time.dwHighDateTime << 32)
       | time.dwLowDateTime) / 10000000ULL) - 11644473600LL;
 #else
+    struct stat dated;
+    if (stat(path, &dated) != 0) return "";
     extern time_t time(time_t *);
     const long long now = (long long)time(NULL);
 #endif
@@ -113,7 +126,8 @@ function compilerFileStep(operation: i32, byte: u8): cstring {
     made += 1;
     snprintf(path + length - 6, 7, "%06lx",
       (GetCurrentProcessId() * 2654435761UL + GetTickCount() + made * 7919UL) & 0xFFFFFFUL);
-    if (CreateDirectoryA(path, NULL)) return path;
+    (void)MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, units);
+    if (CreateDirectoryW(wide, NULL)) return path;
     if (GetLastError() != ERROR_ALREADY_EXISTS) return "";
   }
   return "";
@@ -178,8 +192,22 @@ function compilerEnvironmentText(variable: i32): cstring {
     "PATH", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "HOME", "XDG_CACHE_HOME", "Z_CACHE_DIR"
   };
   if (variable < 0 || variable > 6) return "";
+#if defined(_WIN32)
+  wchar_t name[32];
+  size_t index = 0;
+  do name[index] = (wchar_t)names[variable][index]; while (names[variable][index++] != 0);
+  const wchar_t *wide = _wgetenv(name);
+  if (wide == NULL) return "";
+  static char *text = NULL;
+  const int size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+  text = (char *)realloc(text, (size_t)size);
+  if (text == NULL) abort();
+  (void)WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, size, NULL, NULL);
+  return text;
+#else
   const char *value = getenv(names[variable]);
   return value == NULL ? "" : value;
+#endif
 }
 
 // An environment variable that selects the toolchain or a cache, numbered as
