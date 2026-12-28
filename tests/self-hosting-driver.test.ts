@@ -4698,6 +4698,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "plain", "element", "sink", "registered 2", "ping", "twice 8 imported 12", "thrice 12",
     "plain", "ping", "captured 5", "ping", "failures 0", "",
   ].join("\n"));
+  // A bare value for an optional field is referenced once: nothing outlives the
+  // struct that holds it, and nothing is released early.
+  const optionalFields = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-optional-field-references.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(optionalFields.status, 0, optionalFields.stderr);
+  assert.equal(optionalFields.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "holds owned", "released owned", "holds borrowed", "released borrowed", "holds local", "released local",
+    "holds made", "released made", "holds copied", "released copied", "holds option", "released option",
+    "holds shared", "released shared", "holds a pair", "released right", "released left",
+    "holds an array", "released second", "released first", "work 4", "released work", "holds risky", "released risky", "",
+  ].join("\n"));
   // A closure that can run again keeps the Option it captured, and releases what
   // it holds once.
   const capturedOption = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-option-match.zs")], {

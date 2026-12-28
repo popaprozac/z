@@ -20917,13 +20917,14 @@ function lowerExpressionNode(
               none => {}
             }
             let value: usize = 0;
+            const optional = expectedTypeName.byteLength > 0 && fieldIsOptionalForOwner(
+              program,
+              importedTypes,
+              constructionName,
+              fieldName
+            );
             if (expectedTypeName.byteLength > 0) {
-              if (fieldIsOptionalForOwner(
-                program,
-                importedTypes,
-                constructionName,
-                fieldName
-              )) {
+              if (optional) {
                 value = try lowerOptionalFieldExpression(
                   program,
                   importedTypes,
@@ -20960,7 +20961,9 @@ function lowerExpressionNode(
                 inout output
               );
             }
-            if (expectedTypeName.byteLength > 0) {
+            if (optional) {
+              // lowerOptionalFieldExpression already took its reference.
+            } else if (expectedTypeName.byteLength > 0) {
               const storedOutcome = attempt wrapOwnedStorage(
                 program,
                 importedTypes,
@@ -24870,6 +24873,8 @@ function isExplicitOptionExpression(
   return receiverName == "Option" || stringStartsWith(receiverName, "Option<");
 }
 
+// The field's Option, ready to store: a bare value takes its reference inside
+// `some`, so the Option around it must not take another.
 function lowerOptionalFieldExpression(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -24891,13 +24896,22 @@ function lowerOptionalFieldExpression(
         none => {}
       }
     }
-    return try lowerExpressionExpected(
+    const option = try lowerExpressionExpected(
       program,
       importedTypes,
       evidence,
       tree,
       index,
       contextualOptionName,
+      inout output
+    );
+    return try wrapOwnedStorage(
+      program,
+      importedTypes,
+      tree,
+      index,
+      expectedTypeName,
+      option,
       inout output
     );
   }
