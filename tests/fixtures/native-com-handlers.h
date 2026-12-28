@@ -99,7 +99,6 @@ typedef struct IViewVtbl {
 } IViewVtbl;
 struct IView { struct IViewVtbl *lpVtbl; };
 
-static const IID IID_IUnknown = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 1 } };
 static const IID IID_IView = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 2 } };
 static const IID IID_IVisitHandler = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 3 } };
 static const IID IID_ICloseHandler = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 4 } };
@@ -172,12 +171,14 @@ static inline ULONG view_release(IView *This) {
 }
 
 // A handler must answer to its own interface and to IUnknown, and to no other.
+// This header has no IID_IUnknown, so the id comes from the handler's own code.
 static inline HRESULT view_add_visiting(IView *This, IVisitHandler *handler, EventToken *token) {
   View *self = (View *)(void *)This;
+  const IID unknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
   void *found = NULL;
   void *other = NULL;
   if (self->visiting != NULL) return (HRESULT)0x80070057u;
-  if (handler->lpVtbl->QueryInterface(handler, &IID_IUnknown, &found) != 0 || found != handler) return (HRESULT)0x8000FFFFu;
+  if (handler->lpVtbl->QueryInterface(handler, &unknown, &found) != 0 || found != handler) return (HRESULT)0x8000FFFFu;
   handler->lpVtbl->Release(handler);
   if (handler->lpVtbl->QueryInterface(handler, &IID_IView, &other) != (HRESULT)0x80004002u || other != NULL) return (HRESULT)0x8000FFFFu;
   if (handler->lpVtbl->QueryInterface(handler, &IID_IVisitHandler, &found) != 0) return (HRESULT)0x8000FFFFu;

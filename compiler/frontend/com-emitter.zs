@@ -162,6 +162,8 @@ export function comHandlerName(in handler: ModuleComHandler, in closure: String)
 // The object that C holds in place of a closure. The last owner's Release drops
 // the closure. A call takes a reference of its own, for a closure may remove
 // itself. Only the thread that gave the closure may call or drop it.
+// Every COM object answers to IUnknown, whose id is written out: a header may
+// leave IID_IUnknown out.
 export function appendComHandler(
   inout output: TextBuffer,
   in handler: ModuleComHandler,
@@ -187,14 +189,9 @@ static __attribute__((unused)) void ${name}_here(const ${name} *self, const char
 
 static __attribute__((unused)) HRESULT ${name}_query(${object} *object, const IID *asked, void **answer) {
   if (answer == NULL) return (HRESULT)0x80004003u;
-  const bool known = `);
-  let index: usize = 0;
-  while (index < handler.identities.length) {
-    if (index > 0) output.append(" || ");
-    output.append(`memcmp(asked, &${handler.identities[index]}, sizeof(*asked)) == 0`);
-    index = index + 1;
-  }
-  if (index == 0) output.append("asked == NULL");
+  static const IID unknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+  const bool known = memcmp(asked, &unknown, sizeof(*asked)) == 0`);
+  if (handler.identity.byteLength > 0) output.append(` || memcmp(asked, &${handler.identity}, sizeof(*asked)) == 0`);
   output.append(`;
   *answer = known ? object : NULL;
   if (!known) return (HRESULT)0x80004002u;
@@ -217,7 +214,7 @@ static __attribute__((unused)) ULONG ${name}_release(${object} *object) {
 }
 
 static __attribute__((unused)) HRESULT ${name}_invoke(${object} *object`);
-  index = 0;
+  let index: usize = 0;
   while (index < handler.parameters.length) {
     const parameter = view handler.parameters[index];
     output.append(`, ${parameter.copyBytes(kindEnd(parameter) + 1, parameter.byteLength)} argument_${index}`);
