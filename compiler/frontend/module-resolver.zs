@@ -1547,6 +1547,26 @@ function recordClosureCaptures(
   evidence.closureCaptures.push(ModuleClosureCaptures({ offset, names: copy captures }));
 }
 
+function recordAssignableCaptures(
+  offset: usize,
+  in captures: Array<String>,
+  in bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  let assignable = Array<String>();
+  for (const capture of captures) {
+    if (valueBindingIsMutable(bindings, capture)) assignable.push(copy capture);
+  }
+  let index: usize = 0;
+  while (index < evidence.closureCaptures.length) {
+    if (evidence.closureCaptures[index].offset == offset) {
+      evidence.closureCaptures[index].assignable = move assignable;
+      return;
+    }
+    index = index + 1;
+  }
+}
+
 function recordClosureScope(
   in tree: ExpressionTree,
   index: usize,
@@ -14295,6 +14315,7 @@ function inferExpressionNodeKind(
     );
     const captures = closureCaptureNames(arena, tree, index, bindings);
     recordClosureCaptures(node.offset, captures, inout evidence);
+    recordAssignableCaptures(node.offset, captures, bindings, inout evidence);
     if (bodyKind == "block" && returnType.byteLength == 0) {
       throw resolutionError(
         ModuleResolveErrorKind.typeMismatch,

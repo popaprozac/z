@@ -71,6 +71,7 @@ import {
   ModuleObjCSubclassEntry,
   ModuleObjCSubclassHelper,
   ModuleObjCSubclassPlan,
+  ModuleClosureCaptures,
   ModuleClosureScope,
   ModuleSemanticEvidence,
   ModuleStaticMethodValue,
@@ -7702,6 +7703,37 @@ function loweredSequenceFallsThrough(
   return true;
 }
 
+// A callback's body that runs to its end releases what it still holds there.
+function releaseAtBodyEnd(
+  in arena: StatementArena,
+  in sourceStatements: Array<usize>,
+  in cleanups: Array<LoweredCleanup>,
+  inout body: Array<usize>,
+  inout statements: Array<LoweredStatement>
+): void {
+  if (cleanups.length == 0
+    || !sequenceFallsThrough(arena, sourceStatements)
+    || !loweredSequenceFallsThrough(statements, body)) return;
+  let bodyCleanups = Array<LoweredCleanup>();
+  appendCleanupCopies(inout bodyCleanups, cleanups);
+  const block = statements.length;
+  statements.push(LoweredStatement({
+    kind: LoweredStatementKind.blockStatement,
+    mutableBinding: false,
+    name: "",
+    type: Option<LoweredType>.none,
+    expression: Option<usize>.none,
+    secondExpression: Option<usize>.none,
+    children: copy body,
+    cleanups: move bodyCleanups,
+    liveFlag: "",
+    labels: Array<String>(),
+    matchConsumesSubject: false,
+    matchBindingNeedsCleanup: false,
+  }));
+  body = Array<usize>(block);
+}
+
 function appendCleanupCopies(
   inout output: Array<LoweredCleanup>,
   in cleanups: Array<LoweredCleanup>
@@ -11645,6 +11677,87 @@ function rewriteClosureParameterValues(
   }
 }
 
+// Where a callback's body uses the variable outside its own closures' locals
+// that is called `name`.
+function capturedUses(
+  in expressions: Array<LoweredExpression>,
+  start: usize,
+  in name: String
+): Array<usize> {
+  let uses = Array<usize>();
+  let index = start;
+  while (index < expressions.length) {
+    if (
+      expressions[index].kind == LoweredExpressionKind.localValue
+      && expressions[index].value == name
+      && !readsClosureOwn(expressions[index])
+    ) uses.push(index);
+    index = index + 1;
+  }
+  return uses;
+}
+
+// Giving a captured variable or an `inout` parameter another value drops the
+// old one in its storage, but the callback must never acquire an
+// invocation-exit cleanup for it. `uses` are resolved expression identities,
+// not potentially shadowed names.
+function releaseReplacedValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in uses: Array<usize>,
+  in guard: String,
+  statementStart: usize,
+  inout statements: Array<LoweredStatement>
+): void {
+  let index = statementStart;
+  while (index < statements.length) {
+    if (statements[index].kind == LoweredStatementKind.assignmentStatement
+      && statements[index].cleanups.length == 0) {
+      let replaced = Option<LoweredType>.none;
+      match (in statements[index].expression) {
+        some(target) => {
+          for (const use of uses) {
+            if (target == use) {
+              match (in statements[index].type) {
+                some(type) => replaced = Option.some(copy type);
+                none => {}
+              }
+              break;
+            }
+          }
+        }
+        none => {}
+      }
+      match (replaced) {
+        some(type) => {
+          if (moduleTypeNeedsCleanup(program, importedTypes, type)) {
+            statements[index].cleanups.push(LoweredCleanup({ name: "", type, guard: copy guard }));
+          }
+        }
+        none => {}
+      }
+    }
+    index = index + 1;
+  }
+}
+
+// The captures of a body that thread.spawn, withLock or objc.pool runs.
+function releaseReplacedCaptures(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in captures: Array<LoweredClosureCapture>,
+  statementStart: usize,
+  inout statements: Array<LoweredStatement>
+): void {
+  let index: usize = 0;
+  for (const capture of captures) {
+    let guard = "";
+    if (capture.owned) guard = `(*_z_stage1_capture_live_${index})`;
+    releaseReplacedValue(program, importedTypes, capture.uses, guard, statementStart, inout statements);
+    index = index + 1;
+  }
+}
+
 function loweredRangeMovesName(
   in expressions: Array<LoweredExpression>,
   start: usize,
@@ -11805,18 +11918,18 @@ function matchedValue(
 
 // What the check found the closure at `offset` to capture, or the one whose
 // body `offset` is in. A closure inside it may have locals of the same names.
-function checkedCaptureNames(in evidence: ModuleSemanticEvidence, offset: usize): Array<String> throws String {
+function checkedCaptures(in evidence: ModuleSemanticEvidence, offset: usize): ModuleClosureCaptures throws String {
   // An empty body has no place in it, and captures nothing.
-  if (offset == 0) return Array<String>();
+  if (offset == 0) return ModuleClosureCaptures({ offset, names: Array<String>() });
   let closure: usize = 0;
   for (const entry of evidence.closureCaptures) {
-    if (entry.offset == offset) return copy entry.names;
+    if (entry.offset == offset) return copy entry;
   }
   for (const extent of evidence.closureScopes) {
     if (closureScopeHolds(extent, offset) && extent.offset >= closure) closure = extent.offset;
   }
   for (const entry of evidence.closureCaptures) {
-    if (entry.offset == closure) return copy entry.names;
+    if (entry.offset == closure) return copy entry;
   }
   throw "native closure lowering lost its checked captures";
 }
@@ -11832,7 +11945,7 @@ function collectMutexClosureCaptures(
   useOffset: usize,
   ownsCaptures: boolean
 ): Array<LoweredClosureCapture> throws String {
-  const captured = try checkedCaptureNames(evidence, useOffset);
+  const captured = try checkedCaptures(evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -11849,7 +11962,7 @@ function collectMutexClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    let exists = !containsString(captured, captureName);
+    let exists = !containsString(captured.names, captureName);
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -11887,10 +12000,14 @@ function collectMutexClosureCaptures(
       throw `native Mutex.withLock cannot consume ownership-bearing capture ${captureName}`;
     }
     const owned = ownsCaptures && moduleTypeNeedsCleanup(program, importedTypes, type);
+    const uses = capturedUses(expressions, start, captureName);
+    const mutableBinding = !ownsCaptures && containsString(captured.assignable, captureName);
     captures.push(LoweredClosureCapture({
       name: move captureName,
       type,
       owned,
+      mutableBinding,
+      uses,
     }));
     index = index + 1;
   }
@@ -11908,7 +12025,7 @@ function collectObjCPoolClosureCaptures(
   statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
-  const captured = try checkedCaptureNames(evidence, useOffset);
+  const captured = try checkedCaptures(evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -11936,7 +12053,7 @@ function collectObjCPoolClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    let exists = !containsString(captured, captureName);
+    let exists = !containsString(captured.names, captureName);
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -12000,11 +12117,13 @@ function collectObjCPoolClosureCaptures(
         prior = prior + 1;
       }
     }
+    const uses = capturedUses(expressions, start, captureName);
     captures.push(LoweredClosureCapture({
       name: move captureName,
       type,
       owned: false,
       mutableBinding,
+      uses,
     }));
     index = index + 1;
   }
@@ -12022,7 +12141,7 @@ function collectThreadClosureCaptures(
   statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
-  const captured = try checkedCaptureNames(evidence, useOffset);
+  const captured = try checkedCaptures(evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -12051,7 +12170,7 @@ function collectThreadClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    let exists = !containsString(captured, captureName);
+    let exists = !containsString(captured.names, captureName);
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -12108,7 +12227,9 @@ function collectThreadClosureCaptures(
         none => {}
       }
     }
-    captures.push(try threadClosureCapture(program, importedTypes, captureName, type, typeName));
+    let capture = try threadClosureCapture(program, importedTypes, captureName, type, typeName);
+    capture.uses = capturedUses(expressions, start, captureName);
+    captures.push(move capture);
     index = index + 1;
   }
   return captures;
@@ -19166,6 +19287,9 @@ function lowerExpressionNode(
               children,
               labels
             );
+            for (const capture of captures) {
+              if (capture.mutableBinding) output[lowered].placedMutableCaptures.push(copy capture.name);
+            }
             if (bodyKind == "block") {
               for (const sourceStatement of tree.nodes[closureInput].statements) {
                 output[lowered].statements.push(sourceStatement);
@@ -28881,39 +29005,27 @@ function completeClosureBlockBody(
   markWorkerOwnedMoveRange(
     inout expressions, bodyExpressionStart, bodyExpressionEnd
   );
+  parameter = 0;
+  for (const name of parameterNames) {
+    if (parameter < expressions[expressionIndex].closureParameterModes.length
+      && expressions[expressionIndex].closureParameterModes[parameter] == "inout") {
+      let uses = Array<usize>();
+      for (const use of parameterUses) {
+        if (expressions[use].value == name) uses.push(use);
+      }
+      releaseReplacedValue(program, importedTypes, uses, "", bodyStatementStart, inout statements);
+    }
+    parameter = parameter + 1;
+  }
   let captureIndex: usize = 0;
   for (const capture of captures) {
     const mode = copy expressions[expressionIndex]
       .closureCaptureModes[captureIndex];
     if ((mode == "inout" || mode == "value") && capture.owned) {
-      // Replacement drops the old value in the borrowed or captured storage,
-      // but the callback must never acquire an invocation-exit cleanup for it.
-      // Match resolved expression identities, not potentially shadowed names.
-      let statementIndex = bodyStatementStart;
-      while (statementIndex < statements.length) {
-        if (statements[statementIndex].kind == LoweredStatementKind.assignmentStatement
-          && statements[statementIndex].cleanups.length == 0) {
-          let replacesCapture = false;
-          match (in statements[statementIndex].expression) {
-            some(target) => {
-              for (const use of capture.uses) {
-                if (target == use) {
-                  replacesCapture = true;
-                  break;
-                }
-              }
-            }
-            none => {}
-          }
-          if (replacesCapture) statements[statementIndex].cleanups.push(LoweredCleanup({
-            name: "",
-            type: LoweredType({ kind: capture.type.kind, name: copy capture.type.name }),
-            // The environment knows whether this run moved its value out.
-            guard: mode == "value" ? ownerLiveFlag(capture.name) : "",
-          }));
-        }
-        statementIndex = statementIndex + 1;
-      }
+      // The environment knows whether this run moved its value out.
+      let guard = "";
+      if (mode == "value") guard = ownerLiveFlag(capture.name);
+      releaseReplacedValue(program, importedTypes, capture.uses, guard, bodyStatementStart, inout statements);
     }
     for (const use of capture.uses) {
       expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
@@ -28921,31 +29033,10 @@ function completeClosureBlockBody(
     }
     captureIndex = captureIndex + 1;
   }
-  if (
-    (introduced.length > 0 || inherited.length > 0)
-    && sequenceFallsThrough(arena, sourceStatements)
-    && loweredSequenceFallsThrough(statements, loweredStatements)
-  ) {
-    let bodyCleanups = Array<LoweredCleanup>();
-    appendCleanupCopies(inout bodyCleanups, inherited);
-    appendCleanupCopies(inout bodyCleanups, introduced);
-    const body = statements.length;
-    statements.push(LoweredStatement({
-      kind: LoweredStatementKind.blockStatement,
-      mutableBinding: false,
-      name: "",
-      type: Option<LoweredType>.none,
-      expression: Option<usize>.none,
-      secondExpression: Option<usize>.none,
-      children: move loweredStatements,
-      cleanups: move bodyCleanups,
-      liveFlag: "",
-      labels: Array<String>(),
-      matchConsumesSubject: false,
-      matchBindingNeedsCleanup: false,
-    }));
-    loweredStatements = Array<usize>(body);
-  }
+  let bodyCleanups = Array<LoweredCleanup>();
+  appendCleanupCopies(inout bodyCleanups, inherited);
+  appendCleanupCopies(inout bodyCleanups, introduced);
+  releaseAtBodyEnd(arena, sourceStatements, bodyCleanups, inout loweredStatements, inout statements);
   expressions[expressionIndex].statements = move loweredStatements;
 }
 
@@ -29480,6 +29571,7 @@ function completeNativeClosureBlocks(
         captures,
         false
       );
+      releaseReplacedCaptures(program, importedTypes, captures, bodyStatementStart, inout statements);
       markWorkerOwnedMoveRange(
         inout expressions,
         bodyExpressionStart,
@@ -29619,6 +29711,10 @@ function completeNativeClosureBlocks(
         bodyExpressionStart,
         bodyExpressionEnd
       );
+      releaseReplacedCaptures(program, importedTypes, captures, bodyStatementStart, inout statements);
+      // As for withLock: its locals have their own live flags and end here.
+      markWorkerOwnedMoveRange(inout expressions, bodyExpressionStart, bodyExpressionEnd);
+      releaseAtBodyEnd(arena, sourceStatements, introduced, inout loweredStatements, inout statements);
       expressions[expressionIndex].statements = move loweredStatements;
       expressions[expressionIndex].labels[3] = "lowered-block";
       expressionIndex = expressionIndex + 1;
@@ -29680,6 +29776,7 @@ function completeNativeClosureBlocks(
       useOffset,
       expressions[expressionIndex].labels[6] == "move"
     );
+    const parameterUses = capturedUses(expressions, bodyExpressionStart, parameterName);
     rewriteClosureParameterValues(
       inout expressions,
       bodyExpressionStart,
@@ -29700,6 +29797,9 @@ function completeNativeClosureBlocks(
       );
       const captureValue = pushThreadCaptureValue(program, importedTypes, inout expressions, capture);
       expressions[expressionIndex].children.push(captureValue);
+      if (capture.mutableBinding) {
+        expressions[expressionIndex].placedMutableCaptures.push(copy capture.name);
+      }
     }
     const mutexResultType = try lowerModuleTypeName(
       program,
@@ -29759,33 +29859,12 @@ function completeNativeClosureBlocks(
     if (expressions[expressionIndex].labels[6] == "move") {
       attachThreadCaptureMoveFlags(inout expressions, bodyExpressionStart, mutexBodyExpressionEnd, captures, false);
     }
+    releaseReplacedValue(program, importedTypes, parameterUses, "", bodyStatementStart, inout statements);
+    releaseReplacedCaptures(program, importedTypes, captures, bodyStatementStart, inout statements);
     // Callback-local owners have their own cleanup scope even when captures
     // are borrowed. The enclosing function must not overwrite their flags.
     markWorkerOwnedMoveRange(inout expressions, bodyExpressionStart, mutexBodyExpressionEnd);
-    if (
-      introduced.length > 0
-      && sequenceFallsThrough(arena, sourceStatements)
-      && loweredSequenceFallsThrough(statements, loweredStatements)
-    ) {
-      let bodyCleanups = Array<LoweredCleanup>();
-      appendCleanupCopies(inout bodyCleanups, introduced);
-      const body = statements.length;
-      statements.push(LoweredStatement({
-        kind: LoweredStatementKind.blockStatement,
-        mutableBinding: false,
-        name: "",
-        type: Option<LoweredType>.none,
-        expression: Option<usize>.none,
-        secondExpression: Option<usize>.none,
-        children: move loweredStatements,
-        cleanups: move bodyCleanups,
-        liveFlag: "",
-        labels: Array<String>(),
-        matchConsumesSubject: false,
-        matchBindingNeedsCleanup: false,
-      }));
-      loweredStatements = Array<usize>(body);
-    }
+    releaseAtBodyEnd(arena, sourceStatements, introduced, inout loweredStatements, inout statements);
     expressions[expressionIndex].statements = move loweredStatements;
     expressions[expressionIndex].labels[3] = "lowered-block";
     expressionIndex = expressionIndex + 1;
