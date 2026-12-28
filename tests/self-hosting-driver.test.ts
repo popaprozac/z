@@ -7136,6 +7136,9 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // Objects a method returns as `id` or `id<Protocol>`, owned by an array.
       ["tests/fixtures/native-objc-object-arrays.zs",
         "released 1\nholds 4\nholds 2\nholds 3\ntook 3\nreleased 3\nleft 2\nreleased 2\nreleased 4\nkept 1\nreleased 5\ndone\n"],
+      // C functions that take or return a collection with the types it holds,
+      // which weren't found.
+      ["tests/fixtures/native-objc-typed-collections.zs", "2 names, first one\njoined 11\n1 counts\nno info\n2 in a list\n"],
       // `instanceof` narrows a local stored as a typed superclass, also for
       // the rest of a loop body after a negated check that continues or
       // breaks. Stage 0 emits the read uncast, which clang rejects.
