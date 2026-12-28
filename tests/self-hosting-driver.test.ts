@@ -2359,7 +2359,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["const back = Weak<Parent>();", 16, weakAdvice],
     ["const child = new Child({ parent: Weak<Parent>(parent) });", 37, weakAdvice],
     ["const value = Option<i32>(1);", 17, "Option is a type and cannot be called; write `Option.some(value)` or `Option<T>.none`"],
-    ["const value = Result<i32, String>(1);", 17, "Result is a type and cannot be called; `attempt` a call that can throw to make one"],
+    ["const value = Result<i32, String>(1);", 17, "Result is a type and cannot be called; `attempt` a call that can throw, or write `Result<T, E>.success(value)`"],
     ["const value = String(\"x\");", 17, "String is a type and cannot be called; write a string literal or a template"],
     ["const back = weak parent; const child = new Child({ parent: back });", 0, ""],
   ] as const) {
@@ -7179,6 +7179,28 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
   assert.equal(tryArguments.status, 0, tryArguments.stderr);
   assert.equal(tryArguments.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-try-arguments.txt"), "utf8"));
+  // `Result.success(value)` written by hand stopped the compiler.
+  const resultValues = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-result-values.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(resultValues.status, 0, resultValues.stderr);
+  assert.equal(resultValues.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-result-values.txt"), "utf8"));
+  const resultRefusal = resolve(directory, "result-refusal.zs");
+  for (const [expression, message, help] of [
+    ["Result.success(1)", "Result.success doesn't say which types the Result has", "write both, as in Result<i32, String>.success(...)"],
+    ["Result<i32, String>.success", "Result<i32, String>.success needs a value", "write Result<i32, String>.success(value)"],
+    ["Option<i32>.some", "Option<i32>.some needs a value", "write Option<i32>.some(value)"],
+    ["Shape.round", "Shape.round needs a value", "write Shape.round(value)"],
+    ['Result<i32, String>.success("one")', "expected i32, found String", ""],
+    ["Result<void, String>.success(1)", "payloadless variant does not accept a value", ""],
+  ] as const) {
+    writeFileSync(resultRefusal, `enum Shape { round i32, flat }\nfunction main(): i32 {\n  const made = ${expression};\n  return 0;\n}\n`);
+    const check = spawnSync(driver, ["check", resultRefusal], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, `${expression}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(`error: ${message}`), `${expression}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(help), `${expression}: ${check.stderr}`);
+  }
   // `lib.answer` is the header's, whatever the body names its own values.
   const namesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-c-local-names.zs")], {
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",

@@ -467,7 +467,7 @@ function resolutionError(
 function intrinsicTypeCallAdvice(in base: String): String {
   if (base == "Weak") return "write `weak value` to make a weak reference";
   if (base == "Option") return "write `Option.some(value)` or `Option<T>.none`";
-  if (base == "Result") return "`attempt` a call that can throw to make one";
+  if (base == "Result") return "`attempt` a call that can throw, or write `Result<T, E>.success(value)`";
   if (base == "String") return "write a string literal or a template";
   return "";
 }
@@ -1863,6 +1863,47 @@ function requireBareVariantContext(
   const expectedDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
   throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
     `expected ${expectedDisplay}, found ${enumName}`, tree.nodes[index].line, tree.nodes[index].column);
+}
+
+// The `Option<T>` or `Result<T, E>` that an alias names, or "".
+function aliasedVariantOwner(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): String {
+  const target = transparentTypeName(modules, moduleIndex, typeName);
+  if (target == typeName) return "";
+  return match (genericTypeShape(target)) {
+    some(shape) => (shape.base == "Option" && shape.arguments.length == 1)
+      || (shape.base == "Result" && shape.arguments.length == 2) ? copy target : "";
+    none => "";
+  };
+}
+
+function untypedResultError(
+  in module: ParsedModule, in tree: ExpressionTree, index: usize, in variant: String
+): ModuleResolveError {
+  let untyped = matchError(module, tree, index, `Result.${variant} doesn't say which types the Result has`);
+  untyped.help = `write both, as in Result<i32, String>.${variant}(...)`;
+  return untyped;
+}
+
+function missingPayloadError(
+  in module: ParsedModule, in tree: ExpressionTree, index: usize, in owner: String, in variant: String
+): ModuleResolveError {
+  let missing = matchError(module, tree, index, `${owner}.${variant} needs a value`);
+  missing.help = `write ${owner}.${variant}(value)`;
+  return missing;
+}
+
+// Whether a value is a `Result` written without its types, or an `Option` of
+// one: `Option.some(Result.success(value))`.
+function buildsBareResult(in tree: ExpressionTree, index: usize): boolean {
+  const called = tree.nodes[index].kind == ExpressionKind.callExpression;
+  let member = index;
+  if (called) member = tree.nodes[index].children[0];
+  if (tree.nodes[member].kind != ExpressionKind.memberExpression || tree.nodes[member].children.length != 1) return false;
+  const owner = typeExpressionName(tree, tree.nodes[member].children[0]);
+  if (owner == "Option" && called && tree.nodes[index].children.length == 2) {
+    return buildsBareResult(tree, tree.nodes[index].children[1]);
+  }
+  return owner == "Result";
 }
 
 // Whether every owner a view is tied to is an immutable input of the
@@ -12578,6 +12619,9 @@ function inferExpressionNodeKind(
                 inout bindings,
                 inout evidence
               );
+            } else if (buildsBareResult(tree, children[1])) {
+              actual = try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree,
+                children[1], expected, inout bindings, inout evidence);
             } else {
               actual = try inferExpressionNodeType(
                 module,
@@ -12841,7 +12885,10 @@ function inferExpressionNodeKind(
         }
         none => {}
       }
-      match (matchShape(modules, moduleIndex, candidateType)) {
+      // `type Maybe = Option<String>; Maybe.none`.
+      const aliased = aliasedVariantOwner(modules, moduleIndex, candidateType);
+      const caseOwner = aliased.byteLength > 0 ? copy aliased : copy candidateType;
+      match (matchShape(modules, moduleIndex, caseOwner)) {
         some(shape) => {
           const variantIndex = matchVariantIndex(shape, memberName);
           if (
@@ -12862,7 +12909,15 @@ function inferExpressionNodeKind(
                 ownerlessOwner
               );
             }
+            if (aliased.byteLength > 0) {
+              recordExpressionResolution(modules, moduleIndex, tree, index, aliased, inout evidence);
+              return aliased;
+            }
             return candidateType;
+          }
+          if (variantIndex < shape.variants.length) {
+            const displayed = sourceTypeDisplayName(modules, moduleIndex, candidateType);
+            throw missingPayloadError(module, tree, index, displayed, memberName);
           }
           // `Level.middle` or `json.JsonValue.null`: no such variant. A
           // header's enum reads on, as its constants may be named otherwise.
@@ -12913,6 +12968,26 @@ function inferExpressionNodeKind(
       try requireObjectiveCClassValue(module, modules, moduleIndex, tree, index);
       try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
       try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
+      if (moduleSymbolIndex(modules[moduleIndex], candidateType) >= modules[moduleIndex].symbols.length) {
+        if (candidateType == "Option" && memberName == "some") {
+          throw missingPayloadError(module, tree, index, candidateType, memberName);
+        }
+        if (candidateType == "Result" && (memberName == "success" || memberName == "failure")) {
+          const placeType = contextualExpectedType(bindings, tree, index);
+          const expectedResult = transparentTypeName(modules, moduleIndex, placeType);
+          match (genericTypeShape(expectedResult)) {
+            some(shape) => if (shape.base == "Result" && shape.arguments.length == 2) {
+              if (memberName == "failure" || shape.arguments[0] != "void") {
+                throw missingPayloadError(module, tree, index, candidateType, memberName);
+              }
+              recordExpressionResolution(modules, moduleIndex, tree, index, expectedResult, inout evidence);
+              return expectedResult;
+            }
+            none => {}
+          }
+          throw untypedResultError(module, tree, index, memberName);
+        }
+      }
       return "";
     }
     let receiverValueType = receiverType.copyBytes(0, receiverType.byteLength);
@@ -14853,11 +14928,30 @@ function inferExpressionNodeKind(
       && tree.nodes[calleeIndex].children.length == 1
     ) {
       const enumReceiverIndex = tree.nodes[calleeIndex].children[0];
-      const enumType = typeExpressionName(
+      let enumType = typeExpressionName(
         tree,
         enumReceiverIndex
       );
       const variantName = identifierLookupName(tree.nodes[calleeIndex].value);
+      if (enumType == "Result" && (variantName == "success" || variantName == "failure")
+        && moduleSymbolIndex(modules[moduleIndex], "Result") >= modules[moduleIndex].symbols.length) {
+        // `Result.success(value)` takes both types from where it is used: the
+        // value tells only one of them.
+        const placeType = contextualExpectedType(bindings, tree, index);
+        const expectedResult = transparentTypeName(modules, moduleIndex, placeType);
+        match (genericTypeShape(expectedResult)) {
+          some(generic) => if (generic.base == "Result" && generic.arguments.length == 2) enumType = copy expectedResult;
+          none => {}
+        }
+        if (enumType == "Result") throw untypedResultError(module, tree, calleeIndex, variantName);
+      } else {
+        const aliased = aliasedVariantOwner(modules, moduleIndex, enumType);
+        if (aliased.byteLength > 0) enumType = copy aliased;
+      }
+      if (enumType != typeExpressionName(tree, enumReceiverIndex)) {
+        // Lowering reads the type here, as the source names only part of it.
+        recordExpressionResolution(modules, moduleIndex, tree, index, enumType, inout evidence);
+      }
       if (enumType == "Option" && variantName == "fromNullable") {
         if (children.length != 2) {
           throw matchError(
@@ -15103,6 +15197,9 @@ function inferExpressionNodeKind(
                 inout bindings,
                 inout evidence
               );
+            } else if (buildsBareResult(tree, children[1])) {
+              actual = try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree,
+                children[1], expected, inout bindings, inout evidence);
             } else {
               actual = try inferExpressionNodeType(
                 module,

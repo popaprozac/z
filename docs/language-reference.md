@@ -928,7 +928,7 @@ text value.
 | Frozen owned collection | `readonly Array<T>`, `readonly Map<K, V>`, `readonly Set<T>` | Same owned storage after consuming zero-copy `freeze()`; read API only |
 | Borrowed collection | `Slice<T>` | Non-escaping pointer/length view over contiguous storage |
 | Optional value | `Option<T>` | Built-in `some`/`none` tagged value, niche-backed where representation permits |
-| Typed outcome | `Result<T, E>` | Built-in `success`/`failure` tagged value produced by `attempt` |
+| Typed outcome | `Result<T, E>` | Built-in `success`/`failure` tagged value, from `attempt` or written by hand |
 | Async handle | `Task<T>` or `Task<T, E>` | Owned structured task handle; the second form carries a typed error channel |
 | Weak identity | `Weak<T>` | Non-owning reference to an ARC-managed class or an Objective-C object, recovered through `upgrade()` |
 | Text construction | `TextBuffer` | Move-only mutable UTF-8 builder imported from `std/text` |
@@ -2452,6 +2452,22 @@ those names are variants, not global functions or reserved keywords. It may be
 written explicitly in parameter, field, local, and return annotations as well
 as inferred from `attempt`; explicit use materializes the same representation
 and does not depend on a throwing call appearing in the same module.
+
+Either variant can be written by hand, as `Option`'s can (native compiler only):
+to skip a call, or to keep an outcome for later. Both types may be left out
+where the place it goes to has them:
+
+```z
+const page = online ? (attempt load()) : Result<String, String>.success("");
+
+function parse(text: String): Result<i32, String> {
+  if (text.isEmpty) return Result.failure("empty");
+  return Result.success(4);
+}
+```
+
+`Result<void, E>.success` has no value. A function that can fail should
+usually declare `throws E`, so that its callers can use `try`.
 
 A `.zd` contract may project a conventional native integer status into this
 same error model without changing the ABI:
