@@ -485,6 +485,31 @@ export function traitValueWidening(
   return implementorTraitWidening(modules, moduleIndex, expected, actual);
 }
 
+// Whether `out` or `inout` can hand a variable of type `held` to a parameter of
+// type `expected`. The function may store any value of its parameter's type in
+// the variable, so one type is no better than the other: neither `NSURL` for
+// `NSURL | null`, nor a class for one that it extends.
+export function sharesVariableType(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in mode: String,
+  in expected: String,
+  in held: String
+): boolean {
+  if (held.byteLength == 0 || held == "__z_never" || equivalentTypes(modules, moduleIndex, expected, held)) return true;
+  if (
+    nativeFunctionSignaturesCompatible(modules, moduleIndex, expected, held)
+    && nativeFunctionSignaturesCompatible(modules, moduleIndex, held, expected)
+  ) return true;
+  // The Slice borrows the array's elements; the array itself isn't replaced.
+  if (mode == "inout" && compatibleSliceTypes(modules, moduleIndex, expected, held)) return true;
+  // A header's name for a number, and that number.
+  const heldNumber = verifiedForeignNumericUnderlyingType(modules, moduleIndex, held);
+  if (isNumericTypeName(expected) && heldNumber == expected) return true;
+  const expectedNumber = verifiedForeignNumericUnderlyingType(modules, moduleIndex, expected);
+  return isNumericTypeName(held) && expectedNumber == held;
+}
+
 export function requireExpressionType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,

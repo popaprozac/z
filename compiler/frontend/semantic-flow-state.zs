@@ -95,6 +95,16 @@ export struct NativeValueBinding {
   // The type the binding had before `instanceof` narrowed it: what an
   // assignment to it may store.
   narrowedFrom: String = "";
+  // A null check proved the value: without it the type has `| null` as well.
+  nullChecked: boolean = false;
+  // How often a call or an assignment took back what a check had proved, and
+  // where the last one is. Where paths meet, one that did ends it for both.
+  narrowingsEnded: usize = 0;
+  narrowingEndedAt: usize = 0;
+  // A closure that borrows the variable relies on what a check proved.
+  // shortcut: this stays set after the closure's last use, until a program
+  // needs to hand the variable over again in the same block.
+  narrowingCaptured: boolean = false;
   viewOwner: String = "";
   viewPath: String = "";
   viewLive: boolean = false;
@@ -139,6 +149,10 @@ export function copyValueBindings(
       classAliasIdentity: binding.classAliasIdentity,
       instanceNarrowed: binding.instanceNarrowed,
       narrowedFrom: copy binding.narrowedFrom,
+      nullChecked: binding.nullChecked,
+      narrowingsEnded: binding.narrowingsEnded,
+      narrowingEndedAt: binding.narrowingEndedAt,
+      narrowingCaptured: binding.narrowingCaptured,
       classAliasContained: binding.classAliasContained,
       viewOwner: binding.viewOwner.copyBytes(0, binding.viewOwner.byteLength),
       viewPath: binding.viewPath.copyBytes(0, binding.viewPath.byteLength),
@@ -595,6 +609,10 @@ export function setValueBindingClassAlias(
       classAliasIdentity: identity,
       instanceNarrowed: bindings[index].instanceNarrowed,
       narrowedFrom: copy bindings[index].narrowedFrom,
+      nullChecked: bindings[index].nullChecked,
+      narrowingsEnded: bindings[index].narrowingsEnded,
+      narrowingEndedAt: bindings[index].narrowingEndedAt,
+      narrowingCaptured: bindings[index].narrowingCaptured,
       classAliasContained: bindings[index].classAliasContained,
       viewOwner: bindings[index].viewOwner.copyBytes(
         0,
@@ -637,6 +655,10 @@ function replaceBindingClassAliasContained(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
     narrowedFrom: copy bindings[index].narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: contained,
     viewOwner: bindings[index].viewOwner.copyBytes(0, bindings[index].viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(0, bindings[index].viewPath.byteLength),
@@ -829,6 +851,10 @@ function replaceBindingInitialization(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
     narrowedFrom: copy bindings[index].narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -878,6 +904,10 @@ function replaceBindingType(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed,
     narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -918,6 +948,10 @@ function replaceBindingViewOwner(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
     narrowedFrom: copy bindings[index].narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: viewOwner.copyBytes(0, viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(
@@ -955,6 +989,10 @@ function replaceBindingViewPath(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
     narrowedFrom: copy bindings[index].narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -992,6 +1030,10 @@ function replaceBindingViewLive(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
     narrowedFrom: copy bindings[index].narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -1082,21 +1124,96 @@ export function valueBindingNarrowedFrom(
   return "";
 }
 
-// An assignment stored a value of another type: the binding has its
-// declared type again.
-export function endValueBindingNarrowing(
+// A null check proved that the binding holds a `typeName`, not null.
+export function narrowValueBindingToNonNull(
   inout bindings: Array<NativeValueBinding>,
-  in name: String
+  in name: String,
+  in typeName: String
 ): void {
   let index = bindings.length;
   while (index > 0) {
     index = index - 1;
     if (bindings[index].name != name) continue;
-    if (!bindings[index].instanceNarrowed) return;
-    const declared = copy bindings[index].narrowedFrom;
-    replaceBindingType(inout bindings, index, declared, false);
+    replaceBindingType(inout bindings, index, typeName, bindings[index].instanceNarrowed);
+    bindings[index].nullChecked = true;
     return;
   }
+}
+
+function declaredBindingType(in binding: NativeValueBinding): String {
+  const base = binding.instanceNarrowed ? copy binding.narrowedFrom : copy binding.typeName;
+  return binding.nullChecked ? `${base} | null` : base;
+}
+
+// The type a binding has without what checks have proved about its value, or
+// "" for an unknown name. A closure takes a captured one as it is: what was
+// proved outside doesn't end there.
+export function valueBindingDeclaredType(in bindings: Array<NativeValueBinding>, in name: String): String {
+  let captured = false;
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == "__z_native_closure_scope") captured = true;
+    if (bindings[index].name != name) continue;
+    return captured ? copy bindings[index].typeName : declaredBindingType(bindings[index]);
+  }
+  return "";
+}
+
+// A closure that borrows `name` counts on what a check proved about it.
+export function captureValueBindingNarrowing(inout bindings: Array<NativeValueBinding>, in name: String): void {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name != name) continue;
+    if (bindings[index].instanceNarrowed || bindings[index].nullChecked) bindings[index].narrowingCaptured = true;
+    return;
+  }
+}
+
+export function valueBindingNarrowingIsCaptured(in bindings: Array<NativeValueBinding>, in name: String): boolean {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) return bindings[index].narrowingCaptured;
+  }
+  return false;
+}
+
+function endBindingNarrowing(inout bindings: Array<NativeValueBinding>, index: usize): void {
+  const declared = declaredBindingType(bindings[index]);
+  replaceBindingType(inout bindings, index, declared, false);
+  bindings[index].nullChecked = false;
+}
+
+// The call or assignment at `offset` may have stored any value of the
+// binding's declared type: it has that type again.
+export function endValueBindingNarrowing(
+  inout bindings: Array<NativeValueBinding>,
+  in name: String,
+  offset: usize
+): void {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name != name) continue;
+    if (!bindings[index].instanceNarrowed && !bindings[index].nullChecked) return;
+    endBindingNarrowing(inout bindings, index);
+    bindings[index].narrowingsEnded = bindings[index].narrowingsEnded + 1;
+    bindings[index].narrowingEndedAt = offset;
+    return;
+  }
+}
+
+// Where the last call or assignment is that ended what a check had proved
+// about a binding, or 0.
+export function valueBindingNarrowingEndedAt(in bindings: Array<NativeValueBinding>, in name: String): usize {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name == name) return bindings[index].narrowingEndedAt;
+  }
+  return 0;
 }
 
 export function valueBindingIsInstanceNarrowed(
@@ -1151,6 +1268,10 @@ function replaceBindingOwnership(
     classAliasIdentity: bindings[index].classAliasIdentity,
     instanceNarrowed: bindings[index].instanceNarrowed,
     narrowedFrom: copy bindings[index].narrowedFrom,
+    nullChecked: bindings[index].nullChecked,
+    narrowingsEnded: bindings[index].narrowingsEnded,
+    narrowingEndedAt: bindings[index].narrowingEndedAt,
+    narrowingCaptured: bindings[index].narrowingCaptured,
     classAliasContained: bindings[index].classAliasContained,
     viewOwner: bindings[index].viewOwner.copyBytes(
       0,
@@ -1259,6 +1380,10 @@ export function borrowValueBindingInPlace(
         classAliasIdentity: bindings[index].classAliasIdentity,
         instanceNarrowed: bindings[index].instanceNarrowed,
         narrowedFrom: copy bindings[index].narrowedFrom,
+        nullChecked: bindings[index].nullChecked,
+        narrowingsEnded: bindings[index].narrowingsEnded,
+        narrowingEndedAt: bindings[index].narrowingEndedAt,
+        narrowingCaptured: bindings[index].narrowingCaptured,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1303,6 +1428,10 @@ export function borrowMatchValueBindingInPlace(
         classAliasIdentity: bindings[index].classAliasIdentity,
         instanceNarrowed: bindings[index].instanceNarrowed,
         narrowedFrom: copy bindings[index].narrowedFrom,
+        nullChecked: bindings[index].nullChecked,
+        narrowingsEnded: bindings[index].narrowingsEnded,
+        narrowingEndedAt: bindings[index].narrowingEndedAt,
+        narrowingCaptured: bindings[index].narrowingCaptured,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1344,6 +1473,10 @@ export function borrowClosureBindingInPlace(
         classAliasIdentity: bindings[index].classAliasIdentity,
         instanceNarrowed: bindings[index].instanceNarrowed,
         narrowedFrom: copy bindings[index].narrowedFrom,
+        nullChecked: bindings[index].nullChecked,
+        narrowingsEnded: bindings[index].narrowingsEnded,
+        narrowingEndedAt: bindings[index].narrowingEndedAt,
+        narrowingCaptured: bindings[index].narrowingCaptured,
         classAliasContained: bindings[index].classAliasContained,
         viewOwner: bindings[index].viewOwner.copyBytes(
           0,
@@ -1414,6 +1547,10 @@ export function copyBindingFlowStates(
       classAliasIdentity: source[index].classAliasIdentity,
       instanceNarrowed: source[index].instanceNarrowed,
       narrowedFrom: copy source[index].narrowedFrom,
+      nullChecked: source[index].nullChecked,
+      narrowingsEnded: source[index].narrowingsEnded,
+      narrowingEndedAt: source[index].narrowingEndedAt,
+      narrowingCaptured: source[index].narrowingCaptured,
       classAliasContained: source[index].classAliasContained,
       viewOwner: source[index].viewOwner.copyBytes(
         0,
@@ -1456,9 +1593,18 @@ export function copyBindingNarrowing(
       target[index].typeName = copy source[index].typeName;
       target[index].instanceNarrowed = source[index].instanceNarrowed;
       target[index].narrowedFrom = copy source[index].narrowedFrom;
+      target[index].nullChecked = source[index].nullChecked;
+      target[index].narrowingsEnded = source[index].narrowingsEnded;
+      target[index].narrowingEndedAt = source[index].narrowingEndedAt;
     }
     index = index + 1;
   }
+}
+
+function joinNarrowingEnd(inout target: Array<NativeValueBinding>, index: usize, in source: NativeValueBinding): void {
+  if (source.narrowingsEnded <= target[index].narrowingsEnded) return;
+  target[index].narrowingsEnded = source.narrowingsEnded;
+  target[index].narrowingEndedAt = source.narrowingEndedAt;
 }
 
 export function mergeBindingFlowStates(
@@ -1485,9 +1631,24 @@ export function mergeBindingFlowStates(
       // still holds it.
       const mergedLoans = mergeTaskLoanText(left[index].typeName, right[index].typeName);
       replaceBindingType(inout target, index, mergedLoans, false);
-    } else if (left[index].typeName == right[index].typeName) {
-      replaceBindingType(inout target, index, left[index].typeName,
-        left[index].instanceNarrowed && right[index].instanceNarrowed);
+    } else {
+      const ended = left[index].narrowingsEnded != target[index].narrowingsEnded
+        || right[index].narrowingsEnded != target[index].narrowingsEnded;
+      if (left[index].typeName == right[index].typeName) {
+        replaceBindingType(inout target, index, left[index].typeName,
+          left[index].instanceNarrowed && right[index].instanceNarrowed);
+        target[index].nullChecked = left[index].nullChecked;
+        if (target[index].instanceNarrowed) {
+          target[index].narrowedFrom = copy left[index].narrowedFrom;
+        } else if (left[index].instanceNarrowed) {
+          const declared = declaredBindingType(left[index]);
+          target[index].nullChecked = declared == `${left[index].typeName} | null`;
+        }
+      } else if (ended) {
+        endBindingNarrowing(inout target, index);
+      }
+      joinNarrowingEnd(inout target, index, left[index]);
+      joinNarrowingEnd(inout target, index, right[index]);
     }
     const mergedAlias: usize = left[index].classAliasIdentity
       == right[index].classAliasIdentity
@@ -1561,8 +1722,8 @@ export function joinBindingFlowStates(
 }
 
 // Joins the ownership and initialization of `incoming`, another state that
-// reaches the same point, into each binding of `target`, and answers whether
-// that changed any.
+// reaches the same point, into each binding of `target`, and what it no longer
+// proves. Answers whether that changed any.
 export function joinBindingOwnership(
   inout target: Array<NativeValueBinding>,
   in incoming: Array<NativeValueBinding>
@@ -1590,13 +1751,20 @@ export function joinBindingOwnership(
       replaceBindingInitialization(inout target, index, initialization);
       changed = true;
     }
+    if (incoming[index].narrowingsEnded > target[index].narrowingsEnded) {
+      if (target[index].typeName != incoming[index].typeName) {
+        endBindingNarrowing(inout target, index);
+        changed = true;
+      }
+      joinNarrowingEnd(inout target, index, incoming[index]);
+    }
     index = index + 1;
   }
   return changed;
 }
 
 // Gives the first `count` bindings of `target` their ownership and
-// initialization in `source`.
+// initialization in `source`, and drops what `source` no longer proves.
 export function copyBindingOwnership(
   inout target: Array<NativeValueBinding>,
   in source: Array<NativeValueBinding>,
@@ -1608,6 +1776,10 @@ export function copyBindingOwnership(
     setBindingMoveSite(inout target, index, source[index].movedLine, source[index].movedColumn,
       source[index].movedLength);
     replaceBindingInitialization(inout target, index, source[index].initialization);
+    if (source[index].narrowingsEnded > target[index].narrowingsEnded) {
+      if (target[index].typeName != source[index].typeName) endBindingNarrowing(inout target, index);
+      joinNarrowingEnd(inout target, index, source[index]);
+    }
     index = index + 1;
   }
 }

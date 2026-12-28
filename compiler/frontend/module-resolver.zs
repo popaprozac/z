@@ -189,6 +189,7 @@ import {
   setValueBindingOwnership,
   markValueBindingMoved,
   narrowValueBindingToInstance,
+  narrowValueBindingToNonNull,
   setValueBindingType,
   setValueBindingViewOwner,
   valueBindingInitialization,
@@ -198,6 +199,10 @@ import {
   valueBindingIsMatchBorrowed,
   valueBindingIsInstanceNarrowed,
   valueBindingNarrowedFrom,
+  valueBindingDeclaredType,
+  valueBindingNarrowingEndedAt,
+  valueBindingNarrowingIsCaptured,
+  captureValueBindingNarrowing,
   endValueBindingNarrowing,
   valueBindingIsMutable,
   hasValueBinding,
@@ -241,6 +246,7 @@ import {
   nativeBorrowedCallbackType,
   requireExpressionSyntaxType,
   requireExpressionType,
+  sharesVariableType,
   verifiedForeignNumericUnderlyingType,
 } from "./semantic-expression-types.zs";
 import { integerLiteralFits } from "./numeric-literal.zs";
@@ -6028,8 +6034,122 @@ function inferExpressionNodeTypeExpected(
   return inferred;
 }
 
+// What `value == null` compares. A variable that a check already proved can be
+// checked again: in a loop, a call further down may take the proof back.
+function typeBeforeNullCheck(
+  in tree: ExpressionTree, index: usize, in held: String, in bindings: Array<NativeValueBinding>
+): String {
+  if (tree.nodes[index].kind != ExpressionKind.identifierExpression) return copy held;
+  const name = identifierLookupName(tree.nodes[index].value);
+  const declared = valueBindingDeclaredType(bindings, name);
+  if (isNullableTypeName(declared)) return declared;
+  return copy held;
+}
+
+// `out` and `inout` hand over the variable itself, so it must have the
+// parameter's own type.
+function requireVariableType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in mode: String,
+  in expected: String,
+  in held: String,
+  inout bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const bindingIndex = expressionCapabilityBindingIndex(tree, index);
+  const name = identifierLookupName(tree.nodes[bindingIndex].value);
+  const whole = projectedFieldCount(tree, index) == 0;
+  const narrowedByClass = whole && valueBindingIsInstanceNarrowed(bindings, name);
+  if (sharesVariableType(modules, moduleIndex, mode, expected, held)) {
+    if (!narrowedByClass) return;
+    const narrowed = sourceTypeDisplayName(modules, moduleIndex, held);
+    const base = valueBindingNarrowedFrom(bindings, name);
+    const baseName = sourceTypeDisplayName(modules, moduleIndex, base);
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `${mode} parameter of type ${narrowed} needs a ${narrowed} binding, found ${baseName}; instanceof tells what "${name}" holds, not what it is`,
+      tree.nodes[index].line,
+      tree.nodes[index].column
+    );
+  }
+  let variable = copy held;
+  if (whole) {
+    // A check may have proved more than the variable's type says. The function
+    // may store any value of that type again, so this ends what was proved.
+    const declared = valueBindingDeclaredType(bindings, name);
+    if (declared.byteLength > 0 && declared != held) {
+      if (sharesVariableType(modules, moduleIndex, mode, expected, declared)) {
+        if (valueBindingNarrowingIsCaptured(bindings, name)) {
+          const proved = sourceTypeDisplayName(modules, moduleIndex, held);
+          const own = sourceTypeDisplayName(modules, moduleIndex, declared);
+          throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            module.path,
+            `${mode} parameter of type ${own} could change "${name}", which a closure borrows as ${proved}; use a move closure`,
+            tree.nodes[index].line,
+            tree.nodes[index].column
+          );
+        }
+        endValueBindingNarrowing(inout bindings, name, tree.nodes[bindingIndex].offset);
+        return;
+      }
+      variable = copy declared;
+    }
+  }
+  const widening = traitValueWidening(modules, moduleIndex, expected, held, bindings);
+  if (widening.byteLength == 0) {
+    try requireExpressionType(module, modules, moduleIndex, tree, index, expected, held, bindings);
+  }
+  const wanted = sourceTypeDisplayName(modules, moduleIndex, expected);
+  const found = sourceTypeDisplayName(modules, moduleIndex, variable);
+  const kind = widening.byteLength > 0 ? "trait type" : "type";
+  let stored = `any ${wanted}`;
+  if (widening.byteLength > 0) stored = "a different implementor";
+  else if (isNullableTypeName(expected)) stored = "null";
+  throw resolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    module.path,
+    `${mode} parameter of ${kind} ${wanted} needs a ${wanted} binding, found ${found}; the callee could store ${stored}`,
+    tree.nodes[index].line,
+    tree.nodes[index].column
+  );
+}
+
+function containsOffset(in tree: ExpressionTree, index: usize, offset: usize): boolean {
+  if (tree.nodes[index].offset == offset) return true;
+  const children = copyIndices(tree.nodes[index].children);
+  for (const child of children) {
+    if (containsOffset(tree, child, offset)) return true;
+  }
+  return false;
+}
+
+// Narrows what the whole condition at `root` proves. A check doesn't count
+// when a call after it in that condition may have stored another value, as in
+// `value != null && refill(out value)`.
+function narrowCondition(
+  in tree: ExpressionTree,
+  root: usize,
+  conditionIsTrue: boolean,
+  inout bindings: Array<NativeValueBinding>
+): void {
+  applyConditionNarrowing(tree, root, root, conditionIsTrue, inout bindings);
+}
+
+function checkIsStale(
+  in tree: ExpressionTree, root: usize, check: usize, in name: String, in bindings: Array<NativeValueBinding>
+): boolean {
+  const ended = valueBindingNarrowingEndedAt(bindings, name);
+  return ended > tree.nodes[check].offset && containsOffset(tree, root, ended);
+}
+
 function applyConditionNarrowing(
   in tree: ExpressionTree,
+  root: usize,
   index: usize,
   conditionIsTrue: boolean,
   inout bindings: Array<NativeValueBinding>
@@ -6043,6 +6163,7 @@ function applyConditionNarrowing(
   ) {
     applyConditionNarrowing(
       tree,
+      root,
       children[0],
       !conditionIsTrue,
       inout bindings
@@ -6054,13 +6175,13 @@ function applyConditionNarrowing(
     || children.length != 2
   ) return;
   if (node.value == "&&" && conditionIsTrue) {
-    applyConditionNarrowing(tree, children[0], true, inout bindings);
-    applyConditionNarrowing(tree, children[1], true, inout bindings);
+    applyConditionNarrowing(tree, root, children[0], true, inout bindings);
+    applyConditionNarrowing(tree, root, children[1], true, inout bindings);
     return;
   }
   if (node.value == "||" && !conditionIsTrue) {
-    applyConditionNarrowing(tree, children[0], false, inout bindings);
-    applyConditionNarrowing(tree, children[1], false, inout bindings);
+    applyConditionNarrowing(tree, root, children[0], false, inout bindings);
+    applyConditionNarrowing(tree, root, children[1], false, inout bindings);
     return;
   }
   const left = children[0];
@@ -6073,7 +6194,7 @@ function applyConditionNarrowing(
       const target = typeExpressionName(tree, right);
       if (target.byteLength > 0) {
         const name = identifierLookupName(tree.nodes[left].value);
-        narrowValueBindingToInstance(inout bindings, name, target);
+        if (!checkIsStale(tree, root, left, name, bindings)) narrowValueBindingToInstance(inout bindings, name, target);
       }
     }
     return;
@@ -6096,8 +6217,8 @@ function applyConditionNarrowing(
   const bindingName = identifierLookupName(tree.nodes[bindingNode].value);
   const currentType = valueBindingType(bindings, bindingName);
   const target = nullableTargetType(currentType);
-  if (target.byteLength > 0) {
-    setValueBindingType(inout bindings, bindingName, target);
+  if (target.byteLength > 0 && !checkIsStale(tree, root, bindingNode, bindingName, bindings)) {
+    narrowValueBindingToNonNull(inout bindings, bindingName, target);
   }
 }
 
@@ -10299,6 +10420,12 @@ function inferSignatureCallType(
     // A parameter the call makes `void` has no value to take.
     if (expected == "void") throw genericCallError(module, tree, argumentNodes[parameterIndex],
       "void is not a value type");
+    if (signature.parameterModes[parameterIndex] == "inout" || signature.parameterModes[parameterIndex] == "out") {
+      try requireVariableType(module, modules, moduleIndex, tree, argumentNodes[parameterIndex],
+        signature.parameterModes[parameterIndex], expected, argumentTypes[parameterIndex], inout bindings);
+      parameterIndex = parameterIndex + 1;
+      continue;
+    }
     let requiredExpected = expected.copyBytes(0, expected.byteLength);
     if (signature.parameterModes[parameterIndex] == "in" && !suspends
       && tree.nodes[argumentNodes[parameterIndex]].kind == ExpressionKind.closureExpression) {
@@ -10352,22 +10479,6 @@ function inferSignatureCallType(
     ) {
       parameterIndex = parameterIndex + 1;
       continue;
-    }
-    // The callee may store a different implementor through an inout trait
-    // parameter, so a concrete argument does not widen there.
-    const inoutWidening = signature.parameterModes[parameterIndex] == "inout"
-      ? traitValueWidening(modules, moduleIndex, requiredExpected, argumentTypes[parameterIndex], bindings)
-      : "";
-    if (inoutWidening.byteLength > 0) {
-      const traitDisplay = sourceTypeDisplayName(modules, moduleIndex, requiredExpected);
-      const concreteDisplay = sourceTypeDisplayName(modules, moduleIndex, argumentTypes[parameterIndex]);
-      throw resolutionError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        `inout parameter of trait type ${traitDisplay} needs a ${traitDisplay} binding, found ${concreteDisplay}; the callee could store a different implementor`,
-        tree.nodes[argumentNodes[parameterIndex]].line,
-        tree.nodes[argumentNodes[parameterIndex]].column
-      );
     }
     try requireExpressionType(
       module,
@@ -13266,7 +13377,7 @@ function inferExpressionNodeKind(
     if (value == "&&" || value == "||") {
       const beforeRight = copyValueBindings(bindings);
       let rightBindings = copyValueBindings(bindings);
-      applyConditionNarrowing(
+      narrowCondition(
         tree,
         children[0],
         value == "&&",
@@ -13345,6 +13456,8 @@ function inferExpressionNodeKind(
     }
     left = boundObjectiveCClass(modules, moduleIndex, bindings, left);
     right = boundObjectiveCClass(modules, moduleIndex, bindings, right);
+    if (right == "null") left = typeBeforeNullCheck(tree, children[0], left, bindings);
+    else if (left == "null") right = typeBeforeNullCheck(tree, children[1], right, bindings);
     const result = try binaryOperatorType(
       module,
       modules,
@@ -13918,8 +14031,8 @@ function inferExpressionNodeKind(
     let elseBindings = copyValueBindings(bindings);
     markRegionControlFlow(inout thenBindings, "branch");
     markRegionControlFlow(inout elseBindings, "branch");
-    applyConditionNarrowing(tree, children[0], true, inout thenBindings);
-    applyConditionNarrowing(tree, children[0], false, inout elseBindings);
+    narrowCondition(tree, children[0], true, inout thenBindings);
+    narrowCondition(tree, children[0], false, inout elseBindings);
     const expectedType = contextualExpectedType(bindings, tree, index);
     const thenType = try inferExpressionNodeTypeExpected(
       module,
@@ -14418,6 +14531,7 @@ function inferExpressionNodeKind(
           }
         }
       } else {
+        captureValueBindingNarrowing(inout bindings, capture);
         let visiting = Array<String>();
         if (typeHasCleanup(modules, moduleIndex, captureType, visiting)) {
           borrowClosureBindingInPlace(inout closureBindings, capture);
@@ -20020,7 +20134,7 @@ function checkStatement(
           );
         }
         if (narrowedAssignment.byteLength > 0 && actual != narrowedAssignment) {
-          endValueBindingNarrowing(inout bindings, assignmentBinding);
+          endValueBindingNarrowing(inout bindings, assignmentBinding, 0);
         }
         let consumedType = expected.copyBytes(0, expected.byteLength);
         if (consumedType.byteLength == 0) {
@@ -20536,13 +20650,13 @@ function checkStatement(
       some(condition) => match (in condition.tree) {
         some(tree) => {
           const root = tree.root;
-          applyConditionNarrowing(
+          narrowCondition(
             tree,
             root,
             true,
             inout thenBindings
           );
-          applyConditionNarrowing(
+          narrowCondition(
             tree,
             root,
             false,
