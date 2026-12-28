@@ -2370,6 +2370,27 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${intrinsicCallVariant}:9:${column}: error: ${message}`,
     ), `${statement}: ${check.stderr}`);
   }
+  // An enum or a trait called like a struct: an object literal had no type to
+  // take, which stopped the compiler.
+  const typeCallVariant = resolve(directory, "type-call-variant.zs");
+  for (const [expression, message] of [
+    ['Icon({ name: "star" })', "Icon is an enum and cannot be called; name one of its cases, such as Icon.star"],
+    ["Icon()", "Icon is an enum and cannot be called; name one of its cases, such as Icon.star"],
+    ["Glyph(1)", "Icon is an enum and cannot be called; name one of its cases, such as Icon.star"],
+    ["Sized({ length: 1 })", "Sized is a trait and cannot be called; construct a type that implements it"],
+    ["count(Array<Sized>(Icon({ length: 1 })))", "Icon is an enum and cannot be called; name one of its cases, such as Icon.star"],
+    ["count(Array<Sized>(Label({ length: 1 })))", ""],
+  ] as const) {
+    writeFileSync(typeCallVariant, [
+      "enum Icon { star, home }", "type Glyph = Icon;", "trait Sized { function size(): i32; }",
+      "struct Label implements Sized { length: i32; function size(): i32 { return this.length; } }",
+      "function count(items: Array<Sized>): i32 { return i32(items.length); }",
+      `function main(): i32 {\n  const made = ${expression};\n  return 0;\n}`, "",
+    ].join("\n"));
+    const check = spawnSync(driver, ["check", typeCallVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, message === "" ? 0 : 1, `${expression}: ${check.stderr}`);
+    assert.ok(check.stderr.includes(message), `${expression}: ${check.stderr}`);
+  }
   // append, appendRepeated, and copyWithin copy elements as a block. A
   // function value may own an environment, so an element that is one, or
   // holds one, is refused: the copy would make a second owner.
@@ -4679,6 +4700,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n"));
   // So does an async one, whose call then runs in a task around the function's
   // own: the result moves out once, and cancelling the call unwinds it.
+  const importedFields = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-imported-throwing-fields/main.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(importedFields.status, 0, importedFields.stderr);
+  assert.equal(importedFields.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "plain 2/0", "both/21", "stacked/0", "stacked/0", "named/0", "not ready: late", "after/0", "title", "pressed 3", "row/0", "",
+  ].join("\n"));
   const asyncWideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-function-widening/main.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
