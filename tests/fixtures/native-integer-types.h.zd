@@ -12,4 +12,7 @@ declare module "native-integer-types.h" {
   export function zint_twice(inout value: _): _;
   export function zint_check(in value: _): void throws _ { success 0; }
   export function zint_same(in value: _, in count: _): _;
+  export function zint_empty(in area: _): _;
+  export function zint_area(in reader: _, out area: _): _;
+  export function zint_widen(inout area: _): _;
 }

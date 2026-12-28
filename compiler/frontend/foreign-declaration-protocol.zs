@@ -469,6 +469,18 @@ function buildForeignTypeIndices(
         constTagged,
         index
       );
+      // `struct tagRECT *` is a pointer to `RECT` too.
+      let tag = "";
+      match (in module.types[index].canonicalNativeName) {
+        some(name) => tag = copy name;
+        none => {}
+      }
+      if (tag.byteLength > 0) {
+        const mutableTag = indexedRecordPointerName(tag, false, true);
+        const constTag = indexedRecordPointerName(tag, true, true);
+        indexName(inout module.mutableRecordPointerIndices, mutableTag, index);
+        indexName(inout module.constRecordPointerIndices, constTag, index);
+      }
     }
     index = index + 1;
   }
