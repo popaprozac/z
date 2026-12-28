@@ -563,6 +563,10 @@ export struct LoweredExpression {
   // An awaited child started on another executor (`thread.main`): a placed
   // block's lifted frame, hopped there and awaited across executors.
   placedExecutor: String = "";
+  // On an awaited call or a spawned task, or on the method call it starts:
+  // the expressions that take a reference to what it is lent. The frame keeps
+  // those until the child is done.
+  frameHolds: Array<usize> = Array<usize>();
   closureParameterCount: usize = 0;
   closureParameterModes: Array<String> = Array<String>();
   closureParameterTypes: Array<LoweredType> = Array<LoweredType>();
@@ -9661,6 +9665,16 @@ function holdsEachStep(in statement: LoweredStatement): boolean {
     || (statement.labels.length >= 4 && statement.labels[1] == "iterator");
 }
 
+// The type of what a hold's expression took.
+export function heldPlaceType(in taken: LoweredExpression): LoweredType {
+  let kind = LoweredTypeKind.classType;
+  if (expressionHasLabel(taken, "trait")) kind = LoweredTypeKind.traitType;
+  if (expressionHasLabel(taken, "function")) kind = LoweredTypeKind.functionType;
+  if (expressionHasLabel(taken, "mutex")) kind = LoweredTypeKind.mutexType;
+  if (expressionHasLabel(taken, "handle")) kind = LoweredTypeKind.foreignHandleType;
+  return LoweredType({ kind, name: copy taken.value });
+}
+
 // Releases what a `for` over a collection or a `match` reads its place through.
 export function heldPlaceCleanup(in statement: LoweredStatement, in expressions: Array<LoweredExpression>): Option<LoweredCleanup> {
   if (statement.kind != LoweredStatementKind.matchStatement
@@ -9678,10 +9692,7 @@ function heldReferenceCleanup(in statement: LoweredStatement, in expressions: Ar
   return match (in statement.secondExpression) {
     some(taken) => Option.some(LoweredCleanup({
       name: heldPlaceName(taken),
-      type: LoweredType({
-        kind: expressionHasLabel(expressions[taken], "trait") ? LoweredTypeKind.traitType : LoweredTypeKind.classType,
-        name: copy expressions[taken].value,
-      }),
+      type: heldPlaceType(expressions[taken]),
       guard: "",
     }));
     none => Option<LoweredCleanup>.none;
@@ -9718,6 +9729,53 @@ function holdLentPlace(
   if (owner.parent >= output.length) return value;
   const held = holdReference(importedTypes, owner.type, output[owner.parent].children[0], inout output);
   output[owner.parent].children[0] = held;
+  return value;
+}
+
+// `holdLentPlace` for a call that suspends: the frame takes the reference, as
+// the statement's own temporaries do not outlive the first suspension. Adds
+// the expression that takes it to `holds`.
+function holdAwaitedPlace(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in mode: String,
+  value: usize,
+  inout holds: Array<usize>,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if ((mode == "value" || mode == "move") && output[value].kind != LoweredExpressionKind.arraySlice) return value;
+  if (mode != "inout" && mode != "out" && readsReplaceablePlace(output, value)) {
+    const lent = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
+      && tree.nodes[input].children.length == 1 ? tree.nodes[input].children[0] : input;
+    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, lent)) {
+      some(resolved) => {
+        if (stringStartsWith(resolved, "view ")) return value;
+        const type = try lowerModuleTypeName(program, importedTypes, resolved);
+        if (typeIsCountedReference(importedTypes, type)) {
+          let label = "class";
+          if (type.kind == LoweredTypeKind.traitType) label = "trait";
+          if (type.kind == LoweredTypeKind.functionType) label = "function";
+          if (type.kind == LoweredTypeKind.mutexType) label = "mutex";
+          if (type.kind == LoweredTypeKind.foreignHandleType) label = "handle";
+          const taken = pushExpression(inout output, LoweredExpressionKind.retainValue,
+            type.name, Array<usize>(value), Array<String>(label));
+          holds.push(taken);
+          const name = heldPlaceName(taken);
+          return pushExpression(inout output, LoweredExpressionKind.localValue,
+            name, Array<usize>(), Array<String>());
+        }
+      }
+      none => {}
+    }
+  }
+  const owner = try holdStatementPlace(program, importedTypes, evidence, tree, input, value, inout output);
+  match (owner) {
+    some(taken) => holds.push(taken);
+    none => {}
+  }
   return value;
 }
 
@@ -14865,6 +14923,94 @@ function treeAwaitsChannel(
   return false;
 }
 
+// An async function whose awaited call or task is lent a counted reference read
+// from a field or element, or a place in the object read from one, runs in the
+// general frame, which keeps that object until the child is done.
+function functionAwaitLendsObject(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in declaration: FunctionDeclaration
+): boolean throws String {
+  if (!declaration.asynchronous) return false;
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let statementIndex: usize = 0;
+  for (const statement of declaration.body.nodes) {
+    statementIndex = statementIndex + 1;
+    if (closureOwned[statementIndex - 1]) continue;
+    if (try syntaxAwaitLendsObject(program, importedTypes, evidence, statement.expression)) return true;
+    if (try syntaxAwaitLendsObject(program, importedTypes, evidence, statement.secondExpression)) return true;
+  }
+  return false;
+}
+
+function syntaxAwaitLendsObject(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in syntax: Option<ExpressionSyntax>
+): boolean throws String {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => { return try treeAwaitLendsObject(program, importedTypes, evidence, tree, tree.root); }
+      none => {}
+    }
+    none => {}
+  }
+  return false;
+}
+
+function treeAwaitLendsObject(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, index: usize
+): boolean throws String {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.callExpression) {
+    const call = view tree.nodes[node.children[0]];
+    let argument: usize = 1;
+    while (argument < call.children.length) {
+      if (try argumentLendsObject(program, importedTypes, evidence, tree, call.children[argument])) return true;
+      argument = argument + 1;
+    }
+  }
+  for (const child of node.children) {
+    if (try treeAwaitLendsObject(program, importedTypes, evidence, tree, child)) return true;
+  }
+  return false;
+}
+
+// What `holdAwaitedPlace` takes a reference for, told from the source. An
+// argument passed by value counts too: the frame it asks for does no harm.
+function argumentLendsObject(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, argument: usize
+): boolean throws String {
+  let node = argument;
+  let first = true;
+  while (true) {
+    while (tree.nodes[node].kind == ExpressionKind.argumentReferenceExpression && tree.nodes[node].children.length == 1) {
+      node = tree.nodes[node].children[0];
+    }
+    const kind = tree.nodes[node].kind;
+    if ((kind != ExpressionKind.memberExpression && kind != ExpressionKind.indexExpression)
+      || tree.nodes[node].children.length == 0) return false;
+    const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, node)) {
+      some(name) => name;
+      none => "";
+    };
+    if (stringStartsWith(typeName, "view ")) return false;
+    if (typeName.byteLength > 0) {
+      const type = attempt lowerModuleTypeName(program, importedTypes, typeName);
+      const holds = match (in type) {
+        success(lowered) => first ? typeIsCountedReference(importedTypes, lowered) : lowered.kind == LoweredTypeKind.classType;
+        failure(_) => false;
+      };
+      if (holds) return true;
+    }
+    first = false;
+    node = tree.nodes[node].children[0];
+  }
+  return false;
+}
+
 // `sender.send(x)` as a channel send leaf: the endpoint, then the message the
 // leaf takes ownership of.
 function lowerChannelSend(
@@ -15332,6 +15478,7 @@ function lowerAsyncMethodTailCall(
     Array<usize>(receiver),
     Array<String>()
   );
+  let holds = Array<usize>();
   let children = Array<usize>();
   children.push(receiver);
   const parameterModes = resolvedCallParameterModes(
@@ -15378,6 +15525,8 @@ function lowerAsyncMethodTailCall(
     }
     if (parameterModes.length >= argument) {
       value = lendStoredCallable(tree, argumentInput, parameterModes[argument - 1], value, output);
+      value = try holdAwaitedPlace(program, importedTypes, evidence, tree, argumentInput,
+        parameterModes[argument - 1], value, inout holds, inout output);
     }
     if (
       parameterModes.length >= argument
@@ -15403,13 +15552,15 @@ function lowerAsyncMethodTailCall(
   }
   const methodName = resolvedMemberName(evidence, tree, index, sourceMethodName);
   const target = userMethodTarget(receiverType.name, methodName, genericMethodSuffix);
-  return pushExpression(
+  const lowered = pushExpression(
     inout output,
     LoweredExpressionKind.methodCall,
     target,
     children,
     labels
   );
+  output[lowered].frameHolds = move holds;
+  return lowered;
 }
 
 function lowerExpression(
@@ -15777,6 +15928,7 @@ function lowerDirectAsyncFunctionCall(
   preserveCallTargetIdentity(
     evidence, tree, taskInput, callable, inout output
   );
+  let holds = Array<usize>();
   let children = Array<usize>();
   children.push(callable);
   let labels = Array<String>();
@@ -15805,6 +15957,8 @@ function lowerDirectAsyncFunctionCall(
       value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
         resolution.parameterTypes[argument], value, inout output);
     }
+    value = try holdAwaitedPlace(program, importedTypes, evidence, tree, argumentInput,
+      resolution.parameterModes[argument], value, inout holds, inout output);
     if (resolution.parameterModes[argument] == "value") {
       value = try wrapOwnedStorage(
         program,
@@ -15823,13 +15977,15 @@ function lowerDirectAsyncFunctionCall(
     ));
     argument = argument + 1;
   }
-  return pushExpression(
+  const lowered = pushExpression(
     inout output,
     kind,
     callableIdentity,
     children,
     labels
   );
+  output[lowered].frameHolds = move holds;
+  return lowered;
 }
 
 // Whether `index` is a member read or a call through `?.`.
@@ -17768,6 +17924,7 @@ function lowerExpressionNode(
     );
     children.push(callable);
     let labels = Array<String>();
+    let holds = Array<usize>();
     let argument: usize = 0;
     while (argument < signature.parameterTypes.length) {
       const argumentInput = tree.nodes[taskInput].children[argument + 1];
@@ -17781,6 +17938,8 @@ function lowerExpressionNode(
         inout output
       );
       value = lendStoredCallable(tree, argumentInput, signature.parameterModes[argument], value, output);
+      value = try holdAwaitedPlace(program, importedTypes, evidence, tree, argumentInput,
+        signature.parameterModes[argument], value, inout holds, inout output);
       if (signature.parameterModes[argument] == "value") {
         value = try wrapOwnedStorage(
           program,
@@ -17804,13 +17963,15 @@ function lowerExpressionNode(
       importedTypes,
       signature
     );
-    return pushExpression(
+    const spawned = pushExpression(
       inout output,
       LoweredExpressionKind.asyncFunctionTask,
       callableIdentity,
       children,
       labels
     );
+    output[spawned].frameHolds = move holds;
+    return spawned;
   }
   if (tree.nodes[index].kind == ExpressionKind.awaitExpression) {
     if (tree.nodes[index].children.length != 1) {
@@ -18025,6 +18186,7 @@ function lowerExpressionNode(
             );
             children.push(callable);
             let labels = Array<String>();
+            let holds = Array<usize>();
             let argument: usize = 0;
             while (argument < signature.parameterTypes.length) {
               const argumentInput = tree.nodes[taskInput].children[
@@ -18040,6 +18202,8 @@ function lowerExpressionNode(
                 inout output
               );
               value = lendStoredCallable(tree, argumentInput, signature.parameterModes[argument], value, output);
+              value = try holdAwaitedPlace(program, importedTypes, evidence, tree, argumentInput,
+                signature.parameterModes[argument], value, inout holds, inout output);
               if (signature.parameterModes[argument] == "value") {
                 value = try wrapOwnedStorage(
                   program,
@@ -18063,13 +18227,15 @@ function lowerExpressionNode(
               importedTypes,
               signature
             );
-            return pushExpression(
+            const awaited = pushExpression(
               inout output,
               LoweredExpressionKind.asyncFunctionAwait,
               callableIdentity,
               children,
               labels
             );
+            output[awaited].frameHolds = move holds;
+            return awaited;
           }
         }
         none => {}
@@ -37767,7 +37933,8 @@ function lowerFunction(
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
       || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
       || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
-      || functionAwaitsChannel(program, importedTypes, evidence, declaration);
+      || functionAwaitsChannel(program, importedTypes, evidence, declaration)
+      || try functionAwaitLendsObject(program, importedTypes, evidence, declaration);
     let firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
       && functionUsesFirstTierSchedulerYield(program, declaration);
     // The first tier carries cleanup-free values and no error, as the
@@ -38017,7 +38184,8 @@ function lowerFunction(
   if (declaration.name == "main" && receiverName.byteLength == 0 && !yieldFrame
     && (functionContainsFrameDelay(program, declaration) || functionContainsFrameSpawn(declaration)
       || functionAwaitsStreamStep(declaration) || functionContainsNamedScope(declaration)
-      || functionAwaitsChannel(program, importedTypes, evidence, declaration))
+      || functionAwaitsChannel(program, importedTypes, evidence, declaration)
+      || try functionAwaitLendsObject(program, importedTypes, evidence, declaration))
     && functionUsesGeneralFrame(program, declaration)) generalFrame = true;
   if ((yieldFrame || generalFrame) && asyncSuspension.byteLength == 0) asyncSuspension = "yield-frame";
   // A synchronous generator's body is a frame too: its owners live there and
@@ -38554,6 +38722,13 @@ function lowerFunction(
   const returnsView = isPointerViewTypeName(declaration.returnType.name)
     && returnType.kind == LoweredTypeKind.structType;
   if (asyncSuspension == "yield-frame") markFrameTaskJoins(inout expressions, statements);
+  else {
+    for (const expression of expressions) {
+      if (expression.frameHolds.length > 0) {
+        throw `native lowering cannot keep the object an awaited call in ${declaration.name} is lent; read it into a local first`;
+      }
+    }
+  }
   return LoweredFunction({
     overloadedTraitMethod: receiverName.byteLength > 0
       && containsString(evidence.overloadedTraitMethods, semanticOwnerName),

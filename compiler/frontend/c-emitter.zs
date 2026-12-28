@@ -2,8 +2,8 @@
 
 import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
-import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, heldPlaceCleanup, heldPlaceName, heldStepCleanup,
-  loopStepsStoredIterator,
+import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, heldPlaceCleanup, heldPlaceName, heldPlaceType,
+  heldStepCleanup, loopStepsStoredIterator,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -13995,9 +13995,14 @@ function appendYieldFrameSpawn(
 ): void throws String {
   const spawned = view declaration.expressions[expression];
   const slot = yieldFrameSpawnSlot(declaration, statementIndex);
+  const holds = yieldFrameHolds(declaration, expression);
   appendIndent(inout output, depth);
   output.append("{\n");
   try appendBorrowedTemporaryInitializers(inout output, declaration, expression, depth);
+  for (const taken of holds) {
+    try appendBorrowedTemporaryInitializers(inout output, declaration, taken, depth);
+  }
+  appendYieldFrameHoldReleases(inout output, declaration, expression, depth);
   appendIndent(inout output, depth);
   output.append(`if (${slot}.task != NULL) abort();\n`);
   if (!(spawned.labels.length > 0 && spawned.labels[0] == "method")) {
@@ -14011,6 +14016,7 @@ function appendYieldFrameSpawn(
     // A method child starts through its spawn-site helper.
     const method = view declaration.expressions[spawned.children[0]];
     if (method.kind != LoweredExpressionKind.methodCall) throw "native async frame spawns Z methods only in this tier";
+    const childType = try yieldFrameChildFunctionType(program, declaration, expression);
     output.append(`${slot} = `);
     appendAsyncCallableAwaitHelperName(inout output, declaration, expression);
     output.append("_start_invocation(task->executor");
@@ -14021,11 +14027,11 @@ function appendYieldFrameSpawn(
       const borrowed = argument > 0 && method.labels.length > labelIndex
         && (method.labels[labelIndex] == "in" || method.labels[labelIndex] == "inout" || method.labels[labelIndex] == "out");
       if (borrowed) {
-        if (!yieldFrameBorrowPlace(declaration, method.children[argument])) {
+        if (!yieldFrameLendsPlace(program, declaration, method.children[argument], childType.parameters[argument - 1].type)) {
           throw "native async frame method borrows require named storage in this tier";
         }
-        try appendAddressOf(inout output, declaration, method.children[argument]);
-      } else try appendExpression(inout output, declaration, method.children[argument]);
+        try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], true);
+      } else try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], false);
       argument = argument + 1;
     }
     output.append(");\n");
@@ -14035,14 +14041,17 @@ function appendYieldFrameSpawn(
     output.append(`${slot} = z_stage1_async_hop_start(task->executor, Z_${spawned.value}_start(`);
     try appendExpression(inout output, declaration, spawned.children[0]);
     output.append(", z_stage1_async_main_executor()");
-    try appendYieldFrameChildArguments(inout output, declaration, statementIndex, expression, true);
+    try appendYieldFrameChildArguments(inout output, program, declaration, statementIndex, expression, true);
     output.append("));\n");
   } else {
     output.append(`${slot} = Z_${spawned.value}_start(`);
     try appendExpression(inout output, declaration, spawned.children[0]);
     output.append(", task->executor");
-    try appendYieldFrameChildArguments(inout output, declaration, statementIndex, expression, true);
+    try appendYieldFrameChildArguments(inout output, program, declaration, statementIndex, expression, true);
     output.append(");\n");
+  }
+  for (const taken of holds) {
+    appendBorrowedTemporaryCleanups(inout output, declaration, taken, depth);
   }
   appendBorrowedTemporaryCleanups(inout output, declaration, expression, depth);
   // A hot child: it runs on this executor once the parent suspends.
@@ -14094,6 +14103,8 @@ function appendYieldFrameJoin(
   appendIndent(inout output, depth + 1);
   output.append(`${frameName}_release_slot(task, &${slot});\n`);
   const task = declaration.expressions[expression].children[0];
+  const joined = yieldFrameSpawnNamed(declaration, declaration.expressions[task].value);
+  appendYieldFrameHoldReleases(inout output, declaration, joined, depth + 1);
   appendFrameTaskLiveDisarm(inout output, declaration, declaration.expressions[task].value, depth + 1);
 }
 
@@ -14123,6 +14134,8 @@ function appendYieldFrameCancel(
   appendIndent(inout output, depth + 1);
   output.append(`${yieldFrameName(declaration)}_release_slot(task, &${slot});\n`);
   const task = declaration.expressions[expression].children[0];
+  const cancelled = yieldFrameSpawnNamed(declaration, declaration.expressions[task].value);
+  appendYieldFrameHoldReleases(inout output, declaration, cancelled, depth + 1);
   appendFrameTaskLiveDisarm(inout output, declaration, declaration.expressions[task].value, depth + 1);
   appendIndent(inout output, depth);
   output.append("}\n");
@@ -14246,6 +14259,24 @@ function yieldFrameBorrowPlace(in declaration: LoweredFunction, index: usize): b
   return false;
 }
 
+// Whether an awaited child can be lent the storage `value` names. An element
+// is lent in place only when it owns something: a copy of any other one, held
+// by the frame, serves as well and doesn't depend on its array staying put.
+function yieldFrameLendsPlace(
+  in program: LoweredProgram, in declaration: LoweredFunction, value: usize, in type: LoweredType
+): boolean {
+  if (yieldFrameBorrowPlace(declaration, value)) return true;
+  if (!loweredTypeNeedsDeinit(program, type)) return false;
+  let place = value;
+  while ((declaration.expressions[place].kind == LoweredExpressionKind.fieldValue
+      && declaration.expressions[place].children.length == 1)
+    || declaration.expressions[place].kind == LoweredExpressionKind.arrayIndex
+    || declaration.expressions[place].kind == LoweredExpressionKind.arrayMutableIndex) {
+    place = declaration.expressions[place].children[0];
+  }
+  return yieldFrameBorrowPlace(declaration, place);
+}
+
 // A fresh value borrowed by an awaited child lives in the parent frame until
 // the child completes (Stage 0's address-stable borrow temporaries).
 function yieldFrameBorrowTemporaryName(statementIndex: usize, argument: usize): String {
@@ -14261,19 +14292,108 @@ function yieldFrameLendsSlice(in declaration: LoweredFunction, index: usize): bo
     && declaration.expressions[lent.children[0]].kind == LoweredExpressionKind.arraySlice;
 }
 
-function appendYieldFrameChildArguments(
+// What a call the frame starts is lent through a field or element, and the
+// frame keeps for it: the expressions that take those references.
+function yieldFrameHolds(in declaration: LoweredFunction, expression: usize): Array<usize> {
+  if (expression >= declaration.expressions.length) return Array<usize>();
+  let holds = copy declaration.expressions[expression].frameHolds;
+  const started = view declaration.expressions[expression];
+  if (started.children.length > 0 && started.labels.length > 0 && started.labels[0] == "method") {
+    for (const taken of declaration.expressions[started.children[0]].frameHolds) {
+      holds.push(taken);
+    }
+  }
+  return holds;
+}
+
+function expressionReadsLocal(in declaration: LoweredFunction, index: usize, in name: String): boolean {
+  if (declaration.expressions[index].kind == LoweredExpressionKind.localValue
+    && declaration.expressions[index].value == name) return true;
+  for (const child of declaration.expressions[index].children) {
+    if (expressionReadsLocal(declaration, child, name)) return true;
+  }
+  return false;
+}
+
+// Takes what `value` is read through, where the call reads it: an argument
+// before it may still replace the object. `separator` follows each one.
+// Returns whether there was any.
+function appendYieldFrameHold(
   inout output: TextBuffer, in declaration: LoweredFunction,
+  expression: usize, value: usize, in separator: String
+): boolean throws String {
+  let any = false;
+  const holds = yieldFrameHolds(declaration, expression);
+  for (const taken of holds) {
+    const name = heldPlaceName(taken);
+    if (!expressionReadsLocal(declaration, value, name)) continue;
+    if (!any && separator == ", ") output.append("(");
+    any = true;
+    appendAsyncFrameBindingName(inout output, declaration, name);
+    output.append(" = ");
+    try appendExpression(inout output, declaration, taken);
+    output.append(`${separator}${name}_live = true${separator}`);
+  }
+  return any;
+}
+
+// An argument of a call the frame starts, or its address when it is lent.
+function appendYieldFrameArgument(
+  inout output: TextBuffer, in declaration: LoweredFunction,
+  expression: usize, value: usize, lent: boolean
+): void throws String {
+  const held = try appendYieldFrameHold(inout output, declaration, expression, value, ", ");
+  if (lent) try appendAddressOf(inout output, declaration, value);
+  else try appendExpression(inout output, declaration, value);
+  if (held) output.append(")");
+}
+
+// Gives back what the frame kept for a call, once that is done.
+function appendYieldFrameHoldReleases(
+  inout output: TextBuffer, in declaration: LoweredFunction, expression: usize, depth: usize
+): void {
+  const holds = yieldFrameHolds(declaration, expression);
+  let remaining = holds.length;
+  while (remaining > 0) {
+    remaining = remaining - 1;
+    const name = heldPlaceName(holds[remaining]);
+    const cleanup = LoweredCleanup({
+      name: copy name, type: heldPlaceType(declaration.expressions[holds[remaining]]), guard: `${name}_live`,
+    });
+    appendAsyncFrameCleanup(inout output, declaration, cleanup, depth);
+    appendIndent(inout output, depth);
+    output.append(`${name}_live = false;\n`);
+  }
+}
+
+// The call whose frame slot a joined or cancelled task has.
+function yieldFrameSpawnNamed(in declaration: LoweredFunction, in name: String): usize {
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    if (declaration.statements[index].kind == LoweredStatementKind.localStatement
+      && declaration.statements[index].name == name) {
+      const spawned = yieldFrameSpawnExpression(declaration, index);
+      if (spawned < declaration.expressions.length) return spawned;
+    }
+    index = index + 1;
+  }
+  return declaration.expressions.length;
+}
+
+function appendYieldFrameChildArguments(
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   statementIndex: usize, expression: usize, spawn: boolean
 ): void throws String {
   const call = view declaration.expressions[expression];
+  const childType = try yieldFrameChildFunctionType(program, declaration, expression);
   let argument: usize = 1;
   while (argument < call.children.length) {
     output.append(", ");
     const value = call.children[argument];
     if (!yieldFrameArgumentBorrowed(call, argument)) {
-      try appendExpression(inout output, declaration, value);
-    } else if (yieldFrameBorrowPlace(declaration, value)) {
-      try appendAddressOf(inout output, declaration, value);
+      try appendYieldFrameArgument(inout output, declaration, expression, value, false);
+    } else if (yieldFrameLendsPlace(program, declaration, value, childType.parameters[argument - 1].type)) {
+      try appendYieldFrameArgument(inout output, declaration, expression, value, true);
     } else if ((spawn || call.labels[argument - 1] != "in") && !yieldFrameLendsSlice(declaration, value)) {
       throw "native async frame borrows of temporaries are executable only for `in` arguments of awaited calls";
     } else {
@@ -14296,7 +14416,8 @@ function appendYieldFrameBorrowTemporaries(
   let argument: usize = 1;
   while (argument < call.children.length) {
     const value = call.children[argument];
-    if (yieldFrameArgumentBorrowed(call, argument) && !yieldFrameBorrowPlace(declaration, value)) {
+    if (yieldFrameArgumentBorrowed(call, argument)
+      && !yieldFrameLendsPlace(program, declaration, value, functionType.parameters[argument - 1].type)) {
       const name = yieldFrameBorrowTemporaryName(statementIndex, argument);
       const needsDeinit = loweredTypeNeedsDeinit(program, functionType.parameters[argument - 1].type);
       if (release) {
@@ -14314,6 +14435,7 @@ function appendYieldFrameBorrowTemporaries(
         }
       } else {
         appendIndent(inout output, depth);
+        try appendYieldFrameHold(inout output, declaration, expression, value, "; ");
         appendYieldFrameStoreStart(inout output, program, functionType.parameters[argument - 1].type, `_z_binding_${name}`);
         try appendExpression(inout output, declaration, value);
         appendYieldFrameStoreEnd(inout output, program, functionType.parameters[argument - 1].type);
@@ -14354,7 +14476,11 @@ function appendYieldFrameAwait(
   // label; Clang ARC gives some of them non-trivial C scope lifetimes.
   appendIndent(inout output, depth);
   output.append("{\n");
+  const holds = yieldFrameHolds(declaration, expression);
   try appendBorrowedTemporaryInitializers(inout output, declaration, expression, depth);
+  for (const taken of holds) {
+    try appendBorrowedTemporaryInitializers(inout output, declaration, taken, depth);
+  }
   appendIndent(inout output, depth);
   output.append("if (frame->child.task != NULL) abort();\n");
   try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
@@ -14392,6 +14518,7 @@ function appendYieldFrameAwait(
     if (method.kind != LoweredExpressionKind.methodCall) {
       throw "native async frame awaits Z methods only in this tier";
     }
+    const childType = try yieldFrameChildFunctionType(program, declaration, expression);
     output.append("frame->child = ");
     appendAsyncCallableAwaitHelperName(inout output, declaration, helperExpression);
     output.append("_start_invocation(task->executor");
@@ -14412,11 +14539,11 @@ function appendYieldFrameAwait(
       if (movesOwnReceiver) {
         output.append(`(${receiverGuard} = false, self)`);
       } else if (borrowed) {
-        if (!yieldFrameBorrowPlace(declaration, method.children[argument])) {
+        if (!yieldFrameLendsPlace(program, declaration, method.children[argument], childType.parameters[argument - 1].type)) {
           throw "native async frame method borrows require named storage in this tier";
         }
-        try appendAddressOf(inout output, declaration, method.children[argument]);
-      } else try appendExpression(inout output, declaration, method.children[argument]);
+        try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], true);
+      } else try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], false);
       argument = argument + 1;
     }
     output.append(");\n");
@@ -14427,14 +14554,17 @@ function appendYieldFrameAwait(
     output.append(`frame->child = z_stage1_async_hop_start(task->executor, Z_${awaited.value}_start(`);
     try appendExpression(inout output, declaration, awaited.children[0]);
     output.append(", z_stage1_async_main_executor()");
-    try appendYieldFrameChildArguments(inout output, declaration, statementIndex, expression, false);
+    try appendYieldFrameChildArguments(inout output, program, declaration, statementIndex, expression, false);
     output.append("));\n");
   } else {
     output.append(`frame->child = Z_${awaited.value}_start(`);
     try appendExpression(inout output, declaration, awaited.children[0]);
     output.append(", task->executor");
-    try appendYieldFrameChildArguments(inout output, declaration, statementIndex, expression, false);
+    try appendYieldFrameChildArguments(inout output, program, declaration, statementIndex, expression, false);
     output.append(");\n");
+  }
+  for (const taken of holds) {
+    appendBorrowedTemporaryCleanups(inout output, declaration, taken, depth);
   }
   appendBorrowedTemporaryCleanups(inout output, declaration, expression, depth);
   appendIndent(inout output, depth);
@@ -14468,6 +14598,7 @@ function appendYieldFrameAwait(
   const frameName = yieldFrameName(declaration);
   output.append(`${frameName}_release_child(frame);\n`);
   try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth + 1, true);
+  appendYieldFrameHoldReleases(inout output, declaration, expression, depth + 1);
 }
 
 function appendYieldFrameTry(
@@ -15049,6 +15180,8 @@ function appendYieldFrameStatement(
       output.append(`_z_scope_join_${site}:;\n`);
       appendIndent(inout output, depth + 1);
       output.append(`${yieldFrameName(declaration)}_release_slot(task, &${slot});\n`);
+      const scoped = yieldFrameSpawnExpression(declaration, site);
+      appendYieldFrameHoldReleases(inout output, declaration, scoped, depth + 1);
       appendIndent(inout output, depth);
       output.append("}\n");
     }
@@ -15892,7 +16025,8 @@ function appendYieldFrameHelpers(
         let argument: usize = 1;
         while (argument < source.expressions[awaitedCall].children.length) {
           if (yieldFrameArgumentBorrowed(source.expressions[awaitedCall], argument)
-            && !yieldFrameBorrowPlace(source, source.expressions[awaitedCall].children[argument])) {
+            && !yieldFrameLendsPlace(program, source, source.expressions[awaitedCall].children[argument],
+              childType.parameters[argument - 1].type)) {
             const borrowName = yieldFrameBorrowTemporaryName(borrowStatement, argument);
             const borrowType = copy childType.parameters[argument - 1].type;
             try appendYieldFrameField(inout output, program, borrowType, `_z_binding_${borrowName}`);
@@ -15935,7 +16069,8 @@ function appendYieldFrameHelpers(
       let argument: usize = 1;
       while (argument < declaration.expressions[moved].children.length) {
         if (yieldFrameArgumentBorrowed(declaration.expressions[moved], argument)
-          && !yieldFrameBorrowPlace(declaration, declaration.expressions[moved].children[argument])) {
+          && !yieldFrameLendsPlace(program, declaration, declaration.expressions[moved].children[argument],
+            childType.parameters[argument - 1].type)) {
           const borrowName = yieldFrameBorrowTemporaryName(virtual, argument);
           const borrowType = copy childType.parameters[argument - 1].type;
           try appendYieldFrameField(inout output, program, borrowType, `_z_binding_${borrowName}`);
@@ -15945,6 +16080,19 @@ function appendYieldFrameHelpers(
           borrowTypes.push(borrowType);
         }
         argument = argument + 1;
+      }
+    }
+    // What the frame keeps for the calls and tasks it starts.
+    for (const expression of source.expressions) {
+      for (const taken of expression.frameHolds) {
+        const heldName = heldPlaceName(taken);
+        const heldType = heldPlaceType(source.expressions[taken]);
+        if (labelsContain(borrowNames, heldName)) continue;
+        try appendYieldFrameField(inout output, program, heldType, `_z_binding_${heldName}`);
+        output.append(`  bool ${heldName}_live;\n`);
+        declaration.asyncFrameBindings.push(copy heldName);
+        borrowNames.push(heldName);
+        borrowTypes.push(heldType);
       }
     }
     for (const site of spawnSites) {
