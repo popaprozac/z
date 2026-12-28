@@ -63,4 +63,15 @@ static inline void zint_twice(long long *value) { *value *= 2; }
 static inline int zint_check(const int *value) { return *value == 4 ? 0 : 1; }
 static inline int zint_same(const long long *value, const unsigned long *count) { return *value == (long long)*count; }
 
+// As `RECT` and `LPRECT`: a struct with a second name, and a name for a pointer
+// to it. One function borrows the pointer, others fill the struct and change it.
+typedef struct tagZintArea { ZintCount width; ZintCount height; } ZintArea, *ZintAreaPointer;
+static inline int zint_empty(ZintAreaPointer area) { return area->width == 0; }
+static inline int zint_area(ZintReader reader, ZintAreaPointer area) {
+  area->width = reader->left;
+  area->height = 2;
+  return 1;
+}
+static inline void zint_widen(ZintAreaPointer area) { area->width += 1; }
+
 #endif

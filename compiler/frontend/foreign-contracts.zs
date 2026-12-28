@@ -2331,6 +2331,24 @@ function rawRecordPointer(
   return Option<RawRecordPointer>.none;
 }
 
+// The struct that a pointer parameter points to, also through a name for the
+// pointer itself: Windows' `LPRECT` is `RECT *`.
+function parameterRecordPointer(
+  in declarations: RawForeignModuleDeclarations,
+  in parameter: RawForeignParameter
+): Option<RawRecordPointer> {
+  const written = rawRecordPointer(declarations, parameter.nativeType);
+  match (in written) {
+    some(pointer) => return Option.some(RawRecordPointer({
+      typeIndex: pointer.typeIndex,
+      mutablePointer: pointer.mutablePointer,
+    }));
+    none => {}
+  }
+  const meant = optionalNativeType(parameter.canonicalNativeType);
+  return rawRecordPointer(declarations, meant);
+}
+
 function normalizedForeignTypeIndex(
   in types: Array<NativeForeignTypeContract>,
   in name: String
@@ -7835,12 +7853,27 @@ export function normalizeForeignContractsAt(
           inout parameterCanonical
         );
       }
-      const handleParameter = try normalizedHandleParameter(
-        contract.parameters[parameterIndex],
-        parameterNative,
-        parameterCanonical,
-        types
-      );
+      // C fills in or changes the struct itself, even where other functions
+      // take the same pointer as a handle.
+      let changesRecord = false;
+      if (
+        contract.parameters[parameterIndex].release.byteLength == 0
+        && (contract.parameters[parameterIndex].capability == "out"
+          || contract.parameters[parameterIndex].capability == "inout")
+      ) {
+        match (parameterRecordPointer(declarations, declarations.parameters[rawParameterIndex])) {
+          some(_) => changesRecord = true;
+          none => {}
+        }
+      }
+      const handleParameter = changesRecord
+        ? Option<NativeForeignParameterContract>.none
+        : try normalizedHandleParameter(
+          contract.parameters[parameterIndex],
+          parameterNative,
+          parameterCanonical,
+          types
+        );
       match (handleParameter) {
         some(parameter) => {
           parameters.push(move parameter);
@@ -7929,10 +7962,7 @@ export function normalizeForeignContractsAt(
           }
           let pointerTypeIndex = declarations.types.length;
           let mutablePointer = false;
-          match (rawRecordPointer(
-            declarations,
-            declarations.parameters[rawParameterIndex].nativeType
-          )) {
+          match (parameterRecordPointer(declarations, declarations.parameters[rawParameterIndex])) {
             some(value) => {
               pointerTypeIndex = value.typeIndex;
               mutablePointer = value.mutablePointer;

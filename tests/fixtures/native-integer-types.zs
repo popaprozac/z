@@ -25,6 +25,11 @@ function read(in reader: native.ZintAnyReader): void {
 function main(): i32 {
   const reader = open(5);
   if (reader != null) {
+    // Filled through a name for the struct's pointer.
+    let area: native.ZintArea;
+    const filled = native.zint_area(reader, out area);
+    native.zint_widen(inout area);
+    console.log(`area ${filled} ${area.width} ${area.height}`);
     read(reader);
     read(reader);
     read(reader);

@@ -268,8 +268,8 @@ Broader contracts still use the Stage-0 compiler.
 | `_ \| null` | Expose a header pointer/reference as nullable | Requires a compatible native pointer/reference representation |
 | `null` parameter type | Caller must supply literal `null`; no other value inhabits the parameter type | Requires a native pointer and emits `NULL` without introducing a raw pointer type |
 | `in name: _` | Read-only, call-scoped borrow | Typically `const T *`, `const T &`, or a call-only callback |
-| `inout name: _` | Exclusive mutable borrow | Typically `T *` or `T &`; caller spells `inout value` |
-| `out name: _` | Callee initializes caller storage | Typically an output pointer such as `T *`/`T **`; unreadable until initialized |
+| `inout name: _` | Exclusive mutable borrow | Typically `T *` or `T &`, also through a name for the pointer to a struct, such as Windows' `LPRECT`; caller spells `inout value` |
+| `out name: _` | Callee initializes caller storage | Typically an output pointer such as `T *`/`T **`, or a name for the pointer to a struct; unreadable until initialized |
 | `move name: _` | Transfer ownership into the native call | C by-value resource, C++ rvalue/owned parameter, or escaping callback, when the full contract proves it. A shared handle passed without `move` gives the call a reference of its own, and the caller keeps its one |
 | `view cstring` | Borrowed native text tied to the supported input owner | Copies explicitly when converted to owned Z `String` |
 | `deinit release;` | Associate owned storage with its exact cleanup operation | Meaning depends on whether it appears on a result, output, callback, or type |
