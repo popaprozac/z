@@ -5234,6 +5234,58 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     expect(refused.status, body).toBe(1);
     expect(refused.stderr, body).toContain(message);
   }
+  // Calling a closure makes the changes in its body, so each of these would
+  // have read freed memory, or a value a check no longer proves.
+  const closureRefusal = resolve(directory, "closure-changes.zs");
+  for (const [body, message] of [
+    ["for (const item of items) { reset(); show(item); }",
+      'cannot call "reset" here: it changes "items", which this loop is reading'],
+    ["for (const item of items) { run((): void => { reset(); }); show(item); }",
+      'cannot call "reset" here: it changes "items", which this loop is reading'],
+    ["const outer = (): void => { reset(); }; for (const item of items) { outer(); show(item); }",
+      'cannot call "outer" here: it changes "items", which this loop is reading'],
+    ["const empty = (): void => { box.clear(); }; for (const item of box.items) { empty(); show(item); }",
+      'cannot call "empty" here: it changes "box", which this loop is reading'],
+    ["let name: Option<String> = Option.some(items[0]); const drop = (): void => { name = Option.none; }; match (in name) { some(part) => { drop(); show(part); } none => {} }",
+      'cannot call "drop" here: it changes "name", which this match is reading'],
+    ["const first = view items[0]; reset(); console.log(`${first}`);",
+      'cannot call "reset" while view "first" is live: it changes "items"'],
+    ["lend(items, (): void => { items = Array<String>(); });",
+      'this closure changes "items", which this call is using'],
+    ["fill(inout items, (): void => { items = Array<String>(); });",
+      'this closure changes "items", which this call is using'],
+    ["if (shape instanceof Square) { change(); size = shape.size; }", "type Shape has no field size"],
+    ["if (shape instanceof Square) { run((): void => { change(); }); size = shape.size; }", "type Shape has no field size"],
+    ["while (shape instanceof Square && size < 9) { size = size + shape.size; change(); size = size + shape.size; }",
+      "type Shape has no field size"],
+  ] as const) {
+    writeFileSync(closureRefusal, [
+      'import console from "std/console";',
+      "trait Shape { function side(): i32; }",
+      "struct Square implements Shape { size: i32; function side(): i32 { return this.size; } }",
+      "struct Circle implements Shape { round: i32; function side(): i32 { return 0; } }",
+      "class Box { items: Array<String>; function clear(inout this): void { this.items = Array<String>(); } }",
+      "function show(in item: String): void {}",
+      "function run(in work: () => void): void { work(); }",
+      "function lend(in items: Array<String>, in work: () => void): void { work(); }",
+      "function fill(inout items: Array<String>, in work: () => void): void { work(); }",
+      "function main(): i32 {",
+      '  let items = Array<String>("one"); let size = 0;',
+      '  let box = new Box({ items: Array<String>("two") });',
+      "  let shape: Shape = Square({ size: 3 });",
+      "  const reset = (): void => { items = Array<String>(); };",
+      "  const change = (): void => { shape = Circle({ round: 9 }); };",
+      `  ${body}`,
+      "  return size;",
+      "}",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", closureRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, body).toBe(1);
+    expect(refused.stderr, body).toContain(message);
+  }
   // What the bound does not give. A main-thread type is refused at the call
   // that chose it, with a note at the conversion.
   const boundedRefusal = resolve(directory, "trait-bounded-refusal.zs");
@@ -7267,6 +7319,12 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
         "square 3", "side -9", "items 7 2", "",
+      ].join("\n")],
+      // Closures that change what is around them, where that is allowed.
+      ["tests/fixtures/native-closure-changes.zs", [
+        "before item 1", "before item 2", "before item 3", "before item 8", "after 1 item 7", "kept item 2 2",
+        "with 2", "apart 4 4", "own 15", "square 3", "side -9", "again 4", "round 9", "inner 0 item 1",
+        "basket 1 2 1", "emptied 0", "",
       ].join("\n")],
       // A subclass of a class that observes itself in its initializer: the
       // observation swaps in a runtime subclass of the Z class, which the

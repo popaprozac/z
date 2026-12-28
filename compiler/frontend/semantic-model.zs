@@ -1,5 +1,5 @@
 import { Map, Set } from "std/collections";
-import { NativeLoopExit } from "./semantic-flow-state.zs";
+import { NativeClosureEffect, NativeClosureEffects, NativeLoopExit } from "./semantic-flow-state.zs";
 
 export struct ModuleSource {
   path: String;
@@ -331,6 +331,10 @@ export struct ModuleSemanticEvidence {
   // loops being checked, innermost last. Each loop takes its own when its
   // body is checked.
   loopExits: Array<NativeLoopExit> = Array<NativeLoopExit>();
+  // What the closures being checked do to the variables outside them so far,
+  // and the same for each closure already checked (semantic-closure-effects.zs).
+  closureEffectLog: Array<NativeClosureEffect> = Array<NativeClosureEffect>();
+  closureEffects: Array<NativeClosureEffects> = Array<NativeClosureEffects>();
   report: ErrorReport = ErrorReport({});
   // Set only to answer an editor's completion request.
   completion: CompletionProbe = CompletionProbe({});
