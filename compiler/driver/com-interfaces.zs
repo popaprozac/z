@@ -4,8 +4,9 @@
 
 import { Map } from "std/collections";
 import { nativeCallbackSpellings } from "../frontend/foreign-contracts.zs";
-import { CHeader, CNamedType, CxxMember, CxxParameter, indexTypes } from "./c-header.zs";
-import { plainSpelling, resolvedParameterSpelling, textAfter, typedefTarget, withoutQualifiers } from "./c-spelling.zs";
+import { CHeader, CNamedType, CxxMember, CxxParameter, indexTypes, nodeSource } from "./c-header.zs";
+import { isWordByte, plainSpelling, resolvedParameterSpelling, textAfter, typedefTarget, withoutQualifiers } from "./c-spelling.zs";
+import { headerSource, sourceText } from "./header-sources.zs";
 
 // A table's functions one after the other. Two tables that start alike share
 // their first steps.
@@ -104,20 +105,100 @@ function passedSpelling(in spelling: String): String {
   return withoutQualifiers(spelling);
 }
 
+function hasWord(in text: String, in word: String): boolean {
+  let index: usize = 0;
+  while (index < text.byteLength) {
+    const start = index;
+    while (index < text.byteLength && isWordByte(text.byteAt(index))) {
+      index = index + 1;
+    }
+    if (index == start) index = index + 1;
+    else if (text.copyBytes(start, index) == word) return true;
+  }
+  return false;
+}
+
+// What the header calls the parameters of the function pointer at `slot`, whose
+// types are `types`. Clang doesn't say, so this reads the text after the
+// function's own name: a name is the last word of its parameter, unless the
+// type has that word. An unnamed parameter is "", and so is each one of a
+// function that a macro writes.
+function parameterNames(inout header: CHeader, slot: usize, in types: Array<String>): Array<String> {
+  let names = Array<String>();
+  const unnamed = Array<String>();
+  if (header.nodes[slot].expanded) return unnamed;
+  const start = match (header.nodes[slot].location.offset) { some(offset) => offset; none => { return unnamed; } };
+  const place = nodeSource(header.nodes[slot]);
+  if (place.file.byteLength == 0) return unnamed;
+  const source = headerSource(inout header.sources, place.file);
+  const length = header.sources.texts[source].length;
+  let index = start + header.nodes[slot].name.byteLength;
+  let depth: usize = 0;
+  let brackets: usize = 0;
+  let name = "";
+  while (index < length) {
+    const byte = header.sources.texts[source][index];
+    const next = index + 1 < length ? header.sources.texts[source][index + 1] : u8(0);
+    if (byte == 47 && (next == 42 || next == 47)) {
+      const last: u8 = next == 42 ? 47 : 10;
+      index = index + 2;
+      while (index < length
+        && (header.sources.texts[source][index] != last
+          || (last == 47 && header.sources.texts[source][index - 1] != 42))) {
+        index = index + 1;
+      }
+    } else if (byte == 40) depth = depth + 1;
+    else if (byte == 91) brackets = brackets + 1;
+    else if (byte == 93 && brackets > 0) brackets = brackets - 1;
+    else if (byte == 44 && depth == 1) {
+      names.push(copy name);
+      name = "";
+    } else if (byte == 41 && depth > 0) {
+      depth = depth - 1;
+      if (depth == 0) {
+        names.push(copy name);
+        break;
+      }
+    } else if (depth > 0 && brackets == 0 && isWordByte(byte)) {
+      const first = index;
+      while (index < length && isWordByte(header.sources.texts[source][index])) {
+        index = index + 1;
+      }
+      // Past `(*done)`, the words belong to that function's own parameters.
+      if (depth == 1) name = sourceText(header.sources, source, first, index);
+      continue;
+    } else if (byte == 42) name = "";
+    index = index + 1;
+  }
+  if (names.length != types.length) return unnamed;
+  index = 0;
+  while (index < names.length) {
+    if (hasWord(types[index], names[index])) names[index] = "";
+    index = index + 1;
+  }
+  return names;
+}
+
 // A method as Z calls it: without the object, which is the receiver.
-function interfaceMethod(in header: CHeader, slot: usize): Option<CxxMember> {
-  const node = view header.nodes[slot];
-  const parts = match (nativeCallbackSpellings(node.written)) {
+function interfaceMethod(inout header: CHeader, slot: usize): Option<CxxMember> {
+  const parts = match (nativeCallbackSpellings(header.nodes[slot].written)) {
     some(found) => found;
     none => return Option.none;
   };
   if (parts.length < 2) return Option.none;
+  let types = Array<String>();
+  let index: usize = 1;
+  while (index < parts.length) {
+    types.push(copy parts[index]);
+    index = index + 1;
+  }
+  const names = parameterNames(inout header, slot, types);
   let parameters = Array<CxxParameter>();
-  let index: usize = 2;
+  index = 2;
   while (index < parts.length) {
     const written = passedSpelling(parts[index]);
     parameters.push(CxxParameter({
-      name: "",
+      name: names.length > 0 ? copy names[index - 1] : "",
       spelling: plainSpelling(written),
       resolved: resolvedParameterSpelling(header.typedefs, written, true),
       scalar: "",
@@ -126,11 +207,11 @@ function interfaceMethod(in header: CHeader, slot: usize): Option<CxxMember> {
   }
   return Option.some(CxxMember({
     role: "method",
-    name: copy node.name,
-    native: copy node.name,
+    name: copy header.nodes[slot].name,
+    native: copy header.nodes[slot].name,
     returned: plainSpelling(parts[0]),
     scalar: "",
-    signature: copy node.written,
+    signature: copy header.nodes[slot].written,
     receiver: "in",
     node: slot,
     parameters: parameters,
@@ -186,7 +267,7 @@ export function collectInterfaces(inout header: CHeader): void {
     let members = Array<CxxMember>();
     let slot: usize = 3;
     while (slot < interface_.slots.length) {
-      match (interfaceMethod(header, interface_.slots[slot])) {
+      match (interfaceMethod(inout header, interface_.slots[slot])) {
         some(member) => members.push(member);
         none => {}
       }

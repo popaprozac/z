@@ -541,6 +541,14 @@ export struct ModuleComHandler {
   parameters: Array<String>;
 }
 
+// An output that a contract line names with `out`: which argument it is, after
+// the object, its kind as in `ModuleComCall.result`, and what C fills in.
+export struct ModuleComOutput {
+  argument: usize;
+  kind: String;
+  nativeType: String;
+}
+
 // How generated C makes a call that follows COM's rules: through the object's
 // table, with text as UTF-16, and with the last parameter as the result.
 export struct ModuleComCall {
@@ -548,10 +556,13 @@ export struct ModuleComCall {
   slot: String = "";
   // It returns an HRESULT, and a negative one is thrown.
   status: boolean = false;
-  // `value`, `text` or `handler`, for each argument after the object.
+  // `value`, `text`, `handler`, `output` or `null`, for each argument after the
+  // object.
   arguments: Array<String> = Array<String>();
   handlers: Array<ModuleComHandler> = Array<ModuleComHandler>();
-  // What it gives: `value`, `boolean`, `text`, `object`, or "" for nothing.
+  outputs: Array<ModuleComOutput> = Array<ModuleComOutput>();
+  // What it gives: `value`, `boolean`, `text`, `object`, `maybe` for an object
+  // that may be null, or "" for nothing.
   result: String = "";
   // The C type of the variable that receives an output parameter.
   resultType: String = "";

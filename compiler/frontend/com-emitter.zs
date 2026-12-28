@@ -116,6 +116,9 @@ static __attribute__((unused)) Z_String z_com_string(const wchar_t *wide) {
 export function comCallsUseText(in functions: Array<LoweredForeignFunction>): boolean {
   for (const function_ of functions) {
     if (function_.comCall.result == "text") return true;
+    for (const filled of function_.comCall.outputs) {
+      if (filled.kind == "text") return true;
+    }
     for (const argument of function_.arguments) {
       if (argument.kind == "wideText") return true;
     }
@@ -281,7 +284,8 @@ export function appendComFunction(
   let index: usize = 0;
   while (index < parameterTypes.length) {
     if (index > 0) output.append(", ");
-    output.append(`${parameterTypes[index]} parameter_${index}`);
+    const filled = foreign.parameterModes[index] == "out";
+    output.append(filled ? `${parameterTypes[index]} *parameter_${index}` : `${parameterTypes[index]} parameter_${index}`);
     index = index + 1;
   }
   if (parameterTypes.length == 0) output.append("void");
@@ -294,7 +298,12 @@ export function appendComFunction(
       hasText = true;
       output.append(`  wchar_t *text_${index + first} = z_com_wide(parameter_${index + first});\n`);
     }
+    if (call.arguments[index] == "null") output.append(`  (void)parameter_${index + first};\n`);
     index = index + 1;
+  }
+  for (const filled of call.outputs) {
+    const place = filled.argument + first;
+    output.append(`  ${filled.nativeType} output_${place};\n  memset(&output_${place}, 0, sizeof(output_${place}));\n`);
   }
   for (const handler of call.handlers) {
     const place = handler.argument + first;
@@ -304,7 +313,8 @@ export function appendComFunction(
   const outputs = call.status && call.result.byteLength > 0;
   if (outputs) output.append(`  ${call.resultType} result;\n  memset(&result, 0, sizeof(result));\n`);
   output.append("  ");
-  const holdsReturn = call.status || ((hasText || call.handlers.length > 0) && call.result.byteLength > 0);
+  const finishes = hasText || call.handlers.length > 0 || call.outputs.length > 0;
+  const holdsReturn = call.status || (finishes && call.result.byteLength > 0);
   if (call.status) output.append("const HRESULT status = ");
   else if (holdsReturn) output.append(`const ${returned} returned = `);
   else if (call.result.byteLength > 0) output.append("return ");
@@ -313,9 +323,11 @@ export function appendComFunction(
   index = 0;
   while (index < call.arguments.length) {
     if (index + first > 0) output.append(", ");
-    if (call.arguments[index] == "text") output.append("text_");
-    else output.append(call.arguments[index] == "handler" ? "handler_" : "parameter_");
-    output.append(`${index + first}`);
+    const kind = view call.arguments[index];
+    if (kind == "null") output.append("NULL");
+    else if (kind == "text") output.append(`text_${index + first}`);
+    else if (kind == "handler") output.append(`handler_${index + first}`);
+    else output.append(kind == "output" ? `&output_${index + first}` : `parameter_${index + first}`);
     index = index + 1;
   }
   if (outputs) output.append(index + first > 0 ? ", &result" : "&result");
@@ -327,6 +339,14 @@ export function appendComFunction(
     if (call.arguments[index] == "text") output.append(`  free(text_${index + first});\n`);
     if (call.arguments[index] == "handler") output.append(`  (void)z_com_release(handler_${index + first});\n`);
     index = index + 1;
+  }
+  // Z's variable is filled even when the call failed: a missing text is empty.
+  for (const filled of call.outputs) {
+    const place = filled.argument + first;
+    output.append(`  *parameter_${place} = `);
+    if (filled.kind == "text") {
+      output.append(`z_com_string(output_${place} == NULL ? L"" : output_${place});\n  CoTaskMemFree(output_${place});\n`);
+    } else output.append(filled.kind == "boolean" ? `output_${place} != 0;\n` : `output_${place};\n`);
   }
   if (!call.status) {
     if (holdsReturn) output.append("  return returned;\n");
