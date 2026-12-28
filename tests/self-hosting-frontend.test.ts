@@ -23,32 +23,32 @@ test("lowers the complete native frontend graph to C", () => {
     { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /void _z_function_\d+_appendCStringLiteral\(Z_String \*output, Z_String const \*value\);/);
+  assert.match(emission.stdout, /void _z_function_\d+_appendCStringLiteral\(Z_String \*output_, Z_String const \*value_\);/);
   assert.match(
     emission.stdout,
-    /Z___z_Result_String_String _z_function_\d+_emitLoweredC\(Z_LoweredProgram const \*program, Z_String const \*embeddedRuntimeName, Z_String const \*runtimeInitializerName, bool runtimeInitializerRequiresMain\);/,
+    /Z___z_Result_String_String _z_function_\d+_emitLoweredC\(Z_LoweredProgram const \*program_, Z_String const \*embeddedRuntimeName_, Z_String const \*runtimeInitializerName_, bool runtimeInitializerRequiresMain_\);/,
   );
   assert.match(
     emission.stdout,
-    /Z___z_Result_Stage1ModuleGraphResult_String _z_function_\d+_resolveModuleGraphPhase\(Z_String const \*entryPath, Z_String const \*batch\);/,
+    /Z___z_Result_Stage1ModuleGraphResult_String _z_function_\d+_resolveModuleGraphPhase\(Z_String const \*entryPath_, Z_String const \*batch_\);/,
   );
   assert.match(
     emission.stdout,
-    /typedef struct Z_ParsedModuleBatch \{\n  Z_Arena arena;\n  Z___z_Array_ParsedModule const \* modules;\n\} Z_ParsedModuleBatch;/,
+    /typedef struct Z_ParsedModuleBatch \{\n  Z_Arena arena_;\n  Z___z_Array_ParsedModule const \* modules_;\n\} Z_ParsedModuleBatch;/,
   );
   assert.match(
     emission.stdout,
-    /z_stage1_arena_create_\d+___z_Array_ParsedModule\(&\(arena\), parsed\)/,
+    /z_stage1_arena_create_\d+___z_Array_ParsedModule\(&\(arena_\), parsed_\)/,
   );
   assert.match(
     emission.stdout,
-    /\.payload = \{ \.success = \(Z_ParsedModuleBatch\)\{\.arena = arena, \.modules = storedModules\}/,
+    /\.payload = \{ \.success = \(Z_ParsedModuleBatch\)\{\.arena_ = arena_, \.modules_ = storedModules_\}/,
   );
   const parsedBatchDestructor = emission.stdout.match(
     /static __attribute__\(\(unused\)\) void Z_ParsedModuleBatch_deinit\(Z_ParsedModuleBatch \*self\) \{[^]*?\n\}/,
   )?.[0] ?? "";
   assert.notEqual(parsedBatchDestructor, "");
-  assert.match(parsedBatchDestructor, /Z_Arena_deinit\(&self->arena\)/);
+  assert.match(parsedBatchDestructor, /Z_Arena_deinit\(&self->arena_\)/);
   assert.doesNotMatch(parsedBatchDestructor, /modules/);
   const directory = mkdtempSync("/tmp/z-self-host-frontend-");
   const executable = resolve(directory, "frontend");
@@ -2883,7 +2883,7 @@ test("retains inferred ARC class fields without redundant imports natively", () 
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /Z_Counter_retain\(config->counter\)/);
+  assert.match(emission.stdout, /Z_Counter_retain\(config_->counter_\)/);
 
   const directory = mkdtempSync("/tmp/z-transitive-class-field-");
   try {
@@ -3507,11 +3507,11 @@ test("preserves an ordinary local and callable argument across parent suspension
   assert.match(emission.stdout, /frame->stored = 42;/);
   assert.match(
     emission.stdout,
-    /_start\(frame->local, task->executor, baseline\);/,
+    /_start\(frame->local, task->executor, baseline_\);/,
   );
   assert.match(
     emission.stdout,
-    /const int32_t baseline = frame->stored;/,
+    /const int32_t baseline_ = frame->stored;/,
   );
 
   const directory = mkdtempSync("/tmp/z-async-callable-parent-local-");
@@ -3784,11 +3784,11 @@ hostToolchainTest("transfers owned captures through native TaskScope async frame
   );
   assert.match(
     emission.stdout,
-    /\(_z_stage1_live_message = false, message\)/,
+    /\(_z_stage1_live_message = false, message_\)/,
   );
   assert.match(
     emission.stdout,
-    /if \(environment->_z_stage1_live_message\) Z_String_deinit\(&environment->message\)/,
+    /if \(environment->_z_stage1_live_message\) Z_String_deinit\(&environment->message_\)/,
   );
 
   const directory = mkdtempSync("/tmp/z-task-scope-owned-capture-");
@@ -3836,7 +3836,7 @@ hostToolchainTest("retains TaskScope fields copied into owned local bindings", (
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_TaskScope \* updates = Z_TaskScope_retain\(runtime->updates\);/,
+    /Z_TaskScope \* updates_ = Z_TaskScope_retain\(runtime_->updates_\);/,
   );
 
   const directory = mkdtempSync("/tmp/z-task-scope-field-");
@@ -3887,7 +3887,7 @@ test("runs a stored delay-suspending async method through TaskScope", () => {
   assert.match(emission.stdout, /request_cancel = .*_cancel/);
   assert.match(
     emission.stdout,
-    /Z_DeliveryService_retain\(completionService\)/,
+    /Z_DeliveryService_retain\(completionService_\)/,
   );
 
   const directory = mkdtempSync("/tmp/z-task-scope-delay-method-");
@@ -4268,8 +4268,8 @@ test("keeps an async local named state distinct from resume storage", () => {
   );
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(emission.stdout, /uint32_t _z_resume_state;/);
-  assert.match(emission.stdout, /Z_RunState \* _z_local_state;/);
-  assert.doesNotMatch(emission.stdout, /uint32_t state;/);
+  assert.match(emission.stdout, /Z_RunState \* _z_local_state_;/);
+  assert.doesNotMatch(emission.stdout, /uint32_t state_?;/);
 
   const directory = mkdtempSync("/tmp/z-async-local-state-");
   const executable = resolve(directory, "program");
@@ -4383,7 +4383,7 @@ test("lowers Result aliases, explicit Option fields, and a throwing async main",
   );
   assert.match(
     emission.stdout,
-    /\.body = \(Z___z_Option_String\)\{\.tag = Z___z_Option_StringTag_some/,
+    /\.body_ = \(Z___z_Option_String\)\{\.tag = Z___z_Option_StringTag_some/,
   );
   assert.match(
     emission.stdout,
@@ -4441,12 +4441,12 @@ test("materializes a synchronous main-isolated error through taskification", () 
   // the placed call is a hop.
   assert.match(
     emission.stdout,
-    /Z___z_Result_i32_OperationError _z_binding_called;/,
+    /Z___z_Result_i32_OperationError _z_binding_called_;/,
   );
   assert.match(emission.stdout, /frame->child = z_stage1_async_hop_start\(task->executor, /);
   assert.match(
     emission.stdout,
-    /z_id = _z_stage1_try_\d+\.payload\.success/,
+    /\bid_ = _z_stage1_try_\d+\.payload\.success/,
   );
 
   const directory = mkdtempSync("/tmp/z-sync-main-error-taskification-");
@@ -4504,7 +4504,7 @@ test("preserves thread-any callable contracts and emits atomic closure environme
     emission.stdout,
     /__atomic_sub_fetch\(&environment->_z_refcount, 1, __ATOMIC_ACQ_REL\)/,
   );
-  assert.match(emission.stdout, /_retain\(captured\)/);
+  assert.match(emission.stdout, /_retain\(captured_\)/);
 
   const directory = mkdtempSync("/tmp/z-thread-any-callable-");
   const executable = resolve(directory, "program");
@@ -4590,7 +4590,7 @@ test("preserves thread.main callable placement through native resolution and emi
   assert.match(emission.stdout, /__atomic_sub_fetch\(&environment->_z_refcount, 1, __ATOMIC_ACQ_REL\)/);
   assert.match(
     emission.stdout,
-    /Z_Controller \* const stored = Z_Controller_retain\(\(\(\(Z___z_Array_Controller_ConstData\)\(controllers\)\.data\)\[z_stage1_bounds_index\(0, \(controllers\)\.length\)\]\)\);/,
+    /Z_Controller \* const stored_ = Z_Controller_retain\(\(\(\(Z___z_Array_Controller_ConstData\)\(controllers_\)\.data\)\[z_stage1_bounds_index\(0, \(controllers_\)\.length\)\]\)\);/,
   );
   assert.match(emission.stdout, /Z_Controller_release\(items\[self->length\]\)/);
 
@@ -4794,7 +4794,7 @@ test("invokes an imported callable alias retrieved from a Map", () => {
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /_call\(selected,/);
+  assert.match(emission.stdout, /_call\(selected_,/);
 
   const directory = mkdtempSync("/tmp/z-imported-callable-map-");
   const executable = resolve(directory, "program");
@@ -5233,14 +5233,14 @@ hostToolchainTest("preserves first-tier struct spread capability evidence native
     { encoding: "utf8" },
   );
   assert.equal(emitted.status, 0, emitted.stderr);
-  assert.match(emitted.stdout, /\.first = 21, \.second = baseline\.second/);
-  assert.match(emitted.stdout, /\.first = baseline\.first, \.second = 23/);
-  assert.match(emitted.stdout, /\.value = z_string_copy\(copySource\.value\)/);
+  assert.match(emitted.stdout, /\.first_ = 21, \.second_ = baseline_\.second_/);
+  assert.match(emitted.stdout, /\.first_ = baseline_\.first_, \.second_ = 23/);
+  assert.match(emitted.stdout, /\.value_ = z_string_copy\(copySource_\.value_\)/);
   assert.match(
     emitted.stdout,
-    /\.subtitle = z_stage1_copy___z_Option_String\(copySource\.subtitle\)/,
+    /\.subtitle_ = z_stage1_copy___z_Option_String\(copySource_\.subtitle_\)/,
   );
-  assert.match(emitted.stdout, /\.value = label\.value/);
+  assert.match(emitted.stdout, /\.value_ = label_\.value_/);
   const executable = resolve(directory, "valid");
   const compilation = spawnSync(
     "clang",
@@ -5354,7 +5354,7 @@ hostToolchainTest("preserves first-tier struct spread capability evidence native
   assert.equal(cleanupEmission.status, 0, cleanupEmission.stderr);
   assert.match(
     cleanupEmission.stdout,
-    /Z_Resource_deinit\(&\(source\.replaced\)\)/,
+    /Z_Resource_deinit\(&\(source_\.replaced_\)\)/,
   );
   const cleanupExecutable = resolve(directory, "cleanup-boundary");
   const cleanupCompilation = spawnSync(

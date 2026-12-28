@@ -22665,6 +22665,8 @@ function lowerExpressionNode(
           children.push(receiver);
           let labels = Array<String>();
           labels.push("class");
+          // The runtime declares these, as a header declares its fields.
+          labels.push("foreignField");
           const propertyName = tree.nodes[index].value == "accepted"
             ? "accepted"
             : "cancellation_requested";
@@ -23051,7 +23053,9 @@ function lowerExpressionNode(
               if (type.kind == LoweredTypeKind.classType) {
                 labels.push("class");
               }
-              if (type.kind == LoweredTypeKind.foreignStructType) {
+              // An imported type's fields and properties are spelled by its header.
+              if (type.kind == LoweredTypeKind.foreignStructType
+                || type.kind == LoweredTypeKind.foreignObjCType) {
                 labels.push("foreignField");
               }
             }
@@ -38798,9 +38802,10 @@ function labelBindingName(in label: String): String {
   return label.copyBytes(separator + 1, label.byteLength);
 }
 
-// `const answer = lib.answer();`: one C name for a local and for what the
-// header declares. A label may be a type or a field instead of a local, which
-// only gives the header's name a second one it did not need.
+// `const answer = lib.answer_();`: one C name for a local, which C code writes
+// with a trailing `_`, and for what the header declares. A label may be a type
+// or a field instead of a local, which only gives the header's name a second
+// one it did not need.
 function markHiddenHeaderNames(inout lowered: LoweredFunction): void {
   let usesHeader = false;
   for (const expression of lowered.expressions) {
@@ -38828,7 +38833,10 @@ function markHiddenHeaderNames(inout lowered: LoweredFunction): void {
   while (index < lowered.expressions.length) {
     if (lowered.expressions[index].kind == LoweredExpressionKind.foreignValue) {
       const name = copy lowered.expressions[index].value;
-      if (names.has(name)) lowered.expressions[index].hiddenByLocal = true;
+      if (stringEndsWithBytes(name, "_")) {
+        const local = name.copyBytes(0, name.byteLength - 1);
+        if (names.has(local)) lowered.expressions[index].hiddenByLocal = true;
+      }
     }
     index = index + 1;
   }

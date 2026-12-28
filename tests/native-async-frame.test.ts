@@ -40,7 +40,7 @@ test("wakes a sleeping general native frame on cancellation and releases its own
   const source = `#define main z_fixture_main\n${emit(fixture)}\n#undef main
 int main(void) {
   Z_AsyncExecutor executor = {0};
-  Z_AsyncInvocation leaf = _z_stage1_yield_sleeper_start(&executor, (Z_Job){ .id = 1 });
+  Z_AsyncInvocation leaf = _z_stage1_yield_sleeper_start(&executor, (Z_Job){ .id_ = 1 });
   z_stage1_async_enqueue(&executor, leaf.task);
   if (!z_stage1_async_drive_one(&executor) || leaf.task->completed) return 1;
   if (!leaf.task->timer_scheduled || executor.timers != leaf.task) return 2;
@@ -51,7 +51,7 @@ int main(void) {
   leaf.destroy(leaf.task);
   if (executor.head != NULL || executor.timers != NULL) return 5;
 
-  Z_AsyncInvocation outer = _z_stage1_yield_parent_start(&executor, (Z_Job){ .id = 2 });
+  Z_AsyncInvocation outer = _z_stage1_yield_parent_start(&executor, (Z_Job){ .id_ = 2 });
   z_stage1_async_enqueue(&executor, outer.task);
   for (int tick = 0; executor.timers == NULL; ++tick) {
     if (tick > 4 || !z_stage1_async_drive_one(&executor)) return 6;
@@ -65,7 +65,7 @@ int main(void) {
   if (executor.head != NULL) return 9;
 
   // Cancelling a parent cancels and joins its spawned children first.
-  Z_AsyncInvocation cancelled = _z_stage1_yield_supervisor_start(&executor, (Z_Job){ .id = 10 });
+  Z_AsyncInvocation cancelled = _z_stage1_yield_supervisor_start(&executor, (Z_Job){ .id_ = 10 });
   z_stage1_async_enqueue(&executor, cancelled.task);
   for (int tick = 0; tick < 3; ++tick) {
     if (!z_stage1_async_drive_one(&executor)) return 11;
@@ -79,7 +79,7 @@ int main(void) {
   cancelled.destroy(cancelled.task);
 
   // Dropping an unfinished parent drains its children before freeing it.
-  Z_AsyncInvocation dropped = _z_stage1_yield_supervisor_start(&executor, (Z_Job){ .id = 20 });
+  Z_AsyncInvocation dropped = _z_stage1_yield_supervisor_start(&executor, (Z_Job){ .id_ = 20 });
   z_stage1_async_enqueue(&executor, dropped.task);
   for (int tick = 0; tick < 3; ++tick) {
     if (!z_stage1_async_drive_one(&executor)) return 15;
@@ -117,7 +117,7 @@ int main(void) {
   // A frame cancelled inside a suspending match arm releases the arm's owned
   // payload once.
   Z_AsyncInvocation arm = _z_stage1_yield_holding_start(&executor,
-    (Z_Holder){ .tag = Z_HolderTag_held, .payload = { .held = (Z_Job){ .id = 50 } } });
+    (Z_Holder){ .tag = Z_HolderTag_held, .payload = { .held_ = (Z_Job){ .id_ = 50 } } });
   z_stage1_async_enqueue(&executor, arm.task);
   for (int tick = 0; executor.timers == NULL; ++tick) {
     if (tick > 4 || !z_stage1_async_drive_one(&executor)) return 23;

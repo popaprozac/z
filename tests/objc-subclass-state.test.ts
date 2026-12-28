@@ -232,7 +232,7 @@ hostToolchainTest("owns weak Z state and visibility-checked Z methods in native 
         assert.doesNotMatch(generated, /[-+]\s*\([^\n]+\)currentObserver\b|@selector\(currentObserver\)/);
         assert.match(generated, /currentObserver\([^\n]+_z_native_subclass_parent_loan/);
         if (name.includes("methods")) {
-          assert.doesNotMatch(generated, /[-+]\s*\([^\n]+\)(?:observe|snapshot)\b|@selector\((?:observe|snapshot)\b/);
+          assert.doesNotMatch(generated, /[-+]\s*\([^\n]+\)(?:observe|snapshot_?)\b|@selector\((?:observe|snapshot_?)\b/);
           assert.match(generated, /observe\([^\n]+_z_native_subclass_parent_loan/);
         }
       } else if (!name.includes("object-constructor")) assert.ok(/_deinit\(&self->_z_native_field_previous\)|z_weak_release\(self->_z_native_field_previous\)/.test(teardown), `${name}: missing direct weak cleanup`);

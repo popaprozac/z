@@ -285,6 +285,8 @@ z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 
 `emit` prints readable C without invoking Clang or writing a project artifact;
 the two-path bootstrap compatibility form writes the requested file.
+In that C, a variable, parameter, or field has its Z name with a trailing `_`
+(`count` is `count_`), so a macro in a C header cannot replace it.
 `metadata --declarations` lists the program's declarations without checking
 bodies, for generators that run before the generated bodies check: declaration
 errors, syntax errors, and imports that cannot be loaded are listed in its JSON

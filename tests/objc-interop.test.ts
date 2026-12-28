@@ -2906,8 +2906,8 @@ test("stages Z String notification names once and retains caller block executor 
     };
     const native = emit(source);
     assert.equal(native.status, 0, native.stderr);
-    assert.match(native.stdout, /\[timer invalidate\]/);
-    assert.doesNotMatch(native.stdout, /timer\.invalidate\(\)/);
+    assert.match(native.stdout, /\[timer_ invalidate\]/);
+    assert.doesNotMatch(native.stdout, /timer_?\.invalidate\(\)/);
     const typedTimer = source.replace("block: move (timer):", "block: move (timer: native.NSTimer):");
     const typed = emit(typedTimer);
     assert.equal(typed.status, 0, typed.stderr);

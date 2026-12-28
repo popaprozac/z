@@ -521,11 +521,11 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
   assert.match(objcDirectEmission, /\[ZRegistrationOwner sharedOwner\]/);
   assert.match(
     objcDirectEmission,
-    /ZRegistrationOwner \* const owner = \[ZRegistrationOwner sharedOwner\]/,
+    /ZRegistrationOwner \* const owner_ = \[ZRegistrationOwner sharedOwner\]/,
   );
   assert.match(
     objcDirectEmission,
-    /\[owner removeHandlerForName: "zapp"\]/,
+    /\[owner_ removeHandlerForName: "zapp"\]/,
   );
   const objcDirectCompilation = spawnSync(
     "clang",
@@ -591,7 +591,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
   );
   assert.match(
     objcNullableGuardEmission,
-    /\[first compareOwner: second\]/,
+    /\[first_ compareOwner: second_\]/,
   );
   const objcNullableGuardCompilation = spawnSync(
     "clang",
@@ -679,7 +679,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
   );
   assert.match(
     objcAsyncObjectEmission,
-    /z_stage1_objc_store_strong\(\(void \*\)&_z_stage1_frame_binding_received, nil\)/,
+    /z_stage1_objc_store_strong\(\(void \*\)&_z_stage1_frame_binding_received_, nil\)/,
   );
   assert.doesNotMatch(
     objcAsyncObjectEmission,
@@ -848,7 +848,7 @@ test("decodes versioned raw foreign function declarations in native Z", () => {
   );
   assert.match(
     emittedForeignSource,
-    /z_foreign_text_length\(z_stage1_string_cstring\(label\)\)/,
+    /z_foreign_text_length\(z_stage1_string_cstring\(label_\)\)/,
   );
   assert.doesNotMatch(emittedForeignSource, /native\.z_foreign_add/);
   const foreignApplication = resolve(directory, "foreign-application");
@@ -1165,7 +1165,7 @@ test("emits and compiles the standalone native driver", () => {
   assert.match(driverEmission.stdout, /Z___z_Result_String_String _z_function_\d+_emitModulesC\(/);
   assert.match(driverEmission.stdout, /z_stage1_fs_lock\(/);
   assert.match(driverEmission.stdout, /z_stage1_fs_replace\(/);
-  assert.match(driverEmission.stdout, /Z_FsLock_deinit\(&\(cacheLock\)\)/);
+  assert.match(driverEmission.stdout, /Z_FsLock_deinit\(&\(cacheLock_\)\)/);
   assert.match(driverEmission.stdout, /z_stage1_fs_real_path\(/);
   assert.match(driverEmission.stdout, /Z_STRING_LITERAL\("-O2"\)/);
   assert.match(driverEmission.stdout, /Z_STRING_LITERAL\("-DNDEBUG"\)/);
@@ -3890,23 +3890,23 @@ test("awaits channel receives natively", () => {
     "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(2);",
     "  Z_AsyncExecutor executor = {0};",
     "  z_stage1_async_executor_init_external(&executor);",
-    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
-    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver_);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver_);",
     "  z_stage1_async_enqueue(&executor, first.task);",
     "  z_stage1_async_enqueue(&executor, second.task);",
     "  while (z_stage1_async_run_one(&executor)) {}",
-    "  Z___z_Channel_SyncSender_i32 send = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  Z___z_Channel_SyncSender_i32 send = Z___z_Channel_Sender_i32_sync(endpoints.sender_);",
     "  Z___z_Channel_SyncSender_i32_send(send, 1);",
     "  Z___z_Channel_SyncSender_i32_send(send, 2);",
     "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
     "  first.destroy(first.task);",
     "  second.destroy(second.task);",
-    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver_);",
     "  Z___z_Option_i32 a = Z___z_Channel_SyncReceiver_i32_receive(receive);",
     "  Z___z_Option_i32 b = Z___z_Channel_SyncReceiver_i32_receive(receive);",
     "  printf(\"%d then %d\\n\", a.payload.some, b.payload.some);",
     "  Z___z_Channel_SyncSender_i32_deinit(&send);",
-    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender_);",
     "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
     "  z_stage1_async_executor_destroy_external(&executor);",
     "  return 0;",
@@ -4026,21 +4026,21 @@ test("awaits channel sends natively", () => {
     "}",
     "int main(void) {",
     "  Z___z_Channel_Endpoints_i32 endpoints = Z___z_Channel_Endpoints_i32_bounded(1);",
-    "  z_test_sender = Z___z_Channel_Sender_i32_sync(endpoints.sender);",
+    "  z_test_sender = Z___z_Channel_Sender_i32_sync(endpoints.sender_);",
     "  Z___z_Channel_SyncSender_i32_send(z_test_sender, 0);",
     "  pthread_t threads[3];",
     "  for (intptr_t index = 0; index < 3; index += 1) {",
     "    if (pthread_create(&threads[index], NULL, z_test_send, (void *)(index + 1)) != 0) abort();",
-    "    while (z_test_waiting(endpoints.sender.storage) < (size_t)(index + 1)) sched_yield();",
+    "    while (z_test_waiting(endpoints.sender_.storage) < (size_t)(index + 1)) sched_yield();",
     "  }",
-    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver);",
+    "  Z___z_Channel_SyncReceiver_i32 receive = Z___z_Channel_Receiver_i32_sync(endpoints.receiver_);",
     "  for (int index = 0; index < 4; index += 1) printf(\"%d\\n\", Z___z_Channel_SyncReceiver_i32_receive(receive).payload.some);",
     "  for (int index = 0; index < 3; index += 1) {",
     "    void *failed = NULL;",
     "    if (pthread_join(threads[index], &failed) != 0 || failed != NULL) abort();",
     "  }",
     "  Z___z_Channel_SyncSender_i32_deinit(&z_test_sender);",
-    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender);",
+    "  Z___z_Channel_Sender_i32_deinit(&endpoints.sender_);",
     "  Z___z_Channel_SyncReceiver_i32_deinit(&receive);",
     "  return 0;",
     "}",
@@ -4115,14 +4115,14 @@ test("makes oneshot channels natively", () => {
     "  Z___z_Channel_OneshotEndpoints_i32 endpoints = Z___z_Channel_OneshotEndpoints_i32_oneshot();",
     "  Z_AsyncExecutor executor = {0};",
     "  z_stage1_async_executor_init_external(&executor);",
-    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver);",
-    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver);",
+    "  Z_AsyncInvocation first = z_channel_i32_receive_start(&executor, endpoints.receiver_);",
+    "  Z_AsyncInvocation second = z_channel_i32_receive_start(&executor, endpoints.receiver_);",
     "  z_stage1_async_enqueue(&executor, first.task);",
     "  z_stage1_async_enqueue(&executor, second.task);",
     "  while (z_stage1_async_run_one(&executor)) {}",
     "  if (first.task->completed || second.task->completed) abort();",
-    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_OneshotSender_i32_send(endpoints.sender, 7);",
-    "  Z___z_Result_void___z_Channel_Closed_i32 again = Z___z_Channel_OneshotSender_i32_send(endpoints.sender, 9);",
+    "  Z___z_Result_void___z_Channel_Closed_i32 sent = Z___z_Channel_OneshotSender_i32_send(endpoints.sender_, 7);",
+    "  Z___z_Result_void___z_Channel_Closed_i32 again = Z___z_Channel_OneshotSender_i32_send(endpoints.sender_, 9);",
     "  while (!first.task->completed || !second.task->completed) if (!z_stage1_async_drive_one(&executor)) abort();",
     "  Z___z_Option_i32 a, b;",
     "  first.take_result(first.task, &a);",
@@ -4130,11 +4130,11 @@ test("makes oneshot channels natively", () => {
     "  if (sent.tag != Z___z_Result_void___z_Channel_Closed_i32Tag_success) abort();",
     "  if (a.tag != Z___z_Option_i32Tag_some || b.tag != Z___z_Option_i32Tag_none) abort();",
     "  if (again.tag != Z___z_Result_void___z_Channel_Closed_i32Tag_failure) abort();",
-    "  printf(\"first %d, second none, refused %d\\n\", a.payload.some, again.payload.failure.value);",
+    "  printf(\"first %d, second none, refused %d\\n\", a.payload.some, again.payload.failure.value_);",
     "  first.destroy(first.task);",
     "  second.destroy(second.task);",
-    "  Z___z_Channel_OneshotSender_i32_deinit(&endpoints.sender);",
-    "  Z___z_Channel_Receiver_i32_deinit(&endpoints.receiver);",
+    "  Z___z_Channel_OneshotSender_i32_deinit(&endpoints.sender_);",
+    "  Z___z_Channel_Receiver_i32_deinit(&endpoints.receiver_);",
     "  z_stage1_async_executor_destroy_external(&executor);",
     "  return 0;",
     "}",
@@ -6308,8 +6308,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
   });
   assert.equal(closureNamesEmitted.status, 0, closureNamesEmitted.stderr);
-  assert.match(closureNamesEmitted.stdout, /_z_binding_note;/);
-  assert.doesNotMatch(closureNamesEmitted.stdout, /_z_binding_(inner|spare|sent)\b/);
+  assert.match(closureNamesEmitted.stdout, /_z_binding_note_;/);
+  assert.doesNotMatch(closureNamesEmitted.stdout, /_z_binding_(inner_?|spare_?|sent_?)\b/);
   // `async scope` as a value: Stage 0 is frozen and does not parse it.
   const scopeValuesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-scope-values.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -7130,6 +7130,15 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
   assert.equal(namesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "locals 42 42 3 7", "parameters 89 821 43", "loop 1 12", "loop 2 13", "pattern 1 2 2", "closures 50 86 47", "capitals z.dev 5", "later 43 85 6", "",
   ].join("\n"));
+  // Words a header defines as macros, and C's own, name every kind of value.
+  const macroNamesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-header-macro-names.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(macroNamesRun.status, 0, macroNamesRun.stderr);
+  assert.equal(
+    macroNamesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-header-macro-names.txt"), "utf8"),
+  );
   const edgeHeader = resolve(projectRoot, "tests/fixtures/native-c-ownership-and-text.h");
   const edgeMistake = resolve(directory, "c-ownership-mistake.zs");
   for (const [body, message] of [
@@ -8726,7 +8735,7 @@ test("lowers native callback contexts through the standalone native driver", () 
   }).stdout;
   assert.match(
     borrowedContextC,
-    /z_apply_context_i32\(amount, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_ForeignCallback, z_foreign_callback\(\(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter\)\)\)\), "z_apply_context_i32", "callback"\)\), z_stage1_c_callback_Z_Function_/,
+    /z_apply_context_i32\(amount_, \(void \*\)Z_TEMPORARY_ADDRESS\(Z_ForeignCallback, z_foreign_callback\(\(void \*\)Z_TEMPORARY_ADDRESS\(Z_Function_[0-9a-f]+, [^;]*&\(\(\*counter_\)\)\)\), "z_apply_context_i32", "callback"\)\), z_stage1_c_callback_Z_Function_/,
   );
   assert.doesNotMatch(
     borrowedContextC,
@@ -9325,19 +9334,19 @@ test("builds C export libraries through the standalone native driver", () => {
   );
   assert.match(
     nativeExportSource,
-    /int32_t __z_c_impl_0_z_math_add\(int32_t left, int32_t right\)/,
+    /int32_t __z_c_impl_0_z_math_add\(int32_t left_, int32_t right_\)/,
   );
   assert.match(
     nativeExportSource,
-    /Z_API int32_t z_math_add\(int32_t left, int32_t right\)/,
+    /Z_API int32_t z_math_add\(int32_t left_, int32_t right_\)/,
   );
   assert.match(
     nativeExportSource,
-    /Z_API uintptr_t z_math_text_byte_length\(const char \* text\)[\s\S]*__z_c_impl_0_z_math_text_byte_length\(z_stage1_string_from_cstring\(text\)\)/,
+    /Z_API uintptr_t z_math_text_byte_length\(const char \* text_\)[\s\S]*__z_c_impl_0_z_math_text_byte_length\(z_stage1_string_from_cstring\(text_\)\)/,
   );
   assert.match(
     nativeExportSource,
-    /typedef struct ZMathPoint \{\s+int32_t x;\s+int32_t y;\s+\} ZMathPoint;/,
+    /typedef struct ZMathPoint \{\s+int32_t x_;\s+int32_t y_;\s+\} ZMathPoint;/,
   );
   const nativeConsumer = resolve(directory, "native-zmath-consumer");
   const nativeConsumerCompilation = spawnSync(
@@ -11938,7 +11947,7 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
   );
   assert.match(
     emittedScalarPointerSource,
-    /z_mouse_state\(&\(x\), &\(y\)\)/,
+    /z_mouse_state\(&\(x_\), &\(y_\)\)/,
   );
   assert.match(
     emittedScalarPointerSource,
@@ -11946,11 +11955,11 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
   );
   assert.match(
     emittedScalarPointerSource,
-    /z_increment_float\(&\(x\)\)/,
+    /z_increment_float\(&\(x_\)\)/,
   );
   assert.match(
     emittedScalarPointerSource,
-    /z_read_float\(&\(x\)\)/,
+    /z_read_float\(&\(x_\)\)/,
   );
 
   const scalarPointerContractPath = resolve(
@@ -12035,8 +12044,8 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     resolve(unionProject, ".z-cache/run/program.c"),
     "utf8",
   );
-  assert.match(emittedUnionSource, /ZNativeEvent event;/);
-  assert.match(emittedUnionSource, /z_native_poll\(&\(event\)\)/);
+  assert.match(emittedUnionSource, /ZNativeEvent event_;/);
+  assert.match(emittedUnionSource, /z_native_poll\(&\(event_\)\)/);
   assert.match(emittedUnionSource, /switch \(_z_stage1_native_match_\d+->type\)/);
   assert.match(emittedUnionSource, /case Z_NATIVE_EVENT_VALUE:/);
   assert.match(emittedUnionSource, /case Z_NATIVE_EVENT_TEXT:/);
@@ -12046,7 +12055,7 @@ test("checks header-only, scalar-pointer, and union headers through the standalo
     /const ZNativeTextEvent \* const _z_stage1_match_payload_\d+_\d+ = &\(_z_stage1_native_match_\d+->text\)/,
   );
   assert.match(emittedUnionSource, /_z_stage1_match_payload_\d+_\d+->text/);
-  assert.doesNotMatch(emittedUnionSource, /event\.payload/);
+  assert.doesNotMatch(emittedUnionSource, /event_?\.payload/);
 
   const unionProgramSource = readFileSync(unionSource, "utf8");
   writeFileSync(
@@ -12202,19 +12211,19 @@ test("passes foreign records and borrowed resources through the standalone nativ
     resolve(recordProject, ".z-cache/run/program.c"),
     "utf8",
   );
-  assert.match(emittedRecordSource, /ZPoint point = \(ZPoint\)/);
+  assert.match(emittedRecordSource, /ZPoint point_ = \(ZPoint\)/);
   assert.match(
     emittedRecordSource,
-    /ZPoint translated = z_translate\(point, ZForward, 3\)/,
+    /ZPoint translated_ = z_translate\(point_, ZForward, 3\)/,
   );
   assert.match(emittedRecordSource, /\.direction = ZForward/);
-  assert.match(emittedRecordSource, /z_score\(translated\)/);
+  assert.match(emittedRecordSource, /z_score\(translated_\)/);
   assert.match(emittedRecordSource, /ZSize\)\{\.width = 640, \.height = 480\}/);
-  assert.match(emittedRecordSource, /ZRect rect = \(ZRect\)/);
-  assert.match(emittedRecordSource, /z_rect_id\(rect\)/);
-  assert.match(emittedRecordSource, /z_offset\(&\(point\), 3, 4\)/);
-  assert.match(emittedRecordSource, /z_read\(&\(point\)\)/);
-  assert.match(emittedRecordSource, /z_reset\(&\(point\)\)/);
+  assert.match(emittedRecordSource, /ZRect rect_ = \(ZRect\)/);
+  assert.match(emittedRecordSource, /z_rect_id\(rect_\)/);
+  assert.match(emittedRecordSource, /z_offset\(&\(point_\), 3, 4\)/);
+  assert.match(emittedRecordSource, /z_read\(&\(point_\)\)/);
+  assert.match(emittedRecordSource, /z_reset\(&\(point_\)\)/);
 
   // Imported C fields keep their ABI spelling even when the name is a C++ keyword.
   const fieldHygieneSource = resolve(recordProject, "field-hygiene.zs");
@@ -12290,9 +12299,9 @@ test("passes foreign records and borrowed resources through the standalone nativ
     emittedResourceSource,
     /void Z_ZTexture2D_deinit\(ZTexture2D const \*self\).*z_texture_drop\(\*self\)/s,
   );
-  assert.match(emittedResourceSource, /z_image_width\(image\)/);
-  assert.match(emittedResourceSource, /z_image_drop\(copied\)/);
-  assert.doesNotMatch(emittedResourceSource, /z_texture_drop\(systemTexture\)/);
+  assert.match(emittedResourceSource, /z_image_width\(image_\)/);
+  assert.match(emittedResourceSource, /z_image_drop\(copied_\)/);
+  assert.doesNotMatch(emittedResourceSource, /z_texture_drop\(systemTexture_?\)/);
 
   writeFileSync(
     resourceSource,
@@ -12462,7 +12471,7 @@ test("enforces owned foreign handle contracts through the standalone native driv
   );
   assert.match(
     emittedHandleSource,
-    /Z_Handle_ZOwnedHandle___z_owned_handle_close__ handle = NULL;/,
+    /Z_Handle_ZOwnedHandle___z_owned_handle_close__ handle_ = NULL;/,
   );
   assert.match(
     emittedHandleSource,
@@ -12470,7 +12479,7 @@ test("enforces owned foreign handle contracts through the standalone native driv
   );
   assert.match(
     emittedHandleSource,
-    /z_owned_handle_read_with_policy\(owner, Z_OWNED_HANDLE_POLICY\)/,
+    /z_owned_handle_read_with_policy\(owner_, Z_OWNED_HANDLE_POLICY\)/,
   );
   assert.match(
     emittedHandleSource,
@@ -12478,24 +12487,24 @@ test("enforces owned foreign handle contracts through the standalone native driv
   );
   assert.match(
     emittedHandleSource,
-    /z_owned_handle_apply_callback_policy\(owner, Z_OWNED_HANDLE_CALLBACK_POLICY\)/,
+    /z_owned_handle_apply_callback_policy\(owner_, Z_OWNED_HANDLE_CALLBACK_POLICY\)/,
   );
   assert.match(
     emittedHandleSource,
-    /z_owned_handle_has_null_tail\(owner, NULL\)/,
+    /z_owned_handle_has_null_tail\(owner_, NULL\)/,
   );
   assert.match(
     emittedHandleSource,
-    /const char \* const label = \(\(const char \*\)\(z_owned_handle_unsigned_label\(owner\)\)\)/,
+    /const char \* const label_ = \(\(const char \*\)\(z_owned_handle_unsigned_label\(owner_\)\)\)/,
   );
   assert.match(
     emittedHandleSource,
-    /Z_String text = z_stage1_string_from_cstring\(label\)/,
+    /Z_String text_ = z_stage1_string_from_cstring\(label_\)/,
   );
   assert.match(
     emittedHandleSource,
     // A literal is already NUL-terminated static storage, passed as a C literal.
-    /z_owned_handle_matches_label\(owner, "value"\)/,
+    /z_owned_handle_matches_label\(owner_, "value"\)/,
   );
   assert.match(
     emittedHandleSource,
@@ -13268,7 +13277,7 @@ test("carries a main-isolated class through a worker opaquely natively", () => {
   );
   const emit = native("emit", program);
   assert.equal(emit.status, 0, emit.stderr);
-  assert.match(emit.stdout, /_run_on_main\(storage, Z_Window_release_opaque, worker_context->window\);\n  worker_context->window = NULL;/);
+  assert.match(emit.stdout, /_run_on_main\(storage, Z_Window_release_opaque, worker_context->window_\);\n  worker_context->window_ = NULL;/);
 
   const rejects = (from: string, to: string, expected: RegExp): void => {
     assert.ok(source.includes(from), from);
@@ -13309,7 +13318,7 @@ test("runs `@thread(main)` function values on thread.main and carries them throu
   );
   const emit = native("emit", program);
   assert.equal(emit.status, 0, emit.stderr);
-  assert.match(emit.stdout, /if \(worker_context->measure\.release != NULL\) Z_Task_usize_run_on_main\(storage, worker_context->measure\.release, worker_context->measure\.context\);\n  worker_context->measure\.release = NULL;/);
+  assert.match(emit.stdout, /if \(worker_context->measure_\.release != NULL\) Z_Task_usize_run_on_main\(storage, worker_context->measure_\.release, worker_context->measure_\.context\);\n  worker_context->measure_\.release = NULL;/);
 
   const rejects = (from: string, to: string, expected: RegExp): void => {
     assert.ok(source.includes(from), from);
@@ -13748,10 +13757,10 @@ test("names the C side of `@abi(c)` declarations and gives C-only functions an e
   assert.match(header, /typedef struct ZGeoPoint \{\n  int32_t x;\n  int32_t y;\n\} ZGeoPoint;/);
   assert.match(header, /typedef int32_t ZGeoStatus;/);
   assert.match(header, /#define ZGeoStatus_negative \(\(ZGeoStatus\)0\)/);
-  assert.match(header, /Z_API ZGeoPoint zgeo_translate\(ZGeoPoint point, int32_t dx, int32_t dy\);/);
-  assert.match(header, /Z_API ZGeoStatus zgeo_classify\(int32_t value\);/);
-  assert.match(header, /Z_API int32_t zgeo_private_sum\(int32_t left, int32_t right\);/);
-  assert.match(header, /Z_API int32_t zgeo_helper_scale\(int32_t value\);/);
+  assert.match(header, /Z_API ZGeoPoint zgeo_translate\(ZGeoPoint point_, int32_t dx_, int32_t dy_\);/);
+  assert.match(header, /Z_API ZGeoStatus zgeo_classify\(int32_t value_\);/);
+  assert.match(header, /Z_API int32_t zgeo_private_sum\(int32_t left_, int32_t right_\);/);
+  assert.match(header, /Z_API int32_t zgeo_helper_scale\(int32_t value_\);/);
   assert.doesNotMatch(header, /\b(?:add|answer|translate|classify)\(|\bPoint\b|\bStatus\b/);
   const consumer = resolve(library, "consumer");
   const compile = spawnSync("clang", [
@@ -14310,27 +14319,27 @@ test("compiles a multi-module Z application through the standalone native driver
   assert.match(emittedApplicationSource, /int32_t main\(void\)/);
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_convert_usize_to_i32\(widened\)/,
+    /z_stage1_checked_convert_usize_to_i32\(widened_\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_convert_i32_to_usize\(z_signed\)/,
+    /z_stage1_checked_convert_i32_to_usize\(signed_\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /const int64_t wideSigned = \(\(int64_t\)\(z_signed\)\)/,
+    /const int64_t wideSigned_ = \(\(int64_t\)\(signed_\)\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_convert_i64_to_i32\(wideSigned\)/,
+    /z_stage1_checked_convert_i64_to_i32\(wideSigned_\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_convert_i64_to_u64\(wideSigned\)/,
+    /z_stage1_checked_convert_i64_to_u64\(wideSigned_\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_convert_u64_to_i64\(unsignedWide\)/,
+    /z_stage1_checked_convert_u64_to_i64\(unsignedWide_\)/,
   );
   assert.match(
     emittedApplicationSource,
@@ -14342,39 +14351,39 @@ test("compiles a multi-module Z application through the standalone native driver
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_divide_i64\(z_stage1_checked_subtract_i64\(wideMaximum,/,
+    /z_stage1_checked_divide_i64\(z_stage1_checked_subtract_i64\(wideMaximum_,/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_add_i64\(z_stage1_checked_multiply_i64\(wideSigned,/,
+    /z_stage1_checked_add_i64\(z_stage1_checked_multiply_i64\(wideSigned_,/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_negate_i64\(wideMaximum\)/,
+    /z_stage1_checked_negate_i64\(wideMaximum_\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_subtract_i64\(wideMinimum,/,
+    /z_stage1_checked_subtract_i64\(wideMinimum_,/,
   );
   assert.match(
     emittedApplicationSource,
-    /const int32_t minimum = (?:INT32_MIN|-2147483648);/,
+    /const int32_t minimum_ = (?:INT32_MIN|-2147483648);/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_checked_convert_usize_to_u8\(native\)/,
+    /z_stage1_checked_convert_usize_to_u8\(native_\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_wrapping_add_u8\(maximum, 1\)/,
+    /z_stage1_wrapping_add_u8\(maximum_, 1\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_wrapping_subtract_u8\(wrappedAdd, 1\)/,
+    /z_stage1_wrapping_subtract_u8\(wrappedAdd_, 1\)/,
   );
   assert.match(
     emittedApplicationSource,
-    /z_stage1_wrapping_multiply_u8\(maximum, 2\)/,
+    /z_stage1_wrapping_multiply_u8\(maximum_, 2\)/,
   );
 
   const application = resolve(directory, "application");
@@ -15578,8 +15587,8 @@ test("checks and runs overloaded functions through the standalone native driver"
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
   assert.equal(mainEmit.status, 0, mainEmit.stderr);
-  assert.match(mainEmit.stdout, /Z_API int32_t kit_scale_by\(int32_t value, int32_t by\)/);
-  assert.match(mainEmit.stdout, /return __z_c_impl_\d+_scale__O_[0-9a-f]+\(argument0, argument1\);/);
+  assert.match(mainEmit.stdout, /Z_API int32_t kit_scale_by\(int32_t value_, int32_t by_\)/);
+  assert.match(mainEmit.stdout, /return __z_c_impl_\d+_scale__O_[0-9a-f]+\(argument0_, argument1_\);/);
 
   // Members carry a suffix in emitted C; `@abi(c)` members keep their own C
   // names, and a lone exported member keeps the Z name. A value of one calls
@@ -15601,10 +15610,10 @@ test("checks and runs overloaded functions through the standalone native driver"
   ].join("\n"));
   const abiEmit = spawnSync(driver, ["emit", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(abiEmit.status, 0, abiEmit.stderr);
-  assert.match(abiEmit.stdout, /Z_API int32_t area_int\(int32_t side\)/);
-  assert.match(abiEmit.stdout, /Z_API int32_t area_rect\(int32_t width, int32_t height\)/);
-  assert.match(abiEmit.stdout, /Z_API int32_t volume\(int32_t side\)/);
-  assert.match(abiEmit.stdout, /_z_function_\d+_area__O_[0-9a-f]+\(double side\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t area_int\(int32_t side_\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t area_rect\(int32_t width_, int32_t height_\)/);
+  assert.match(abiEmit.stdout, /Z_API int32_t volume\(int32_t side_\)/);
+  assert.match(abiEmit.stdout, /_z_function_\d+_area__O_[0-9a-f]+\(double side_\)/);
   assert.doesNotMatch(abiEmit.stdout, /plain__O_/);
   const abiRun = spawnSync(driver, ["run", abiSource], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(abiRun.status, 0, abiRun.stderr);

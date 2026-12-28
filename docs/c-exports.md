@@ -134,7 +134,7 @@ export function z_message_length(message: String): usize {
 ```
 
 ```c
-Z_API uintptr_t z_message_length(const char *message);
+Z_API uintptr_t z_message_length(const char *message_);
 ```
 
 The generated wrapper requires a non-null, NUL-terminated, valid UTF-8 input,
@@ -168,9 +168,9 @@ Z_API uintptr_t byteCount(const uint8_t *bytes_data, uintptr_t bytes_length);
 ```
 
 Each slice expands independently; other arguments retain their source order.
-The length uses `uintptr_t`, matching Z's public `usize` mapping. Parameter
-names are descriptive but may be escaped to avoid collisions; use the generated
-header rather than depending on their spelling. No public slice descriptor or
+The length uses `uintptr_t`, matching Z's public `usize` mapping. Any other
+parameter's name ends in `_`, so that a macro in the including program, such as
+`far` in `<windows.h>`, cannot replace it. No public slice descriptor or
 internal Z layout enters the ABI. Transparent aliases of `Slice<u8>` have the
 same contract. Ordinary Z callers still pass one slice or compatible array and
 invoke the private implementation directly.
@@ -242,11 +242,14 @@ typedef struct ZMathPoint {
 } ZMathPoint;
 
 Z_API ZMathPoint z_math_translate(
-  ZMathPoint point,
-  int32_t dx,
-  int32_t dy
+  ZMathPoint point_,
+  int32_t dx_,
+  int32_t dy_
 );
 ```
+
+The header gives a struct's fields the names that Z has, because C programs
+write them.
 
 `export` on an `@abi(c)` struct composes ordinary Z module export with the same
 C layout contract. Header generation follows reachability from C-exported
@@ -312,13 +315,13 @@ The backend keeps Z's implementation identity private and emits a public
 wrapper:
 
 ```c
-static int32_t Z_internal_z_math_add(int32_t left, int32_t right) {
-    return left + right;
+static int32_t Z_internal_z_math_add(int32_t left_, int32_t right_) {
+    return left_ + right_;
 }
 
-Z_API int32_t z_math_add(int32_t left, int32_t right) {
+Z_API int32_t z_math_add(int32_t left_, int32_t right_) {
     Z_ForeignThreadEntry entry = z_embedded_runtime_zmath_enter();
-    int32_t result = Z_internal_z_math_add(left, right);
+    int32_t result = Z_internal_z_math_add(left_, right_);
     z_embedded_runtime_zmath_leave(entry);
     return result;
 }
@@ -346,7 +349,7 @@ Z also emits a header:
 extern "C" {
 #endif
 
-Z_API int32_t z_math_add(int32_t left, int32_t right);
+Z_API int32_t z_math_add(int32_t left_, int32_t right_);
 
 #if defined(__cplusplus)
 }

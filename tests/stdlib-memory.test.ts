@@ -97,7 +97,7 @@ test("exchanges owned storage without copying or leaving it uninitialized", () =
       { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
     );
     assert.equal(nativeEmission.status, 0, nativeEmission.stderr);
-    assert.match(nativeEmission.stdout, /z_stage1_memory_replace_8_Resource\(&\(current\), next\)/);
+    assert.match(nativeEmission.stdout, /z_stage1_memory_replace_8_Resource\(&\(current_\), next_\)/);
     assert.match(nativeEmission.stdout, /template <typename Z_Replacement>/);
     const nativeExecutable = resolve(directory, "native-program");
     const nativeCompilation = spawnSync(
@@ -221,7 +221,7 @@ test("replaces initialized struct fields through an inout receiver", () => {
     assert.equal(nativeEmission.status, 0, nativeEmission.stderr);
     assert.match(
       nativeEmission.stdout,
-      /z_stage1_memory_replace_(?:\d+_)?i32\(&\(self->current\),/,
+      /z_stage1_memory_replace_(?:\d+_)?i32\(&\(self->current_\),/,
     );
     const nativeExecutable = resolve(directory, "native-program");
     const nativeCompilation = spawnSync(

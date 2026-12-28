@@ -56,7 +56,7 @@ test("stores destructured root owners across native continuation states", () => 
   const input = resolve(projectRoot, "tests/fixtures/async-destructured-locals.zs");
   execute(compileToC(readFileSync(input, "utf8"), input), "");
   const emitted = emitDestructured();
-  const source = emitted.replace("void Z_Resource_deinit(Z_Resource *self) {", "$& if (self->name.length != 0) ++drops;");
+  const source = emitted.replace("void Z_Resource_deinit(Z_Resource *self) {", "$& if (self->name_.length != 0) ++drops;");
   assert.notEqual(source, emitted);
   execute(`static int drops;\n#define main fixture_main\n${source}\n#undef main
 int main(void) {
@@ -68,12 +68,12 @@ int main(void) {
 
 test("destroys every initialized destructured owner when a continuation is cancelled or dropped", () => {
   let source = emitDestructured();
-  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context, Z_AsyncExecutor \*executor, bool argument0, bool argument1\)/)?.[1];
+  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context_, Z_AsyncExecutor \*executor, bool argument0_, bool argument1_\)/)?.[1];
   assert.ok(start, "startup frame");
-  const owners = source.match(/\(Z_Resource\)\{\.name = Z_STRING_LITERAL\("(?:used|retained|later|last|unselected)"\)\}/g);
+  const owners = source.match(/\(Z_Resource\)\{\.name_ = Z_STRING_LITERAL\("(?:used|retained|later|last|unselected)"\)\}/g);
   assert.ok(owners && owners.length >= 4, "known owned initializers");
-  source = source.replace(/\(Z_Resource\)\{\.name = Z_STRING_LITERAL\("(?:used|retained|later|last|unselected)"\)\}/g, "(recordOwner(), $&)")
-    .replace("void Z_Resource_deinit(Z_Resource *self) {", "$& if (self->name.length != 0) ++drops;");
+  source = source.replace(/\(Z_Resource\)\{\.name_ = Z_STRING_LITERAL\("(?:used|retained|later|last|unselected)"\)\}/g, "(recordOwner(), $&)")
+    .replace("void Z_Resource_deinit(Z_Resource *self) {", "$& if (self->name_.length != 0) ++drops;");
   execute(`static int created, drops;\nstatic void recordOwner(void) { ++created; }\n#define main fixture_main\n${source}\n#undef main
 int main(void) {
   for (int mode = 0; mode < 3; ++mode) for (int early = 0; early < 2; ++early)
@@ -118,7 +118,7 @@ test("returns awaited values from nested match arms with owned payloads and type
 
 test("cleans nested match owners after cancellation and cold or active frame destruction", () => {
   let source = emitReturnedMatch();
-  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context, Z_AsyncExecutor \*executor, (Z_\w*Option\w*) argument0, bool argument1\)/);
+  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context_, Z_AsyncExecutor \*executor, (Z_\w*Option\w*) argument0_, bool argument1_\)/);
   assert.ok(start, "owned Option<Readiness> startup frame");
   source = source.replace("void Z_Message_deinit(Z_Message *self) {", "$& ++messageDrops;")
     .replace("void Z_Failure_deinit(Z_Failure *self) {", "$& ++errorDrops;");
@@ -133,7 +133,7 @@ int main(void) {
         Z_AsyncInvocation parent = ${start[1]}(NULL, &executor,
           (${start[2]}){ .tag = ${start[2]}Tag_some,
             .payload.some = (Z_Readiness){ .tag = Z_ReadinessTag_primary,
-              .payload.primary = (Z_Message){ .text = Z_STRING_LITERAL("owned") } } }, fail);
+              .payload.primary_ = (Z_Message){ .text_ = Z_STRING_LITERAL("owned") } } }, fail);
         if (mode != 0 || steps > 0) z_stage1_async_enqueue(&executor, parent.task);
         for (int step = 0; step < steps && !parent.task->completed; ++step) {
           if (!z_stage1_async_drive_one(&executor)) return 1;
@@ -223,7 +223,7 @@ test("joins native worker cancellation after an owned result without cancelling 
 
 test("drains native workers before frame owners on cancellation, early exit, and active destruction", () => {
   let source = emitThreadJoin();
-  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context, Z_AsyncExecutor \*executor, bool argument0, bool argument1, Z_Message argument2\)/)?.[1];
+  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context_, Z_AsyncExecutor \*executor, bool argument0_, bool argument1_, Z_Message argument2_\)/)?.[1];
   assert.ok(start, "startup frame retains owned input and native worker");
   for (const anchor of ["storage->finished = true;", "free(task->storage);",
     "storage->owner_thread = pthread_self();", "void Z_Guard_deinit(Z_Guard *self) {"]) {
@@ -250,7 +250,7 @@ int main(void) {
           z_stage1_async_executor_init_external(&executor);
           createdWorkers = joinedWorkers = guardDrops = messageDrops = errorDrops = 0;
           Z_AsyncInvocation parent = ${start}(NULL, &executor, early, fail,
-            (Z_Message){ .text = Z_STRING_LITERAL("owned") });
+            (Z_Message){ .text_ = Z_STRING_LITERAL("owned") });
           if (mode != 0 || steps != 0) z_stage1_async_enqueue(&executor, parent.task);
           for (int step = 0; step < steps && !parent.task->completed; ++step) {
             if (!z_stage1_async_drive_one(&executor)) return 1;
@@ -386,7 +386,7 @@ int main(void) {
 
 test("cancels and drains locally owned scopes before releasing the parent at every suspension", () => {
   let source = emitOwnedScope();
-  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context, Z_AsyncExecutor \*executor, bool argument0, bool argument1, Z_Message argument2\)/)?.[1];
+  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context_, Z_AsyncExecutor \*executor, bool argument0_, bool argument1_, Z_Message argument2_\)/)?.[1];
   assert.ok(start, "startup frame with owned input and two local scopes");
   source = source
     .replace("scope->refcount = 1;", "scope->refcount = 1; ++createdScopes;")
@@ -408,7 +408,7 @@ int main(void) {
           z_stage1_async_executor_init_external(&executor);
           createdScopes = releasedScopes = activeJobs = finishedJobs = guardDrops = messageDrops = errorDrops = 0;
           Z_AsyncInvocation parent = ${start}(NULL, &executor, early, fail,
-            (Z_Message){ .text = Z_STRING_LITERAL("owned") });
+            (Z_Message){ .text_ = Z_STRING_LITERAL("owned") });
           if (mode != 0 || steps != 0) z_stage1_async_enqueue(&executor, parent.task);
           for (int step = 0; step < steps && !parent.task->completed; ++step) {
             if (!z_stage1_async_run_one(&executor)) break;
@@ -441,7 +441,7 @@ int main(void) {
 
 test("native re-entry schedules scope work while an outer Z poll is inside a host call", () => {
   let source = emitOwnedScope();
-  const implementation = /static int32_t (__z_c_impl_\w*nativeEcho)\(int32_t value\) \{/;
+  const implementation = /static int32_t (__z_c_impl_\w*nativeEcho)\(int32_t value_\) \{/;
   assert.match(source, implementation);
   source = source.replace(implementation, "$& if (z_stage1_current_executor != NULL) abort(); boundaryHook();");
   execute(`static void (*boundaryHook)(void);
@@ -492,7 +492,7 @@ test("preserves owned success and failure through sequential TaskScope joins", (
 
 test("TaskScope join waiters suspend, fan out, cancel, and retain their scope through destruction", () => {
   let source = emitScopeJoin();
-  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context, Z_AsyncExecutor \*executor, bool argument0, bool argument1, Z_Message argument2, Z_TaskScope \* argument3\)/)?.[1];
+  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context_, Z_AsyncExecutor \*executor, bool argument0_, bool argument1_, Z_Message argument2_, Z_TaskScope \* argument3_\)/)?.[1];
   assert.ok(start, "owned startup with a TaskScope parameter");
   source = source.replace("void Z_Message_deinit(Z_Message *self) {", "void Z_Message_deinit(Z_Message *self) { ++messageDrops;")
     .replace("void Z_Failure_deinit(Z_Failure *self) {", "void Z_Failure_deinit(Z_Failure *self) { ++errorDrops;")
@@ -578,7 +578,7 @@ int main(void) {
       joining = false;
       Z_TaskControl *control = z_stage1_task_scope_spawn_async(scope, test_start, &released, test_release);
       Z_AsyncInvocation parent = ${start}(NULL, &executor, false, fail,
-        (Z_Message){ .text = Z_STRING_LITERAL("owned") }, Z_TaskScope_retain(scope));
+        (Z_Message){ .text_ = Z_STRING_LITERAL("owned") }, Z_TaskScope_retain(scope));
       z_stage1_async_enqueue(&executor, parent.task);
       for (int tick = 0; tick < steps && !parent.task->completed; ++tick) {
         if (!z_stage1_async_run_one(&executor)) break;
@@ -608,7 +608,7 @@ int main(void) {
     joining = false;
     Z_TaskControl *control = z_stage1_task_scope_spawn_async(scope, test_start, &released, test_release);
     Z_AsyncInvocation parent = ${start}(NULL, &executor, false, fail,
-      (Z_Message){ .text = Z_STRING_LITERAL("owned") }, Z_TaskScope_retain(scope));
+      (Z_Message){ .text_ = Z_STRING_LITERAL("owned") }, Z_TaskScope_retain(scope));
     z_stage1_async_enqueue(&executor, parent.task);
     for (int tick = 0; z_stage1_async_run_one(&executor); ++tick) if (tick > 30) return 16;
     if (parent.task->completed || scope->join_waiters == NULL || active == NULL) return 17;
@@ -1093,7 +1093,7 @@ async function main(): i32 throws Failure {
 
 test("joins early and continued children before releasing frame owners", () => {
   let source = emit();
-  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context, Z_AsyncExecutor \*executor, bool argument0, bool argument1, Z_Message argument2\)/)?.[1];
+  const start = source.match(/static Z_AsyncInvocation (\w+_start)\(void \*context_, Z_AsyncExecutor \*executor, bool argument0_, bool argument1_, Z_Message argument2_\)/)?.[1];
   assert.ok(start, "owned startup invocation");
   const messageDeinit = "void Z_Message_deinit(Z_Message *self) {";
   const errorDeinit = "void Z_Failure_deinit(Z_Failure *self) {";
@@ -1112,7 +1112,7 @@ int main(void) {
         messageDrops = 0;
         errorDrops = 0;
         Z_AsyncInvocation parent = ${start}(NULL, &executor, early, fail,
-          (Z_Message){ .text = Z_STRING_LITERAL("owned") });
+          (Z_Message){ .text_ = Z_STRING_LITERAL("owned") });
         if (steps >= 0) {
           z_stage1_async_enqueue(&executor, parent.task);
           for (int step = 0; step < steps && !parent.task->completed; ++step) {
@@ -1132,7 +1132,7 @@ int main(void) {
       for (int steps = 1; steps <= 4; ++steps) {
         messageDrops = 0;
         Z_AsyncInvocation parent = ${start}(NULL, &executor, early, fail,
-          (Z_Message){ .text = Z_STRING_LITERAL("owned") });
+          (Z_Message){ .text_ = Z_STRING_LITERAL("owned") });
         z_stage1_async_enqueue(&executor, parent.task);
         for (int step = 0; step < steps; ++step) {
           if (!z_stage1_async_drive_one(&executor)) return 6;

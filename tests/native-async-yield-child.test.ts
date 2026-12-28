@@ -46,7 +46,7 @@ test("propagates child cancellation and owns completed child results across the 
 int main(void) {
   Z_AsyncExecutor executor = {0};
   Z_AsyncInvocation parent = _z_stage1_yield_listen_start(&executor,
-    (Z_Request){ .label = Z_STRING_LITERAL("request") }, false);
+    (Z_Request){ .label_ = Z_STRING_LITERAL("request") }, false);
   z_stage1_async_enqueue(&executor, parent.task);
   for (int tick = 0; tick < 2; ++tick) {
     if (!z_stage1_async_drive_one(&executor)) return 1;
@@ -138,7 +138,7 @@ int main(void) {
   // child suspended; child failed but not yet consumed; after parent resumed.
   for (int steps = -1; steps <= 7; ++steps) {
     Z_AsyncInvocation parent = _z_stage1_yield_listen_start(&executor,
-      (Z_Request){ .label = Z_STRING_LITERAL("request") }, true);
+      (Z_Request){ .label_ = Z_STRING_LITERAL("request") }, true);
     if (steps >= 0) {
       z_stage1_async_enqueue(&executor, parent.task);
       for (int step = 0; step < steps && !parent.task->completed; ++step) {
@@ -155,7 +155,7 @@ int main(void) {
   // Destroying an active parent must join a child, not free a reachable waiter.
   for (int steps = 2; steps <= 4; ++steps) {
     Z_AsyncInvocation parent = _z_stage1_yield_listen_start(&executor,
-      (Z_Request){ .label = Z_STRING_LITERAL("request") }, false);
+      (Z_Request){ .label_ = Z_STRING_LITERAL("request") }, false);
     z_stage1_async_enqueue(&executor, parent.task);
     for (int step = 0; step < steps; ++step) {
       if (!z_stage1_async_drive_one(&executor)) return 4;

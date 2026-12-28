@@ -1,0 +1,8 @@
+declare module "native-header-macro-names.h" {
+  export function z_mn_each(in visit: _, context: _): _ {
+    callback visit {
+      context context;
+      invoked repeatedly;
+    }
+  }
+}

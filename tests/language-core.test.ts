@@ -122,7 +122,7 @@ test("restricts private struct initialization to its declaring aggregate", () =>
   `, "private-struct-default.zs"), []);
 });
 
-test("keeps field storage spelling consistent across C backends without changing public C rules", () => {
+test("keeps one list of C's and C++'s words in both compilers", () => {
   const source = readFileSync(resolve(projectRoot, "compiler/frontend/c-emitter.zs"), "utf8");
   const bindingPolicy = source.split("function isCReservedWord(")[1]!.split("\n}\n")[0]!;
   const cPlusPlusPolicy = source.split("function isCPlusPlusReservedWord(")[1]!.split("function appendCFieldName(")[0]!;

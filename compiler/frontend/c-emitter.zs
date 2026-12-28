@@ -315,52 +315,35 @@ function isCReservedWord(in name: String): boolean {
     || name == "_Thread_local";
 }
 
-// `LIMIT`, `OK`: how C headers name macros, which C replaces wherever the name
-// is written, a local's declaration included.
-function isMacroStyleName(in name: String): boolean {
-  let letters = false;
-  let index: usize = 0;
-  while (index < name.byteLength) {
-    const byte = name.byteAt(index);
-    if (byte >= 97 && byte <= 122) return false;
-    if (byte >= 65 && byte <= 90) letters = true;
-    index = index + 1;
-  }
-  return letters;
-}
-
 function appendCSymbolName(
   inout output: TextBuffer,
   in name: String
 ): void {
-  // Authored self bindings must not alias the generated/Objective-C receiver.
-  if (name == "self") {
-    output.append("_z_binding_self");
-    return;
-  }
-  // Receiver cleanup retains its source identity, distinct from local bindings.
-  if (name == "this") {
-    output.append("self");
-    return;
-  }
   if (isCReservedWord(name) || isCPlusPlusReservedWord(name)) output.append("z_");
   output.append(name);
 }
 
-// A local's or parameter's name. A function's or type's own name goes through
-// appendCSymbolName: other places write it as it is.
+// A local's or parameter's name, marked with a trailing `_`: C headers name
+// macros with plain words (`far`, `errno`, `LIMIT`), which C replaces wherever
+// they are written, and C has words of its own. A name the compiler made is safe
+// already, and other places write it as it is. A function's or type's own name
+// goes through appendCSymbolName.
 function appendCBindingName(inout output: TextBuffer, in name: String): void {
-  if (isMacroStyleName(name)) output.append("z_");
-  appendCSymbolName(inout output, name);
+  // The receiver keeps the name the runtime and Objective-C give it.
+  if (name == "this") {
+    output.append("self");
+    return;
+  }
+  output.append(name);
+  if (!stringStartsWith(name, "_z_") && !stringStartsWith(name, "__z_")) output.append("_");
 }
 
 function appendFunctionParameterName(
   inout output: TextBuffer, in declaration: LoweredFunction, in name: String
 ): void {
-  // Raw bodies are opaque native source and their helpers have no receiver.
-  if (declaration.rawLanguage.byteLength > 0 && (name == "self" || isMacroStyleName(name))) {
-    output.append(name);
-  } else appendCBindingName(inout output, name);
+  // A raw body is native source that spells its parameters as they are declared.
+  if (declaration.rawLanguage.byteLength > 0) appendCSymbolName(inout output, name);
+  else appendCBindingName(inout output, name);
 }
 
 function appendNativeObjCSubclassEntry(
@@ -627,19 +610,24 @@ function isCPlusPlusReservedWord(in name: String): boolean {
 ;
 }
 
-// Z-owned storage only; imported ABI fields and JSON wire keys keep their spelling.
+// A field of a Z struct or class, marked as a local is. Imported fields, JSON
+// keys, and the header of an exported struct keep their spelling.
 function appendCFieldName(inout output: TextBuffer, in name: String): void {
-  if (
-    (isCReservedWord(name) && name != "Class" && name != "SEL" && name != "id")
-    || isCPlusPlusReservedWord(name)
-  ) output.append("_z_field_");
   output.append(name);
+  output.append("_");
 }
 
 function cFieldName(in name: String): String {
   let output = TextBuffer();
   appendCFieldName(inout output, name);
   return output.finish();
+}
+
+// The member of an enum's payload that holds a case's value. The runtime writes
+// these three itself.
+function cPayloadMember(in variant: String): String {
+  if (variant == "some" || variant == "success" || variant == "failure") return copy variant;
+  return cFieldName(variant);
 }
 
 // The C name of the field an object pattern's label reads from the value
@@ -2340,11 +2328,11 @@ function appendAsyncStoredParameterCleanups(
       output.append(") { Z_");
       output.append(stored.type.name);
       if (stored.type.kind == LoweredTypeKind.classType) {
-        output.append("_release(frame->argument");
+        output.append("_release(frame->_z_argument");
         output.append(`${parameter}`);
         output.append(");");
       } else {
-        output.append("_deinit(&frame->argument");
+        output.append("_deinit(&frame->_z_argument");
         output.append(`${parameter}`);
         output.append(");");
       }
@@ -2356,7 +2344,7 @@ function appendAsyncStoredParameterCleanups(
     // Clear them on completion/cancellation, not just when freeing the frame.
     if (typeContainsObjectiveCStrongSlot(program, stored.type)) {
       appendIndent(inout output, depth);
-      output.append(`frame->argument${parameter} = `);
+      output.append(`frame->_z_argument${parameter} = `);
       if (stored.type.kind == LoweredTypeKind.foreignObjCType) output.append("nil");
       else output.append(`(Z_${stored.type.name}){}`);
       output.append(";\n");
@@ -2952,7 +2940,7 @@ function appendAsyncTailSynchronousMatch(
           if (labelsContain(statement.labels, "view-subject")) {
             output.append("->payload.");
           } else output.append(".payload.");
-          output.append(arm.name);
+          output.append(cPayloadMember(arm.name));
         }
         if (objectiveCPayload) output.append(")");
         output.append(";\n");
@@ -3205,7 +3193,7 @@ function appendAsyncTailChildArgument(
           closureParameterNames[parameter]
         );
         else {
-          output.append("&(frame->argument");
+          output.append("&(frame->_z_argument");
           output.append(`${parameter}`);
         }
         if (
@@ -3803,7 +3791,7 @@ function appendAsyncTailDispatchStatement(
         }
         output.append(temporary);
         output.append(".payload.");
-        output.append(arm.name);
+        output.append(cPayloadMember(arm.name));
         if (objectiveCPayload) output.append(")");
         output.append(";\n");
         if (
@@ -5731,7 +5719,7 @@ function appendCxxPayloadEnum(
     match (in variant.payload) {
       some(type) => {
         const payloadType = try cType(type);
-        output.append(`    ${payloadType} ${variant.name};\n`);
+        output.append(`    ${payloadType} ${cPayloadMember(variant.name)};\n`);
       }
       none => {}
     }
@@ -5744,9 +5732,10 @@ function appendCxxPayloadEnum(
   for (const variant of declaration.variants) {
     match (in variant.payload) {
       some(_) => {
-        moveCases.append(`      case ${tag}_${variant.name}: std::construct_at(&payload.${variant.name}, std::move_if_noexcept(other.payload.${variant.name})); break;\n`);
-        copyCases.append(`      case ${tag}_${variant.name}: std::construct_at(&payload.${variant.name}, other.payload.${variant.name}); break;\n`);
-        destroyCases.append(`      case ${tag}_${variant.name}: std::destroy_at(&payload.${variant.name}); break;\n`);
+        const member = cPayloadMember(variant.name);
+        moveCases.append(`      case ${tag}_${variant.name}: std::construct_at(&payload.${member}, std::move_if_noexcept(other.payload.${member})); break;\n`);
+        copyCases.append(`      case ${tag}_${variant.name}: std::construct_at(&payload.${member}, other.payload.${member}); break;\n`);
+        destroyCases.append(`      case ${tag}_${variant.name}: std::destroy_at(&payload.${member}); break;\n`);
       }
       none => {}
     }
@@ -5767,7 +5756,7 @@ function appendCxxPayloadEnum(
     match (in variant.payload) {
       some(type) => {
         const payloadType = try cType(type);
-        output.append(`  static ${name} make_${variant.name}(${payloadType} value) {\n    ${name} result(${tag}_${variant.name});\n    std::construct_at(&result.payload.${variant.name}, std::move_if_noexcept(value));\n    return result;\n  }\n`);
+        output.append(`  static ${name} make_${variant.name}(${payloadType} value) {\n    ${name} result(${tag}_${variant.name});\n    std::construct_at(&result.payload.${cPayloadMember(variant.name)}, std::move_if_noexcept(value));\n    return result;\n  }\n`);
       }
       none => output.append(`  static ${name} make_${variant.name}() { return ${name}(${tag}_${variant.name}); }\n`);
     }
@@ -8180,7 +8169,10 @@ function appendExpression(
       declaration.expressions[callee].kind == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "String.fromBytes"
     ) output.append("z_stage1_string_from_bytes");
-    else try appendExpression(inout output, declaration, callee);
+    // What a direct call names is a function, never a local.
+    else if (declaration.expressions[callee].kind == LoweredExpressionKind.localValue) {
+      appendCSymbolName(inout output, declaration.expressions[callee].value);
+    } else try appendExpression(inout output, declaration, callee);
     output.append("(");
     let argument: usize = 1;
     while (argument < declaration.expressions[index].children.length) {
@@ -8913,7 +8905,7 @@ function appendExpression(
     output.append("Tag_");
     output.append(declaration.expressions[index].labels[0]);
     output.append(", .payload = { .");
-    output.append(declaration.expressions[index].labels[0]);
+    output.append(cPayloadMember(declaration.expressions[index].labels[0]));
     output.append(" = ");
     const payload = declaration.expressions[index].children[0];
     if (declaration.expressions[index].objectiveCOwnedPayload) {
@@ -10409,7 +10401,7 @@ function appendEnumMatchArmStart(
         output.append(".payload.");
       }
       if (!nicheViewOption) {
-        output.append(declaration.statements[arm].name);
+        output.append(cPayloadMember(declaration.statements[arm].name));
       }
       if (objectiveCPayload) output.append(")");
       if (cppConsumed) output.append(")");
@@ -11734,7 +11726,7 @@ function appendFormatFunction(
       match (in variant.payload) {
         some(payload) => {
           appendFormatLiteral(inout output, "(", 3);
-          try appendFormatValue(inout output, payload, `value->payload.${variant.name}`, 3);
+          try appendFormatValue(inout output, payload, `value->payload.${cPayloadMember(variant.name)}`, 3);
           appendFormatLiteral(inout output, ")", 3);
         }
         none => {}
@@ -12141,7 +12133,7 @@ function appendDerivedJsonFailureResult(
   output.append(declaration.returnType.name);
   output.append("Tag_failure, .payload = { .failure = (");
   output.append(errorStorage);
-  output.append("){ .message = (Z_String){ .data = _z_json_message, .length = (size_t)strlen(_z_json_message), .capacity = 0 }, .offset = reader.offset, .line = reader.line, .column = reader.column } } };\n");
+  output.append("){ .message_ = (Z_String){ .data = _z_json_message, .length = (size_t)strlen(_z_json_message), .capacity = 0 }, .offset_ = reader.offset, .line_ = reader.line, .column_ = reader.column } } };\n");
 }
 
 function derivedJsonErrorType(
@@ -12399,8 +12391,8 @@ function appendDerivedJsonDecode(
     output.append("  return false;\n}\n\n");
   }
   try appendFunctionSignature(inout output, declaration, processArguments);
-  output.append(" {\n  (void)source;\n");
-  output.append("  Z_JsonDerivedReader reader = { .data = source->data != NULL ? source->data : \"\", .length = source->length, .offset = 0, .line = 1, .column = 1, .message = NULL };\n");
+  output.append(" {\n  (void)source_;\n");
+  output.append("  Z_JsonDerivedReader reader = { .data = source_->data != NULL ? source_->data : \"\", .length = source_->length, .offset = 0, .line = 1, .column = 1, .message = NULL };\n");
   output.append("  ");
   output.append(targetType);
   output.append(" value = {};\n  if (!z_json_derived_decode_");
@@ -12556,13 +12548,13 @@ function appendDerivedJsonEncode(
   try appendFunctionSignature(inout output, declaration, processArguments);
   output.append(" {\n  Z_String output = { NULL, 0, 0 };\n  Z_JsonEncodeFailure failure = {};\n  if (!");
   output.append(derivedJsonEncodeHelperName(declaration, program.structs[structIndex].name));
-  output.append("(&output, value, NULL, &failure)) {\n    z_json_encode_finish(&failure);\n    if (output.capacity > 0) free((void *)output.data);\n    return (");
+  output.append("(&output, value_, NULL, &failure)) {\n    z_json_encode_finish(&failure);\n    if (output.capacity > 0) free((void *)output.data);\n    return (");
   output.append(resultType);
   output.append("){ .tag = Z_");
   output.append(declaration.returnType.name);
   output.append("Tag_failure, .payload = { .failure = (");
   output.append(errorStorage);
-  output.append("){ .path = failure.path, .message = (Z_String){ .data = failure.message, .length = strlen(failure.message), .capacity = 0 } } } };\n  }\n  z_json_encode_finish(&failure);\n  return (");
+  output.append("){ .path_ = failure.path, .message_ = (Z_String){ .data = failure.message, .length = strlen(failure.message), .capacity = 0 } } } };\n  }\n  z_json_encode_finish(&failure);\n  return (");
   output.append(resultType);
   output.append("){ .tag = Z_");
   output.append(declaration.returnType.name);
@@ -13434,7 +13426,7 @@ function collectYieldFramePayloads(
 function appendYieldFramePayloadFields(inout output: TextBuffer, in payloads: YieldFramePayloads): void throws String {
   let field: usize = 0;
   while (field < payloads.names.length) {
-    output.append(`  ${try cType(payloads.types[field])} _z_binding_${payloads.names[field]};\n`);
+    output.append(`  ${try cType(payloads.types[field])} ${yieldFrameBindingField(payloads.names[field])};\n`);
     if (payloads.owned[field]) output.append(`  bool _z_stage1_live_${payloads.names[field]};\n`);
     field = field + 1;
   }
@@ -13445,8 +13437,8 @@ function appendYieldFramePayloadMacros(inout output: TextBuffer, in payloads: Yi
   let macro: usize = 0;
   while (macro < payloads.names.length) {
     const name = view payloads.names[macro];
-    if (define) output.append(`#define _z_stage1_frame_binding_${name} (frame->_z_binding_${name})\n`);
-    else output.append(`#undef _z_stage1_frame_binding_${name}\n`);
+    if (define) output.append(`#define ${frameBindingMacroName(name)} (frame->${yieldFrameBindingField(name)})\n`);
+    else output.append(`#undef ${frameBindingMacroName(name)}\n`);
     if (payloads.owned[macro]) {
       if (define) output.append(`#define _z_stage1_live_${name} (frame->_z_stage1_live_${name})\n`);
       else output.append(`#undef _z_stage1_live_${name}\n`);
@@ -14523,7 +14515,7 @@ function appendYieldFrameArmStart(
   if (!matchStatement.matchConsumesSubject || labelsContain(matchStatement.labels, "view-subject")) {
     output.append("->payload.");
   } else output.append(".payload.");
-  output.append(`${armStatement.name};\n`);
+  output.append(`${cPayloadMember(armStatement.name)};\n`);
   if (yieldFrameArmOwnsPayload(program, declaration, arm)) {
     appendIndent(inout output, depth + 1);
     output.append(`_z_stage1_live_${armStatement.labels[0]} = true;\n`);
@@ -14549,7 +14541,7 @@ function appendYieldFramePatternArm(
     const boundName = forFieldBindingName(statement.labels[bound]);
     if (boundName.byteLength == 0) throw "native C emission received a malformed object pattern";
     const macro = frameBindingMacroName(boundName);
-    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (_z_stage1_frame_binding_${statement.labels[0]}${access}${patternFieldName(statement, statement.labels[bound])})\n`);
+    output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${frameBindingMacroName(statement.labels[0])}${access}${patternFieldName(statement, statement.labels[bound])})\n`);
     if (!asyncFrameBinds(scoped, boundName)) scoped.asyncFrameBindings.push(boundName);
     macros.push(macro);
     bound = bound + 1;
@@ -15244,7 +15236,7 @@ function appendGeneratorStep(
     output.append(`(Z_${shape.outer}){ .tag = Z_${shape.outer}Tag_success, .payload = { .success = `);
   }
   output.append(`(Z_${shape.inner}){ .tag = Z_${shape.inner}Tag_${variant}`);
-  if (payload.byteLength > 0) output.append(`, .payload = { .${variant} = ${payload} }`);
+  if (payload.byteLength > 0) output.append(`, .payload = { .${cPayloadMember(variant)} = ${payload} }`);
   output.append(" }");
   if (shape.outer.byteLength > 0) output.append(" } }");
 }
@@ -16176,8 +16168,8 @@ function appendYieldFrameHelpers(
     const resultCxx = frameResult.kind != LoweredTypeKind.voidType && yieldFrameHoldsCxx(program, frameResult);
     if (resultNeedsDeinit) {
       output.append("  if (frame->live_result) {\n");
-      const resultCleanup = LoweredCleanup({ name: resultCxx ? "frame->result.get()" : "frame->result", type: copy frameResult, guard: "" });
-      appendCleanup(inout output, resultCleanup, 2);
+      const release = frameResult.kind == LoweredTypeKind.classType ? "release(" : "deinit(&";
+      output.append(`    Z_${frameResult.name}_${release}frame->result${resultCxx ? ".get()" : ""});\n`);
       output.append("  }\n");
     }
     if (resultCxx) output.append("  frame->result.reset();\n");
@@ -18215,7 +18207,7 @@ function appendCallableOwnerHelpers(
               try appendCallableParameterDeclaration(
                 inout output,
                 functionType.parameters[storedParameter],
-                `argument${storedParameter}`
+                `_z_argument${storedParameter}`
               );
               output.append(";\n");
               if (
@@ -18327,7 +18319,7 @@ function appendCallableOwnerHelpers(
             let storedParameter: usize = 0;
             while (storedParameter < functionType.parameters.length) {
               if (storedParameter > 0) output.append(", ");
-              output.append("frame->argument");
+              output.append("frame->_z_argument");
               output.append(`${storedParameter}`);
               storedParameter = storedParameter + 1;
             }
@@ -18398,7 +18390,7 @@ function appendCallableOwnerHelpers(
               functionType.parameters[aliasParameter],
               delayDeclaration.parameters[aliasParameter].name
             );
-            output.append(" __attribute__((unused)) = frame->argument");
+            output.append(" __attribute__((unused)) = frame->_z_argument");
             output.append(`${aliasParameter}`);
             output.append(";\n");
             aliasParameter = aliasParameter + 1;
@@ -18430,7 +18422,7 @@ function appendCallableOwnerHelpers(
               functionType.parameters[aliasParameter],
               delayDeclaration.parameters[aliasParameter].name
             );
-            output.append(" __attribute__((unused)) = frame->argument");
+            output.append(" __attribute__((unused)) = frame->_z_argument");
             output.append(`${aliasParameter}`);
             output.append(";\n");
             aliasParameter = aliasParameter + 1;
@@ -18543,7 +18535,7 @@ function appendCallableOwnerHelpers(
               expression.labels[parameterLabelStart + aliasParameter]
             );
             output.append(" __attribute__((unused))");
-            output.append(" = frame->argument");
+            output.append(" = frame->_z_argument");
             output.append(`${aliasParameter}`);
             output.append(";\n");
             aliasParameter = aliasParameter + 1;
@@ -18735,7 +18727,7 @@ function appendCallableOwnerHelpers(
               tailDeclaration.parameters[aliasParameter].name
             );
             output.append(" __attribute__((unused))");
-            output.append(" = frame->argument");
+            output.append(" = frame->_z_argument");
             output.append(`${aliasParameter}`);
             output.append(";\n");
             aliasParameter = aliasParameter + 1;
@@ -18935,7 +18927,7 @@ function appendCallableOwnerHelpers(
               linearDeclaration.parameters[aliasParameter].name
             );
             output.append(" __attribute__((unused))");
-            output.append(" = frame->argument");
+            output.append(" = frame->_z_argument");
             output.append(`${aliasParameter}`);
             output.append(";\n");
             aliasParameter = aliasParameter + 1;
@@ -19119,7 +19111,7 @@ function appendCallableOwnerHelpers(
               functionType.parameters[aliasParameter],
               doubleDeclaration.parameters[aliasParameter].name
             );
-            output.append(" __attribute__((unused)) = frame->argument");
+            output.append(" __attribute__((unused)) = frame->_z_argument");
             output.append(`${aliasParameter}`);
             output.append(";\n");
             aliasParameter = aliasParameter + 1;
@@ -19451,7 +19443,7 @@ function appendCallableOwnerHelpers(
           for (const stored of functionType.parameters) {
             if (stored.mode == LoweredParameterMode.value
               && typeContainsObjectiveCStrongSlot(program, stored.type)) {
-              output.append(`  frame->argument${parameter} = `);
+              output.append(`  frame->_z_argument${parameter} = `);
               if (stored.type.kind == LoweredTypeKind.foreignObjCType) output.append("nil");
               else {
                 const type = try cType(stored.type);
@@ -19599,7 +19591,7 @@ function appendCallableOwnerHelpers(
           ) {
             let storedParameter: usize = 0;
             while (storedParameter < functionType.parameters.length) {
-              output.append("  frame->argument");
+              output.append("  frame->_z_argument");
               output.append(`${storedParameter}`);
               output.append(" = ");
               if (expression.kind == LoweredExpressionKind.closureValue) {
@@ -21089,7 +21081,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
     if (type.kind == LoweredTypeKind.foreignObjCType) {
       output.append("Z_ObjCOwned");
     } else output.append(try cType(type));
-    output.append(` argument${parameter};\n`);
+    output.append(` _z_argument${parameter};\n`);
     parameter = parameter + 1;
   }
   if (functionType.returnType.kind != LoweredTypeKind.voidType) {
@@ -21133,11 +21125,11 @@ function appendAsyncObjectiveCMethodAwaitHelper(
     if (argumentType.kind == LoweredTypeKind.foreignObjCType) {
       output.append("(");
       output.append(try cType(argumentType));
-      output.append(")z_stage1_objc_borrow(&frame->argument");
+      output.append(")z_stage1_objc_borrow(&frame->_z_argument");
       output.append(`${visibleArgument}`);
       output.append(")");
     } else {
-      output.append("frame->argument");
+      output.append("frame->_z_argument");
       output.append(`${visibleArgument}`);
     }
     selectorStart = separator + 1;
@@ -21265,7 +21257,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
       functionType.parameters[parameter].type.kind
         == LoweredTypeKind.foreignObjCType
     ) {
-      output.append("  z_stage1_objc_owned_deinit(&frame->argument");
+      output.append("  z_stage1_objc_owned_deinit(&frame->_z_argument");
       output.append(`${parameter}`);
       output.append(");\n");
     }
@@ -21297,7 +21289,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
   output.append("_poll;\n  frame->task.executor = executor;\n  frame->receiver = z_stage1_objc_owned(receiver);\n");
   parameter = 0;
   while (parameter < functionType.parameters.length) {
-    output.append(`  frame->argument${parameter} = `);
+    output.append(`  frame->_z_argument${parameter} = `);
     appendAsyncObjectiveCStoredValue(
       inout output,
       functionType.parameters[parameter].type,
@@ -21582,7 +21574,7 @@ function appendAsyncMethodAwaitHelpers(
         try appendCallableParameterDeclaration(
           inout output,
           functionType.parameters[parameter],
-          `argument${parameter}`
+          `_z_argument${parameter}`
         );
         output.append(";\n");
         if (
@@ -21741,7 +21733,7 @@ function appendAsyncMethodAwaitHelpers(
             delayDeclaration.parameters[aliasParameter].name
           );
           output.append(" __attribute__((unused))");
-          output.append(" = frame->argument");
+          output.append(" = frame->_z_argument");
           output.append(`${aliasParameter}`);
           output.append(";\n");
           aliasParameter = aliasParameter + 1;
@@ -21794,7 +21786,7 @@ function appendAsyncMethodAwaitHelpers(
             delayDeclaration.parameters[aliasParameter].name
           );
           output.append(" __attribute__((unused))");
-          output.append(" = frame->argument");
+          output.append(" = frame->_z_argument");
           output.append(`${aliasParameter}`);
           output.append(";\n");
           aliasParameter = aliasParameter + 1;
@@ -22036,7 +22028,7 @@ function appendAsyncMethodAwaitHelpers(
             tailDeclaration.parameters[aliasParameter].name
           );
           output.append(" __attribute__((unused))");
-          output.append(" = frame->argument");
+          output.append(" = frame->_z_argument");
           output.append(`${aliasParameter}`);
           output.append(";\n");
           aliasParameter = aliasParameter + 1;
@@ -22290,7 +22282,7 @@ function appendAsyncMethodAwaitHelpers(
             functionType.parameters[aliasParameter],
             linearDeclaration.parameters[aliasParameter].name
           );
-          output.append(" __attribute__((unused)) = frame->argument");
+          output.append(" __attribute__((unused)) = frame->_z_argument");
           output.append(`${aliasParameter}`);
           output.append(";\n");
           aliasParameter = aliasParameter + 1;
@@ -22537,7 +22529,7 @@ function appendAsyncMethodAwaitHelpers(
             functionType.parameters[aliasParameter],
             doubleDeclaration.parameters[aliasParameter].name
           );
-          output.append(" __attribute__((unused)) = frame->argument");
+          output.append(" __attribute__((unused)) = frame->_z_argument");
           output.append(`${aliasParameter}`);
           output.append(";\n");
           aliasParameter = aliasParameter + 1;
@@ -22751,7 +22743,7 @@ function appendAsyncMethodAwaitHelpers(
       output.append("(frame->receiver");
       parameter = 0;
       while (parameter < functionType.parameters.length) {
-        output.append(", frame->argument");
+        output.append(", frame->_z_argument");
         output.append(`${parameter}`);
         parameter = parameter + 1;
       }
@@ -23039,7 +23031,7 @@ function appendAsyncMethodAwaitHelpers(
       }
       parameter = 0;
       while (parameter < functionType.parameters.length) {
-        output.append("  frame->argument");
+        output.append("  frame->_z_argument");
         output.append(`${parameter}`);
         output.append(" = ");
         appendCBindingName(
@@ -23158,7 +23150,7 @@ function appendAsyncMethodAwaitHelpers(
       }
       parameter = 0;
       while (parameter < functionType.parameters.length) {
-        output.append("  frame->argument");
+        output.append("  frame->_z_argument");
         output.append(`${parameter}`);
         output.append(" = ");
         appendCBindingName(
@@ -24231,7 +24223,7 @@ function appendMainTaskSegmentHelpers(
       try appendCallableParameterDeclaration(
         inout output, functionType.parameters[parameter], target.parameters[parameter].name
       );
-      output.append(` __attribute__((unused)) = frame->argument${parameter};\n`);
+      output.append(` __attribute__((unused)) = frame->_z_argument${parameter};\n`);
       parameter = parameter + 1;
     }
     try appendMainFrameRestores(inout output, program, target, segment, 1);
@@ -24360,7 +24352,7 @@ function appendMainFrameMatchBinding(
       output.append(" __attribute__((unused)) ");
       appendCBindingName(inout output, arm.labels[0]);
       output.append(" = context->match_subject.payload.");
-      output.append(arm.name);
+      output.append(cPayloadMember(arm.name));
       output.append(";\n");
       if (needsCleanup) {
         if (arm.liveFlag.byteLength == 0) {
@@ -24394,7 +24386,7 @@ function appendMainFrameMatchBindingSave(
       }
       appendIndent(inout output, depth);
       output.append("context->match_subject.payload.");
-      output.append(arm.name);
+      output.append(cPayloadMember(arm.name));
       output.append(" = ");
       appendCBindingName(inout output, arm.labels[0]);
       output.append(";\n");
@@ -27872,22 +27864,13 @@ function appendTestRunner(
   output.append("}\n\n");
 }
 
+// Any other parameter ends in `_`, so neither half can have its name.
 function nativeCExportByteParameterName(
   in declaration: LoweredFunction,
   index: usize,
   in part: String
 ): String {
-  let candidateBuffer = TextBuffer();
-  appendCBindingName(inout candidateBuffer, declaration.parameters[index].name);
-  candidateBuffer.append("_");
-  candidateBuffer.append(part);
-  const candidate = candidateBuffer.finish();
-  for (const parameter of declaration.parameters) {
-    let name = TextBuffer();
-    appendCBindingName(inout name, parameter.name);
-    if (name.finish() == candidate) return `_z_export_${index}_${part}`;
-  }
-  return candidate;
+  return `${declaration.parameters[index].name}_${part}`;
 }
 
 function appendNativeCExportSignature(
@@ -29057,17 +29040,17 @@ function appendCopyHelper(
         output.append("Tag_");
         output.append(variant.name);
         output.append(":\n      result.payload.");
-        output.append(variant.name);
+        output.append(cPayloadMember(variant.name));
         output.append(" = ");
         if (payload.kind == LoweredTypeKind.foreignObjCType) {
           output.append("z_stage1_objc_owned_copy(");
-          output.append(`source.payload.${variant.name}`);
+          output.append(`source.payload.${cPayloadMember(variant.name)}`);
           output.append(")");
         } else try appendCopiedValue(
             inout output,
             program,
             payload,
-            `source.payload.${variant.name}`
+            `source.payload.${cPayloadMember(variant.name)}`
           );
         output.append(";\n      break;\n");
       }
@@ -29356,7 +29339,7 @@ function appendEnumDefinition(
           output.append("    ");
           output.append(payloadType);
           output.append(" ");
-          output.append(item.name);
+          output.append(cPayloadMember(item.name));
           output.append(";\n");
         }
         none => {}
@@ -30549,9 +30532,9 @@ function appendTypeDefinitions(
     output.append(declaration.name);
     output.append("_Entry {\n  ");
     output.append(keyType);
-    output.append(" key;\n  ");
+    output.append(" key_;\n  ");
     output.append(valueType);
-    output.append(" value;\n};\n\n");
+    output.append(" value_;\n};\n\n");
   }
   for (const taskName of taskNames) {
     const resultType = try taskResultType(program, taskName);
@@ -30702,7 +30685,7 @@ function appendMapRuntime(
     output.append("  for (size_t index = 0; index < self->length; index += 1) {\n");
     output.append("    size_t slot = Z_");
     output.append(declaration.name);
-    output.append("_hash(self->entries[index].key) & (capacity - 1);\n");
+    output.append("_hash(self->entries[index].key_) & (capacity - 1);\n");
     output.append("    while (buckets[slot] != 0) slot = (slot + 1) & (capacity - 1);\n");
     output.append("    buckets[slot] = index + 1;\n");
     output.append("  }\n");
@@ -30741,7 +30724,7 @@ function appendMapRuntime(
     output.append("    if (stored == 0) return false;\n");
     output.append("    if (stored != SIZE_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key, key)) return true;\n");
+    output.append("_equal(self->entries[stored - 1].key_, key)) return true;\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n  return false;\n}\n\n");
     output.append("static inline __attribute__((unused)) Z_");
@@ -30775,7 +30758,7 @@ function appendMapRuntime(
     } else output.append("    if (stored == 0) return NULL;\n");
     output.append("    if (stored != SIZE_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key, key)) return ");
+    output.append("_equal(self->entries[stored - 1].key_, key)) return ");
     if (ownedIdentityGet) {
       output.append("(Z_");
       output.append(ownedOptionName);
@@ -30783,8 +30766,8 @@ function appendMapRuntime(
       output.append(ownedOptionName);
       output.append("Tag_some, .payload = { .some = Z_");
       output.append(declaration.valueType.name);
-      output.append("_retain(self->entries[stored - 1].value) } }");
-    } else output.append("&(self->entries[stored - 1].value)");
+      output.append("_retain(self->entries[stored - 1].value_) } }");
+    } else output.append("&(self->entries[stored - 1].value_)");
     output.append(";\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     if (ownedIdentityGet) {
@@ -30817,7 +30800,7 @@ function appendMapRuntime(
     output.append("      if (available == SIZE_MAX) available = slot;\n");
     output.append("    } else if (Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key, key)) {\n");
+    output.append("_equal(self->entries[stored - 1].key_, key)) {\n");
     if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
       output.append("      Z_");
       output.append(declaration.keyType.name);
@@ -30829,12 +30812,12 @@ function appendMapRuntime(
       output.append("      Z_");
       output.append(declaration.valueType.name);
       if (declaration.valueType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[stored - 1].value);\n");
-      } else output.append("_deinit(&self->entries[stored - 1].value);\n");
+        output.append("_release(self->entries[stored - 1].value_);\n");
+      } else output.append("_deinit(&self->entries[stored - 1].value_);\n");
     }
     if (declaration.cxxValues) {
-      output.append("      self->entries[stored - 1].value = std::move_if_noexcept(value);\n");
-    } else output.append("      self->entries[stored - 1].value = value;\n");
+      output.append("      self->entries[stored - 1].value_ = std::move_if_noexcept(value);\n");
+    } else output.append("      self->entries[stored - 1].value_ = value;\n");
     output.append("      return;\n    }\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n");
@@ -30873,11 +30856,11 @@ function appendMapRuntime(
     output.append("    self->capacity = next;\n");
     output.append("  }\n");
     if (declaration.cxxValues) {
-      output.append(`  std::construct_at(&self->entries[self->length], Z_${declaration.name}_Entry{ .key = key, .value = std::move_if_noexcept(value) });\n`);
+      output.append(`  std::construct_at(&self->entries[self->length], Z_${declaration.name}_Entry{ .key_ = key, .value_ = std::move_if_noexcept(value) });\n`);
     } else {
       output.append("  self->entries[self->length] = (Z_");
       output.append(declaration.name);
-      output.append("_Entry){ .key = key, .value = value };\n");
+      output.append("_Entry){ .key_ = key, .value_ = value };\n");
     }
     output.append("  self->length += 1;\n");
     output.append("  self->buckets[slot] = self->length;\n");
@@ -30904,21 +30887,21 @@ function appendMapRuntime(
       output.append("    if (stored == 0) break;\n");
       output.append("    if (stored != SIZE_MAX && Z_");
       output.append(declaration.name);
-      output.append("_equal(self->entries[stored - 1].key, key)) {\n");
+      output.append("_equal(self->entries[stored - 1].key_, key)) {\n");
       output.append("      const size_t entry = stored - 1;\n");
       output.append("      const size_t last = self->length - 1;\n");
       if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
         output.append("      Z_");
         output.append(declaration.keyType.name);
         if (declaration.keyType.kind == LoweredTypeKind.classType) {
-          output.append("_release(self->entries[entry].key);\n");
-        } else output.append("_deinit(&self->entries[entry].key);\n");
+          output.append("_release(self->entries[entry].key_);\n");
+        } else output.append("_deinit(&self->entries[entry].key_);\n");
       }
       output.append("      ");
       output.append(valueType);
       if (declaration.cxxValues) {
-        output.append(" value = std::move_if_noexcept(self->entries[entry].value);\n");
-      } else output.append(" value = self->entries[entry].value;\n");
+        output.append(" value = std::move_if_noexcept(self->entries[entry].value_);\n");
+      } else output.append(" value = self->entries[entry].value_;\n");
       output.append("      self->buckets[slot] = SIZE_MAX;\n");
       output.append("      self->tombstones += 1;\n");
       output.append("      if (entry != last) {\n");
@@ -30927,7 +30910,7 @@ function appendMapRuntime(
       } else output.append("        self->entries[entry] = self->entries[last];\n");
       output.append("        size_t movedSlot = Z_");
       output.append(declaration.name);
-      output.append("_hash(self->entries[entry].key) & (self->bucketCount - 1);\n");
+      output.append("_hash(self->entries[entry].key_) & (self->bucketCount - 1);\n");
       output.append("        for (size_t movedProbe = 0; movedProbe < self->bucketCount; movedProbe += 1) {\n");
       output.append("          if (self->buckets[movedSlot] == self->length) {\n");
       output.append("            self->buckets[movedSlot] = entry + 1;\n");
@@ -30970,22 +30953,22 @@ function appendMapRuntime(
     output.append("    if (stored == 0) return false;\n");
     output.append("    if (stored != SIZE_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key, key)) {\n");
+    output.append("_equal(self->entries[stored - 1].key_, key)) {\n");
     output.append("      const size_t entry = stored - 1;\n");
     output.append("      const size_t last = self->length - 1;\n");
     if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
       output.append("      Z_");
       output.append(declaration.keyType.name);
       if (declaration.keyType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[entry].key);\n");
-      } else output.append("_deinit(&self->entries[entry].key);\n");
+        output.append("_release(self->entries[entry].key_);\n");
+      } else output.append("_deinit(&self->entries[entry].key_);\n");
     }
     if (loweredTypeNeedsDeinit(program, declaration.valueType)) {
       output.append("      Z_");
       output.append(declaration.valueType.name);
       if (declaration.valueType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[entry].value);\n");
-      } else output.append("_deinit(&self->entries[entry].value);\n");
+        output.append("_release(self->entries[entry].value_);\n");
+      } else output.append("_deinit(&self->entries[entry].value_);\n");
     }
     output.append("      self->buckets[slot] = SIZE_MAX;\n");
     output.append("      self->tombstones += 1;\n");
@@ -30995,7 +30978,7 @@ function appendMapRuntime(
     } else output.append("        self->entries[entry] = self->entries[last];\n");
     output.append("        size_t movedSlot = Z_");
     output.append(declaration.name);
-    output.append("_hash(self->entries[entry].key) & (self->bucketCount - 1);\n");
+    output.append("_hash(self->entries[entry].key_) & (self->bucketCount - 1);\n");
     output.append("        for (size_t movedProbe = 0; movedProbe < self->bucketCount; movedProbe += 1) {\n");
     output.append("          if (self->buckets[movedSlot] == self->length) {\n");
     output.append("            self->buckets[movedSlot] = entry + 1;\n");
@@ -31023,15 +31006,15 @@ function appendMapRuntime(
       output.append("    Z_");
       output.append(declaration.keyType.name);
       if (declaration.keyType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[self->length].key);\n");
-      } else output.append("_deinit(&self->entries[self->length].key);\n");
+        output.append("_release(self->entries[self->length].key_);\n");
+      } else output.append("_deinit(&self->entries[self->length].key_);\n");
     }
     if (loweredTypeNeedsDeinit(program, declaration.valueType)) {
       output.append("    Z_");
       output.append(declaration.valueType.name);
       if (declaration.valueType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[self->length].value);\n");
-      } else output.append("_deinit(&self->entries[self->length].value);\n");
+        output.append("_release(self->entries[self->length].value_);\n");
+      } else output.append("_deinit(&self->entries[self->length].value_);\n");
     }
     if (declaration.cxxValues) output.append("    std::destroy_at(&self->entries[self->length]);\n");
     output.append("  }\n");
@@ -31941,7 +31924,7 @@ static __attribute__((unused)) bool z_stage1_fs_is_windows_directory(const char 
   if (programUsesStandardCall(program, "String.fromBytes")) {
     output.append("static __attribute__((unused)) Z___z_Result_String___z_std_text_Utf8Error z_stage1_string_from_bytes(Z___z_Slice_u8 bytes) {\n");
     output.append("  const size_t offset = z_stage1_string_utf8_valid_prefix((const char *)bytes.data, bytes.length);\n");
-    output.append("  if (offset != bytes.length) return (Z___z_Result_String___z_std_text_Utf8Error){ .tag = Z___z_Result_String___z_std_text_Utf8ErrorTag_failure, .payload = { .failure = { .byteOffset = offset } } };\n");
+    output.append("  if (offset != bytes.length) return (Z___z_Result_String___z_std_text_Utf8Error){ .tag = Z___z_Result_String___z_std_text_Utf8ErrorTag_failure, .payload = { .failure = { .byteOffset_ = offset } } };\n");
     output.append("  Z_String text = { NULL, 0, 0 };\n");
     output.append("  z_string_append_bytes(&text, (const char *)bytes.data, bytes.length);\n");
     output.append("  return (Z___z_Result_String___z_std_text_Utf8Error){ .tag = Z___z_Result_String___z_std_text_Utf8ErrorTag_success, .payload = { .success = text } };\n}\n\n");
@@ -35741,18 +35724,18 @@ function emitLoweredC(
       output.append("    Z_");
       output.append(declaration.keyType.name);
       if (declaration.keyType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[self->length].key);\n");
+        output.append("_release(self->entries[self->length].key_);\n");
       } else {
-        output.append("_deinit(&self->entries[self->length].key);\n");
+        output.append("_deinit(&self->entries[self->length].key_);\n");
       }
     }
     if (loweredTypeNeedsDeinit(program, declaration.valueType)) {
       output.append("    Z_");
       output.append(declaration.valueType.name);
       if (declaration.valueType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[self->length].value);\n");
+        output.append("_release(self->entries[self->length].value_);\n");
       } else {
-        output.append("_deinit(&self->entries[self->length].value);\n");
+        output.append("_deinit(&self->entries[self->length].value_);\n");
       }
     }
     if (declaration.cxxValues) output.append("    std::destroy_at(&self->entries[self->length]);\n");
@@ -35818,18 +35801,18 @@ function emitLoweredC(
           some(type) => {
             if (type.kind == LoweredTypeKind.foreignObjCType) {
               output.append("\n      z_stage1_objc_owned_deinit(&self->payload.");
-              output.append(variant.name);
+              output.append(cPayloadMember(variant.name));
               output.append(");\n      break;\n");
             } else if (loweredTypeNeedsDeinit(program, type)) {
               output.append("\n      Z_");
               output.append(type.name);
               if (type.kind == LoweredTypeKind.classType) {
                 output.append("_release(self->payload.");
-                output.append(variant.name);
+                output.append(cPayloadMember(variant.name));
                 output.append(");\n      break;\n");
               } else {
                 output.append("_deinit(&self->payload.");
-                output.append(variant.name);
+                output.append(cPayloadMember(variant.name));
                 output.append(");\n      break;\n");
               }
             } else output.append(" break;\n");
@@ -36104,7 +36087,7 @@ function appendNativeCHeaderType(
       const fieldType = try nativeCExportType(program, field.type);
       output.append(fieldType);
       output.append(" ");
-      appendCFieldName(inout output, field.name);
+      output.append(field.name);
       output.append(";\n");
     }
     output.append("} ");

@@ -70,8 +70,8 @@ hostToolchainTest("borrows an array field while mutating disjoint owned array st
       const emitted = run(process.execPath, [cli, mode, input]);
       assert.equal(emitted.status, 0, emitted.stderr);
       // The view remains a pointer to the original Array descriptor, not a copy.
-      const viewDeclaration = emitted.stdout.split("\n").find((line) => line.includes("* const program ="));
-      assert.match(viewDeclaration ?? "", /const Z_\w+ \* const program = &\(?\(?self->code/);
+      const viewDeclaration = emitted.stdout.split("\n").find((line) => /\* const program_? =/.test(line));
+      assert.match(viewDeclaration ?? "", /const Z_\w+ \* const program_? = &\(?\(?self->code/);
       for (const optimization of ["-O0", "-O2"]) {
         const binary = resolve(directory, "program");
         const compiled = run("clang", ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror",

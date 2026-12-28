@@ -64,10 +64,10 @@ int main(void) {
     __weak NSFileHandle *lease_owner;
     @autoreleasepool {
       Z_Endpoint endpoint = makeEndpoint();
-      endpoint_owner = endpoint.file;
-      lease_owner = endpoint.lease.file;
-      endpoint_fd = endpoint.file.fileDescriptor;
-      lease_fd = endpoint.lease.file.fileDescriptor;
+      endpoint_owner = endpoint.file_;
+      lease_owner = endpoint.lease_.file_;
+      endpoint_fd = endpoint.file_.fileDescriptor;
+      lease_fd = endpoint.lease_.file_.fileDescriptor;
       invocation = _z_stage1_yield_listen_start(&executor, endpoint, makeInbox(), 2);
     }
     if (phase != 0) {
@@ -75,7 +75,7 @@ int main(void) {
       if (phase == 2) {
         @autoreleasepool {
           if (!z_stage1_async_drive_one(&executor) || invocation.task->completed) return 1;
-          local_fd = ((_z_stage1_yield_listen *)invocation.task)->_z_binding_local.fileDescriptor;
+          local_fd = ((_z_stage1_yield_listen *)invocation.task)->_z_binding_local_.fileDescriptor;
         }
       }
       z_stage1_async_request_cancel(invocation.task);
@@ -95,10 +95,10 @@ int main(void) {
     __weak NSFileHandle *lease_owner;
     @autoreleasepool {
       Z_Endpoint endpoint = makeEndpoint();
-      endpoint_fd = endpoint.file.fileDescriptor;
-      lease_fd = endpoint.lease.file.fileDescriptor;
-      endpoint_owner = endpoint.file;
-      lease_owner = endpoint.lease.file;
+      endpoint_fd = endpoint.file_.fileDescriptor;
+      lease_fd = endpoint.lease_.file_.fileDescriptor;
+      endpoint_owner = endpoint.file_;
+      lease_owner = endpoint.lease_.file_;
       invocation = _z_stage1_yield_listenMoved_start(&executor, endpoint, 2);
     }
     if (phase != 0) {
@@ -121,7 +121,7 @@ int main(void) {
         NSFileHandle *file = openHandle();
         fd = file.fileDescriptor;
         if (kind == 0) invocation = _z_stage1_yield_listenDirect_start(&executor, file, 2);
-        else invocation = _z_stage1_yield_listenOwner_start(&executor, (Z_NativeOwner){ .file = file }, 2);
+        else invocation = _z_stage1_yield_listenOwner_start(&executor, (Z_NativeOwner){ .file_ = file }, 2);
       }
       if (phase != 0) {
         z_stage1_async_enqueue(&executor, invocation.task);
@@ -148,7 +148,7 @@ int main(void) {
       NSFileHandle *file = openHandle();
       owner = file;
       fd = file.fileDescriptor;
-      invocation = _z_stage1_yield_joinNative_start(&executor, (Z_NativeOwner){ .file = file });
+      invocation = _z_stage1_yield_joinNative_start(&executor, (Z_NativeOwner){ .file_ = file });
     }
     z_stage1_async_enqueue(&executor, invocation.task);
     // Leave the failed child's owned result pending at the parent join.
@@ -186,7 +186,7 @@ int main(void) {
       NSFileHandle *file = openHandle();
       fd = file.fileDescriptor;
       owner = file;
-      invocation = _z_stage1_yield_matchNative_start(&executor, (Z_NativeOwner){ .file = file }, phase == 0);
+      invocation = _z_stage1_yield_matchNative_start(&executor, (Z_NativeOwner){ .file_ = file }, phase == 0);
     }
     z_stage1_async_enqueue(&executor, invocation.task);
     @autoreleasepool {

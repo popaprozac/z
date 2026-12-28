@@ -24,7 +24,7 @@ test("wakes an idle native host loop after the first worker completion", () => {
       // timer headers; timed waits must use the monotonic clock when present.
       if (mode === "worker") assert.doesNotMatch(emitted.stdout, /pthread_condattr_setclock/);
       else assert.match(emitted.stdout, /pthread_condattr_setclock\(&attributes, CLOCK_MONOTONIC\)/);
-      const frame = emitted.stdout.match(/typedef struct (\w+)_task \{[^}]*\bZ_Task_i32 _z_local_worker;/)?.[1];
+      const frame = emitted.stdout.match(/typedef struct (\w+)_task \{[^}]*\bZ_Task_i32 _z_local_worker_;/)?.[1];
       assert.ok(frame, "native worker-await frame");
       const start = `${frame}_start`;
       const source = resolve(directory, `${mode}.c`);

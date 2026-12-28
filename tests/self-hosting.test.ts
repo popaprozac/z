@@ -451,7 +451,7 @@ test("emits disjoint projected inout field paths natively", () => {
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /adjust\(&\(point\.x\), &\(point\.y\)\);/);
+  assert.match(emission.stdout, /adjust\(&\(point_\.x_\), &\(point_\.y_\)\);/);
 
   const executable = resolve(directory, "program");
   const compilation = spawnSync(
@@ -617,20 +617,20 @@ test("keeps optional struct fields ownership-safe through native parsing and emi
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /\.payload = \(Z___z_Option_Resource\)\{\.tag = Z___z_Option_ResourceTag_none\}/);
+  assert.match(emission.stdout, /\.payload_ = \(Z___z_Option_Resource\)\{\.tag = Z___z_Option_ResourceTag_none\}/);
   assert.match(
     emission.stdout,
-    /\.payload = \(Z___z_Option_Resource\)\{\.tag = Z___z_Option_ResourceTag_some, \.payload = \{ \.some = \(_z_stage1_live_resource = false, resource\)\}\}/,
+    /\.payload_ = \(Z___z_Option_Resource\)\{\.tag = Z___z_Option_ResourceTag_some, \.payload = \{ \.some = \(_z_stage1_live_resource = false, resource_\)\}\}/,
   );
-  assert.match(emission.stdout, /\.payload = \(_z_stage1_live_option = false, option\)/);
+  assert.match(emission.stdout, /\.payload_ = \(_z_stage1_live_option = false, option_\)/);
   assert.doesNotMatch(
     emission.stdout,
-    /\.payload = \{ \.some = option/,
+    /\.payload_? = \{ \.some = option_?/,
   );
   // The source owner is disarmed at transfer; shared cleanup may remain, but
   // must be conditional rather than destroying the moved value again.
-  assert.match(emission.stdout, /if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource\);/);
-  assert.doesNotMatch(emission.stdout, /^\s*Z_Resource_deinit\(&resource\);/m);
+  assert.match(emission.stdout, /if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource_\);/);
+  assert.doesNotMatch(emission.stdout, /^\s*Z_Resource_deinit\(&resource_?\);/m);
 
   const executable = resolve(directory, "program");
   const compilation = spawnSync(
@@ -786,17 +786,17 @@ test("preserves local views through native lowering and C emission", () => {
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /const Z_Node \* const node = &\(tree\.node\);/);
-  assert.match(emission.stdout, /const Z___z_Array_i32 \* const numbers = &\(tree\.values\);/);
-  assert.match(emission.stdout, /const Z_String \* const label = &\(tree\.label\);/);
-  assert.match(emission.stdout, /Z___z_Array_i32_at\(&\(\(\*\(numbers\)\)\)/);
-  assert.match(emission.stdout, /z_string_copy_bytes\(\(\*\(label\)\), (?:0|UINT64_C\(0\)), \(label\)->length\)/);
-  assert.match(emission.stdout, /z_string_equal\(\(\*\(label\)\), Z_STRING_LITERAL\("ready"\)\)/);
-  assert.match(emission.stdout, /observe\(node\)\), 5\)/);
-  assert.doesNotMatch(emission.stdout, /Z_Node_deinit\(&\(node\)\)/);
-  assert.doesNotMatch(emission.stdout, /Z___z_Array_i32_deinit\(&\(numbers\)\)/);
-  assert.doesNotMatch(emission.stdout, /Z_String_deinit\(&\(label\)\)/);
-  assert.match(emission.stdout, /Z_Tree_deinit\(&tree\)/);
+  assert.match(emission.stdout, /const Z_Node \* const node_ = &\(tree_\.node_\);/);
+  assert.match(emission.stdout, /const Z___z_Array_i32 \* const numbers_ = &\(tree_\.values_\);/);
+  assert.match(emission.stdout, /const Z_String \* const label_ = &\(tree_\.label_\);/);
+  assert.match(emission.stdout, /Z___z_Array_i32_at\(&\(\(\*\(numbers_\)\)\)/);
+  assert.match(emission.stdout, /z_string_copy_bytes\(\(\*\(label_\)\), (?:0|UINT64_C\(0\)), \(label_\)->length\)/);
+  assert.match(emission.stdout, /z_string_equal\(\(\*\(label_\)\), Z_STRING_LITERAL\("ready"\)\)/);
+  assert.match(emission.stdout, /observe\(node_\)\), 5\)/);
+  assert.doesNotMatch(emission.stdout, /Z_Node_deinit\(&\(node_?\)\)/);
+  assert.doesNotMatch(emission.stdout, /Z___z_Array_i32_deinit\(&\(numbers_?\)\)/);
+  assert.doesNotMatch(emission.stdout, /Z_String_deinit\(&\(label_?\)\)/);
+  assert.match(emission.stdout, /Z_Tree_deinit\(&tree_\)/);
 
   const directory = mkdtempSync("/tmp/z-native-local-view-");
   const executable = resolve(directory, "program");
@@ -970,11 +970,11 @@ test("preserves multi-owner optional parameter views through native semantics an
   );
   assert.match(
     emission.stdout,
-    /return &\(\(\(\(Z___z_Array_Document_ConstData\)\(\(\*active\)\.documents\)\.data\)\[z_stage1_bounds_index\(index, \(\(\*active\)\.documents\)\.length\)\]\)\);/,
+    /return &\(\(\(\(Z___z_Array_Document_ConstData\)\(\(\*active_\)\.documents_\)\.data\)\[z_stage1_bounds_index\(index_, \(\(\*active_\)\.documents_\)\.length\)\]\)\);/,
   );
   assert.match(
     emission.stdout,
-    /return &\(\(\(\(Z___z_Array_Document_ConstData\)\(\(\*archive\)\.documents\)\.data\)\[z_stage1_bounds_index\(index, \(\(\*archive\)\.documents\)\.length\)\]\)\);/,
+    /return &\(\(\(\(Z___z_Array_Document_ConstData\)\(\(\*archive_\)\.documents_\)\.data\)\[z_stage1_bounds_index\(index_, \(\(\*archive_\)\.documents_\)\.length\)\]\)\);/,
   );
 
   const directory = mkdtempSync("/tmp/z-native-parameter-optional-view-");
@@ -1005,7 +1005,7 @@ test("preserves multi-owner optional parameter views through native semantics an
     );
     assert.match(
       compositionEmission.stdout,
-      /const Z_Document \* const first = _z_destructure_[0-9]+\.first;/,
+      /const Z_Document \* const first_ = _z_destructure_[0-9]+\.first_;/,
     );
     const compositionExecutable = resolve(directory, "composition");
     const compositionCompilation = spawnSync(
@@ -1085,11 +1085,11 @@ test("returns retained parameter view aggregates through native semantics and em
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /typedef struct Z_DocumentSpan \{\n  Z_Document const \* first;\n  Z_Document const \* last;/,
+    /typedef struct Z_DocumentSpan \{\n  Z_Document const \* first_;\n  Z_Document const \* last_;/,
   );
   assert.match(
     emission.stdout,
-    /return \(Z_DocumentSpan\)\{\.first = &/,
+    /return \(Z_DocumentSpan\)\{\.first_ = &/,
   );
   assert.doesNotMatch(emission.stdout, /malloc\(sizeof\(Z_DocumentSpan\)/);
 
@@ -1173,15 +1173,15 @@ test("copies and moves owned fields through native object destructuring", () => 
   );
   assert.match(
     emission.stdout,
-    /\.label = z_stage1_copy_Label\(source\.label\)/,
+    /\.label_ = z_stage1_copy_Label\(source\.label_\)/,
   );
   assert.match(
     emission.stdout,
-    /\.tags = z_stage1_copy___z_Array_String\(source\.tags\)/,
+    /\.tags_ = z_stage1_copy___z_Array_String\(source\.tags_\)/,
   );
   assert.match(
     emission.stdout,
-    /\.state = z_stage1_copy_RecordState\(source\.state\)/,
+    /\.state_ = z_stage1_copy_RecordState\(source\.state_\)/,
   );
   assert.match(
     emission.stdout,
@@ -1189,7 +1189,7 @@ test("copies and moves owned fields through native object destructuring", () => 
   );
   assert.match(
     emission.stdout,
-    /_z_destructure_\d+\.path = \(__typeof__\(_z_destructure_\d+\.path\)\)\{\}/,
+    /_z_destructure_\d+\.path_ = \(__typeof__\(_z_destructure_\d+\.path_\)\)\{\}/,
   );
   assert.match(
     emission.stdout,
@@ -1244,39 +1244,39 @@ test("materializes concrete generic value structs through native ownership", () 
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /typedef struct Z___z_mono_[A-Za-z0-9_]+ \{\s+int32_t first;\s+int32_t second;/,
+    /typedef struct Z___z_mono_[A-Za-z0-9_]+ \{\s+int32_t first_;\s+int32_t second_;/,
   );
   assert.match(
     emission.stdout,
-    /typedef struct Z___z_mono_[A-Za-z0-9_]+ \{\s+Z_String first;\s+Z_String second;/,
+    /typedef struct Z___z_mono_[A-Za-z0-9_]+ \{\s+Z_String first_;\s+Z_String second_;/,
   );
   assert.match(
     emission.stdout,
-    /z_string_copy\(words\.first\)/,
+    /z_string_copy\(words_\.first_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z_String_deinit\(&\(copied\.first\)\)/,
+    /Z_String_deinit\(&\(copied_\.first_\)\)/,
   );
   assert.match(
     emission.stdout,
-    /_z_destructure_\d+\.first = \(__typeof__\(_z_destructure_\d+\.first\)\)\{\}/,
+    /_z_destructure_\d+\.first_ = \(__typeof__\(_z_destructure_\d+\.first_\)\)\{\}/,
   );
   assert.match(
     emission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+ Z___z_mono_[A-Za-z0-9_]+_create\(int32_t value\)/,
+    /Z___z_mono_[A-Za-z0-9_]+ Z___z_mono_[A-Za-z0-9_]+_create\(int32_t value_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+ Z___z_mono_[A-Za-z0-9_]+_create\(Z_String value\)/,
+    /Z___z_mono_[A-Za-z0-9_]+ Z___z_mono_[A-Za-z0-9_]+_create\(Z_String value_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+ number = Z___z_mono_[A-Za-z0-9_]+_create\(20\);/,
+    /Z___z_mono_[A-Za-z0-9_]+ number_ = Z___z_mono_[A-Za-z0-9_]+_create\(20\);/,
   );
   assert.match(
     emission.stdout,
-    /static __attribute__\(\(unused\)\) void Z___z_mono_[A-Za-z0-9_]+_replace\(Z___z_mono_[A-Za-z0-9_]+ \*self, Z_String next\)/,
+    /static __attribute__\(\(unused\)\) void Z___z_mono_[A-Za-z0-9_]+_replace\(Z___z_mono_[A-Za-z0-9_]+ \*self, Z_String next_\)/,
   );
   assert.match(
     emission.stdout,
@@ -1284,11 +1284,11 @@ test("materializes concrete generic value structs through native ownership", () 
   );
   assert.match(
     emission.stdout,
-    /Z_String _z_stage1_assignment_(\d+) = next;\s+Z_String \*_z_stage1_assignment_slot_\1 = &\(self->value\);\s+Z_String_deinit\(_z_stage1_assignment_slot_\1\);\s+\*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;/,
+    /Z_String _z_stage1_assignment_(\d+) = next_;\s+Z_String \*_z_stage1_assignment_slot_\1 = &\(self->value_\);\s+Z_String_deinit\(_z_stage1_assignment_slot_\1\);\s+\*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;/,
   );
   assert.match(
     emission.stdout,
-    /Z_String _z_stage1_return_\d+ = \(_z_stage1_live_this = false, self\.value\);/,
+    /Z_String _z_stage1_return_\d+ = \(_z_stage1_live_this = false, self\.value_\);/,
   );
 
   const moduleInput = resolve(
@@ -1312,27 +1312,27 @@ test("materializes concrete generic value structs through native ownership", () 
   );
   assert.match(
     moduleEmission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+ Z___z_mono_[A-Za-z0-9_]+_create\(int32_t first, int32_t second\)/,
+    /Z___z_mono_[A-Za-z0-9_]+ Z___z_mono_[A-Za-z0-9_]+_create\(int32_t first_, int32_t second_\)/,
   );
   assert.match(
     moduleEmission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+ pair = Z___z_mono_[A-Za-z0-9_]+_create\(20, 22\);/,
+    /Z___z_mono_[A-Za-z0-9_]+ pair_ = Z___z_mono_[A-Za-z0-9_]+_create\(20, 22\);/,
   );
   assert.match(
     moduleEmission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+ _z_function_\d+_makePair\(int32_t first, int32_t second\)/,
+    /Z___z_mono_[A-Za-z0-9_]+ _z_function_\d+_makePair\(int32_t first_, int32_t second_\)/,
   );
   assert.match(
     moduleEmission.stdout,
-    /int32_t _z_function_\d+_total\(Z___z_mono_[A-Za-z0-9_]+ const \*pair\)/,
+    /int32_t _z_function_\d+_total\(Z___z_mono_[A-Za-z0-9_]+ const \*pair_\)/,
   );
   assert.match(
     moduleEmission.stdout,
-    /static __attribute__\(\(unused\)\) void Z___z_mono_[A-Za-z0-9_]+_replaceSecond\(Z___z_mono_[A-Za-z0-9_]+ \*self, int32_t value\)/,
+    /static __attribute__\(\(unused\)\) void Z___z_mono_[A-Za-z0-9_]+_replaceSecond\(Z___z_mono_[A-Za-z0-9_]+ \*self, int32_t value_\)/,
   );
   assert.match(
     moduleEmission.stdout,
-    /Z___z_mono_[A-Za-z0-9_]+_replaceSecond\(&\(updated\), 23\);/,
+    /Z___z_mono_[A-Za-z0-9_]+_replaceSecond\(&\(updated_\), 23\);/,
   );
 
   const directory = mkdtempSync("/tmp/z-native-generic-struct-");
@@ -1379,8 +1379,8 @@ test("executes statically dispatched trait constraints natively", () => {
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /Z_Service_start\(&\(\(\*service\)\), value\)/);
-  assert.doesNotMatch(emission.stdout, /service\.start/);
+  assert.match(emission.stdout, /Z_Service_start\(&\(\(\*service_\)\), value_\)/);
+  assert.doesNotMatch(emission.stdout, /service_?\.start/);
 
   const directory = mkdtempSync("/tmp/z-native-static-trait-");
   try {
@@ -1418,9 +1418,9 @@ test("specializes exported trait adapters for private downstream types", () => {
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_PrivateLifecycle_start\(&\(\(_z_stage1_callable_environment->service\)\), &\(\(\*context\)\)\)/,
+    /Z_PrivateLifecycle_start\(&\(\(_z_stage1_callable_environment->service_\)\), &\(\(\*context_\)\)\)/,
   );
-  assert.doesNotMatch(emission.stdout, /service\.start/);
+  assert.doesNotMatch(emission.stdout, /service_?\.start/);
 
   const directory = mkdtempSync("/tmp/z-native-static-trait-modules-");
   try {
@@ -1459,9 +1459,9 @@ test("specializes exported generic methods for private downstream types", () => 
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_PrivateLifecycle_start\(&\(service\)\)/,
+    /Z_PrivateLifecycle_start\(&\(service_\)\)/,
   );
-  assert.doesNotMatch(emission.stdout, /service\.start/);
+  assert.doesNotMatch(emission.stdout, /service_?\.start/);
 
   const directory = mkdtempSync("/tmp/z-native-static-trait-method-modules-");
   try {
@@ -1586,11 +1586,11 @@ test("transfers one retained captured callable into aggregate storage", () => {
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_TransformAdapter_new\(Z_Function_[A-Za-z0-9_]+_retain\(operation\)\)/,
+    /Z_TransformAdapter_new\(Z_Function_[A-Za-z0-9_]+_retain\(operation_\)\)/,
   );
   assert.doesNotMatch(
     emission.stdout,
-    /Z_TransformAdapter_new\(Z_Function_[A-Za-z0-9_]+_retain\(Z_Function_[A-Za-z0-9_]+_retain\(operation\)\)\)/,
+    /Z_TransformAdapter_new\(Z_Function_[A-Za-z0-9_]+_retain\(Z_Function_[A-Za-z0-9_]+_retain\(operation_?\)\)\)/,
   );
 }, 240_000);
 
@@ -1614,7 +1614,7 @@ test("lowers early try closures and transfers cleanup-bearing match payloads onc
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /static void z_stage1_callable__z_function_\d+_run_\d+_call\([\s\S]*if \(\(\*value\) != 42\)/,
+    /static void z_stage1_callable__z_function_\d+_run_\d+_call\([\s\S]*if \(\(\*value_\) != 42\)/,
   );
   assert.match(
     emission.stdout,
@@ -1622,7 +1622,7 @@ test("lowers early try closures and transfers cleanup-bearing match payloads onc
   );
   assert.match(
     emission.stdout,
-    /Z_Record current = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);/,
+    /Z_Record current_ = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);/,
   );
 
   const directory = mkdtempSync("/tmp/z-native-try-closure-match-");
@@ -1661,11 +1661,11 @@ test("transfers nested TaskControl ownership through matches and Map storage onc
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_Request request = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);/,
+    /Z_Request request_ = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);/,
   );
   assert.match(
     emission.stdout,
-    /Z___z_Map_3_u64Request_set\(&\(requests\), UINT64_C\(1\), \(_z_stage1_live_request = false, request\)\);/,
+    /Z___z_Map_3_u64Request_set\(&\(requests_\), UINT64_C\(1\), \(_z_stage1_live_request = false, request_\)\);/,
   );
 
   const directory = mkdtempSync("/tmp/z-native-task-control-owned-match-");
@@ -1707,7 +1707,7 @@ test("executes one scheduler-yield suspension in an imported async function", ()
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(
       emission.stdout,
-      /frame->result = _z_function_\d+_loadValue\(frame->argument0\);/,
+      /frame->result = _z_function_\d+_loadValue\(frame->_z_argument0\);/,
     );
     assert.match(emission.stdout, /if \(task->cancellation_requested\)/);
     assert.match(
@@ -1994,19 +1994,19 @@ test("preserves owned requests and typed errors across a placed async service ca
     // `service`.
     assert.match(
       emission.stdout,
-      /Z___z_Result_String_ServiceError _z_binding_called;/,
+      /Z___z_Result_String_ServiceError _z_binding_called_;/,
     );
     assert.match(emission.stdout, /Z_AsyncInvocation child;/);
     assert.match(
       emission.stdout,
-      /z_stage1_async_main_executor\(\), Z_Service_retain\(_z_stage1_frame_binding_service\), \(_z_stage1_live_request = false, _z_stage1_frame_binding_request\)\)\);/,
+      /z_stage1_async_main_executor\(\), Z_Service_retain\(_z_stage1_frame_binding_service_\), \(_z_stage1_live_request = false, _z_stage1_frame_binding_request_\)\)\);/,
     );
     assert.match(emission.stdout, /frame->child = z_stage1_async_hop_start\(task->executor, /);
     assert.match(
       emission.stdout,
       /switch \(_z_stage1_match_[0-9]+\.tag\)/,
     );
-    assert.match(emission.stdout, /Z_ServiceError_deinit\(&_z_stage1_frame_binding_scratch\)/);
+    assert.match(emission.stdout, /Z_ServiceError_deinit\(&_z_stage1_frame_binding_scratch_\)/);
     const compilation = spawnSync(
       "clang",
       ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-", "-o", executable],
@@ -2084,7 +2084,7 @@ test("transfers an owned async closure parameter into its awaited child", () => 
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(
       emission.stdout,
-      /task->executor, \(frame->live_argument0 = false, resource\)\)/,
+      /task->executor, \(frame->live_argument0 = false, resource_\)\)/,
     );
     const compilation = spawnSync(
       "clang",
@@ -2163,19 +2163,19 @@ test("keeps a cleanup-bearing method local alive across a dynamic child", () => 
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     );
     assert.equal(emission.status, 0, emission.stderr);
-    assert.match(emission.stdout, /Z_Request _z_local_forwarded;/);
+    assert.match(emission.stdout, /Z_Request _z_local_forwarded_;/);
     assert.match(emission.stdout, /bool _z_stage1_live_forwarded;/);
     assert.match(
       emission.stdout,
-      /#define _z_stage1_frame_binding_forwarded \(frame->_z_local_forwarded\)/,
+      /#define _z_stage1_frame_binding_forwarded_ \(frame->_z_local_forwarded_\)/,
     );
     assert.match(
       emission.stdout,
-      /_start\([^\n]*&\(_z_stage1_frame_binding_forwarded\)\)/,
+      /_start\([^\n]*&\(_z_stage1_frame_binding_forwarded_\)\)/,
     );
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_forwarded\) \{ Z_Request_deinit\(&_z_stage1_frame_binding_forwarded\); _z_stage1_live_forwarded = false; \}/,
+      /if \(_z_stage1_live_forwarded\) \{ Z_Request_deinit\(&_z_stage1_frame_binding_forwarded_\); _z_stage1_live_forwarded = false; \}/,
     );
     const compilation = spawnSync(
       "clang",
@@ -2215,9 +2215,9 @@ test("propagates a synchronous typed failure before a dynamic tail await", () =>
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     );
     assert.equal(emission.status, 0, emission.stderr);
-    assert.match(emission.stdout, /requireRun\(shouldFail\)/);
+    assert.match(emission.stdout, /requireRun\(shouldFail_\)/);
     assert.match(emission.stdout, /frame->result = .*\.payload\.failure/);
-    assert.match(emission.stdout, /Z_RunLifetime_deinit\(&lifetime\)/);
+    assert.match(emission.stdout, /Z_RunLifetime_deinit\(&lifetime_\)/);
     const compilation = spawnSync(
       "clang",
       ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-", "-o", executable],
@@ -2255,11 +2255,11 @@ test("selects an immediate method result before a dynamic child path", () => {
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(
       emission.stdout,
-      /if \(\(!enabled\) \|\| \(separator == UINT64_C\(0\)\)\) \{[\s\S]*frame->result = Z_STRING_LITERAL\("disabled"\);[\s\S]*task->completed = true;[\s\S]*return;/,
+      /if \(\(!enabled_\) \|\| \(separator_ == UINT64_C\(0\)\)\) \{[\s\S]*frame->result = Z_STRING_LITERAL\("disabled"\);[\s\S]*task->completed = true;[\s\S]*return;/,
     );
-    assert.match(emission.stdout, /size_t separator = UINT64_C\(0\);/);
-    assert.doesNotMatch(emission.stdout, /frame->separator/);
-    assert.match(emission.stdout, /while \(\(separator </);
+    assert.match(emission.stdout, /size_t separator_ = UINT64_C\(0\);/);
+    assert.doesNotMatch(emission.stdout, /frame->separator_?/);
+    assert.match(emission.stdout, /while \(\(separator_ </);
     assert.match(emission.stdout, /frame->child\.task->waiter = task;/);
     const compilation = spawnSync(
       "clang",
@@ -2379,7 +2379,7 @@ test("moves a matched async handler into a free-function frame", () => {
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     );
     assert.equal(emission.status, 0, emission.stderr);
-    assert.match(emission.stdout, /Z_Request _z_local_forwarded;/);
+    assert.match(emission.stdout, /Z_Request _z_local_forwarded_;/);
     assert.match(emission.stdout, /bool _z_stage1_async_live_/);
     assert.match(
       emission.stdout,
@@ -2419,18 +2419,18 @@ test("continues a free-function frame after an awaited method result", () => {
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     );
     assert.equal(emission.status, 0, emission.stderr);
-    assert.match(emission.stdout, /Z_String _z_local_loaded;/);
+    assert.match(emission.stdout, /Z_String _z_local_loaded_;/);
     assert.match(
       emission.stdout,
-      /_start_invocation\(task->executor, source, &\(\(\*request\)\)\)/,
+      /_start_invocation\(task->executor, source_, &\(\(\*request_\)\)\)/,
     );
     assert.match(
       emission.stdout,
-      /take_result\(frame->child\.task, &_z_stage1_frame_binding_loaded\);[\s\S]*frame->_z_resume_state = 2;/,
+      /take_result\(frame->child\.task, &_z_stage1_frame_binding_loaded_\);[\s\S]*frame->_z_resume_state = 2;/,
     );
     assert.match(
       emission.stdout,
-      /frame->_z_resume_state = 2;[\s\S]*frame->result = \([^;]*_z_stage1_frame_binding_loaded\);/,
+      /frame->_z_resume_state = 2;[\s\S]*frame->result = \([^;]*_z_stage1_frame_binding_loaded_\);/,
     );
     const compilation = spawnSync(
       "clang",
@@ -2468,7 +2468,7 @@ test("continues a throwing method frame after materializing an awaited method Re
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(
       emission.stdout,
-      /Z___z_Result___z_Option_String_DialogError selected = z_stage1_async_callable_await_Z_TransferService_importFile_/,
+      /Z___z_Result___z_Option_String_DialogError selected_ = z_stage1_async_callable_await_Z_TransferService_importFile_/,
     );
     assert.match(
       emission.stdout,
@@ -2508,14 +2508,14 @@ test("resumes a reusable function through two awaited children", () => {
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     );
     assert.equal(emission.status, 0, emission.stderr);
-    assert.match(emission.stdout, /uint32_t _z_resume_state;[\s\S]*Z_String _z_local_loaded;[\s\S]*Z_String _z_local_separator;[\s\S]*Z_String _z_local_decorated;[\s\S]*Z_AsyncInvocation child;/);
+    assert.match(emission.stdout, /uint32_t _z_resume_state;[\s\S]*Z_String _z_local_loaded_;[\s\S]*Z_String _z_local_separator_;[\s\S]*Z_String _z_local_decorated_;[\s\S]*Z_AsyncInvocation child;/);
     assert.match(
       emission.stdout,
-      /frame->_z_resume_state = 1;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_loaded\);[\s\S]*frame->_z_resume_state = 2;/,
+      /frame->_z_resume_state = 1;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_loaded_\);[\s\S]*frame->_z_resume_state = 2;/,
     );
     assert.match(
       emission.stdout,
-      /frame->_z_resume_state = 2;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_decorated\);[\s\S]*frame->_z_resume_state = 3;/,
+      /frame->_z_resume_state = 2;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_decorated_\);[\s\S]*frame->_z_resume_state = 3;/,
     );
     const compilation = spawnSync(
       "clang",
@@ -2553,15 +2553,15 @@ test("resumes a class method through two awaited children", () => {
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(
       emission.stdout,
-      /uint32_t _z_resume_state;[\s\S]*int32_t _z_local_first;[\s\S]*int32_t _z_local_second;[\s\S]*Z_AsyncInvocation child;/,
+      /uint32_t _z_resume_state;[\s\S]*int32_t _z_local_first_;[\s\S]*int32_t _z_local_second_;[\s\S]*Z_AsyncInvocation child;/,
     );
     assert.match(
       emission.stdout,
-      /frame->_z_resume_state = 1;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_first\);[\s\S]*frame->_z_resume_state = 2;/,
+      /frame->_z_resume_state = 1;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_first_\);[\s\S]*frame->_z_resume_state = 2;/,
     );
     assert.match(
       emission.stdout,
-      /frame->_z_resume_state = 2;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_second\);[\s\S]*frame->_z_resume_state = 3;/,
+      /frame->_z_resume_state = 2;[\s\S]*frame->child\.take_result\(frame->child\.task, &_z_stage1_frame_binding_second_\);[\s\S]*frame->_z_resume_state = 3;/,
     );
     const compilation = spawnSync(
       "clang",
@@ -2602,7 +2602,7 @@ test("routes a service result before publishing it on the main executor", () => 
     // already runs there).
     assert.match(
       emission.stdout,
-      /Z_RoutedResponse _z_binding_routed;[\s\S]*Z_PublishedResponse _z_binding_published;/,
+      /Z_RoutedResponse _z_binding_routed_;[\s\S]*Z_PublishedResponse _z_binding_published_;/,
     );
     assert.match(
       emission.stdout,
@@ -2657,7 +2657,7 @@ test("awaits a method from a captured generic async closure", () => {
     assert.match(emission.stdout, /frame->environment = environment;/);
     assert.match(
       emission.stdout,
-      /_start_invocation\(task->executor, source, request\)/,
+      /_start_invocation\(task->executor, source_, request_\)/,
     );
     assert.match(
       emission.stdout,
@@ -2775,7 +2775,7 @@ test("composes owned matches, ARC arguments, and post-await control flow", () =>
     );
     assert.match(
       emission.stdout,
-      /_z_stage1_live__z_stage1_match_payload_.* = false[\s\S]*Z_Service_retain\(service\)/,
+      /_z_stage1_live__z_stage1_match_payload_.* = false[\s\S]*Z_Service_retain\(service_\)/,
     );
     assert.match(
       emission.stdout,
@@ -2914,17 +2914,17 @@ test("materializes demand-driven generic ARC classes natively", () => {
       if (index < 2) {
         assert.match(
           emission.stdout,
-          /const shared(?:Number|Words)? = Z___z_mono_[A-Za-z0-9_]+_retain\(/,
+          /const shared(?:Number|Words)?_ = Z___z_mono_[A-Za-z0-9_]+_retain\(/,
         );
       }
       if (index === 0) {
         assert.match(
           emission.stdout,
-          /static __attribute__\(\(unused\)\) void Z___z_mono_[A-Za-z0-9_]+_replace\(Z___z_mono_[A-Za-z0-9_]+ \*self, Z_String value\)/,
+          /static __attribute__\(\(unused\)\) void Z___z_mono_[A-Za-z0-9_]+_replace\(Z___z_mono_[A-Za-z0-9_]+ \*self, Z_String value_\)/,
         );
         assert.match(
           emission.stdout,
-          /Z_String_deinit\(&self->value\)/,
+          /Z_String_deinit\(&self->value_\)/,
         );
       }
 
@@ -2964,14 +2964,14 @@ test("executes non-throwing class constructors in fixed-point output", () => {
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_Manager \*Z_Manager_new\(int32_t value\)/,
+    /Z_Manager \*Z_Manager_new\(int32_t value_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z_Window \*Z_Window_new\(Z_String title, Z_Weak manager\)/,
+    /Z_Window \*Z_Window_new\(Z_String title_, Z_Weak manager_\)/,
   );
-  assert.match(emission.stdout, /Z_String \*_z_stage1_assignment_slot_(\d+) = &\(self->title\);[\s\S]*\*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;/);
-  assert.match(emission.stdout, /Z_Weak \*_z_stage1_assignment_slot_(\d+) = &\(self->manager\);[\s\S]*\*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;/);
+  assert.match(emission.stdout, /Z_String \*_z_stage1_assignment_slot_(\d+) = &\(self->title_\);[\s\S]*\*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;/);
+  assert.match(emission.stdout, /Z_Weak \*_z_stage1_assignment_slot_(\d+) = &\(self->manager_\);[\s\S]*\*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;/);
   assert.match(
     emission.stdout,
     /Z_Window \* __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.success;/,
@@ -3015,34 +3015,34 @@ test("zeroes and upgrades ARC weak references in fixed-point output", () => {
   assert.match(emission.stdout, /Z_WeakControl \*_z_weak;/);
   assert.match(emission.stdout, /_z_stage1_weak_control->value = NULL;/);
   assert.match(emission.stdout, /Z_Session_weak_upgrade\(Z_Weak weak\)/);
-  assert.match(emission.stdout, /Z_Session_weak_retain\(observer\)/);
+  assert.match(emission.stdout, /Z_Session_weak_retain\(observer_\)/);
   assert.match(
     emission.stdout,
-    /copyObserver\(Z_Session_weak_retain\(sharedObserver\)\)/,
+    /copyObserver\(Z_Session_weak_retain\(sharedObserver_\)\)/,
   );
   assert.match(
     emission.stdout,
-    /Z_SessionObserver_new\(Z_Session_weak_retain\(observer\)\)/,
+    /Z_SessionObserver_new\(Z_Session_weak_retain\(observer_\)\)/,
   );
   assert.match(
     emission.stdout,
-    /typedef struct Z_(Function_[A-Za-z0-9_]+) \{[\s\S]*?typedef struct Z_Controller \{[\s\S]*?Z_\1 handler;/,
+    /typedef struct Z_(Function_[A-Za-z0-9_]+) \{[\s\S]*?typedef struct Z_Controller \{[\s\S]*?Z_\1 handler_;/,
   );
   assert.match(
     emission.stdout,
-    /typedef struct z_stage1_callable_Z_Controller_install_[0-9]+_environment \{[\s\S]*?Z_Weak owner;/,
+    /typedef struct z_stage1_callable_Z_Controller_install_[0-9]+_environment \{[\s\S]*?Z_Weak owner_;/,
   );
   assert.match(
     emission.stdout,
-    /Z_Controller_weak_deinit\(&environment->owner\)/,
+    /Z_Controller_weak_deinit\(&environment->owner_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z_Function_[A-Za-z0-9_]+_deinit\(&self->handler\)/,
+    /Z_Function_[A-Za-z0-9_]+_deinit\(&self->handler_\)/,
   );
   assert.match(
     emission.stdout,
-    /_z_stage1_assignment_[0-9]+ = Z_Function_[A-Za-z0-9_]+_retain\(controller->handler\)/,
+    /_z_stage1_assignment_[0-9]+ = Z_Function_[A-Za-z0-9_]+_retain\(controller_->handler_\)/,
   );
 
   const directory = mkdtempSync("/tmp/z-native-weak-");
@@ -3192,11 +3192,11 @@ test("evaluates generic value-struct defaults per native construction", () => {
       );
       assert.match(
         emission.stdout,
-        /\.attempts = Z___z_mono_[A-Za-z0-9_]+___default_attempts\(\)/,
+        /\.attempts_ = Z___z_mono_[A-Za-z0-9_]+___default_attempts\(\)/,
       );
       assert.match(
         emission.stdout,
-        /\.history = Z___z_mono_[A-Za-z0-9_]+___default_history\(\)/,
+        /\.history_ = Z___z_mono_[A-Za-z0-9_]+___default_history\(\)/,
       );
 
       const executable = resolve(directory, `program-${index}`);
@@ -3337,7 +3337,7 @@ test("specializes independently generic aggregate methods natively", () => {
           emission.stdout,
           /Z_String Z_[A-Za-z0-9_]+_choose__Function_[A-Za-z0-9_]+\(/,
         );
-        assert.match(emission.stdout, /Z_String_deinit\(&selected\)/);
+        assert.match(emission.stdout, /Z_String_deinit\(&selected_\)/);
       }
 
       const executable = resolve(directory, `program-${index}`);
@@ -3389,14 +3389,14 @@ test("specializes demand-driven generic free functions natively", () => {
       assert.doesNotMatch(emission.stdout, /identity<i32>|preserve<String>/);
       if (index === 0) {
         const i32IdentityDefinitions = emission.stdout.match(
-          /int32_t _z_function_\d+_identity__Function_[A-Za-z0-9_]+\(int32_t value\) \{/g,
+          /int32_t _z_function_\d+_identity__Function_[A-Za-z0-9_]+\(int32_t value_\) \{/g,
         ) ?? [];
         assert.equal(i32IdentityDefinitions.length, 1);
         assert.match(
           emission.stdout,
-          /Z___z_Result_String_GenericFunctionError _z_function_\d+_require__Function_[A-Za-z0-9_]+\(Z_String value, bool fail\)/,
+          /Z___z_Result_String_GenericFunctionError _z_function_\d+_require__Function_[A-Za-z0-9_]+\(Z_String value_, bool fail_\)/,
         );
-        assert.match(emission.stdout, /Z_String_deinit\(&value\)/);
+        assert.match(emission.stdout, /Z_String_deinit\(&value_\)/);
       } else {
         assert.match(
           emission.stdout,
@@ -3439,27 +3439,27 @@ test("emits static struct and class methods as direct native calls", () => {
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /Z_Range Z_Range_normalized\(int32_t left, int32_t right\)/,
+    /Z_Range Z_Range_normalized\(int32_t left_, int32_t right_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z___z_Result_Range_InvalidRange Z_Range_checked\(int32_t left, int32_t right\)/,
+    /Z___z_Result_Range_InvalidRange Z_Range_checked\(int32_t left_, int32_t right_\)/,
   );
   assert.match(
     emission.stdout,
-    /int32_t Z_NumberPolicy_clamp\(int32_t value, int32_t minimum, int32_t maximum\)/,
+    /int32_t Z_NumberPolicy_clamp\(int32_t value_, int32_t minimum_, int32_t maximum_\)/,
   );
   assert.match(
     emission.stdout,
-    /\.payload = \{ \.success = Z_Range_normalized\(left, right\)/,
+    /\.payload = \{ \.success = Z_Range_normalized\(left_, right_\)/,
   );
   assert.match(
     emission.stdout,
-    /Z_Range normalized = Z_Range_normalized\(9, 2\);/,
+    /Z_Range normalized_ = Z_Range_normalized\(9, 2\);/,
   );
   assert.match(
     emission.stdout,
-    /int32_t clamped = Z_NumberPolicy_clamp\(50, 0, 10\);/,
+    /int32_t clamped_ = Z_NumberPolicy_clamp\(50, 0, 10\);/,
   );
   assert.doesNotMatch(
     emission.stdout,
@@ -4146,8 +4146,8 @@ async function observe(in value: i32): i32 { await delay(1); return value; }
       assert.equal(native.status, 0, `native ${name}\n${native.stderr}`);
       if (name === "acceptance") {
         // The child borrows the field in place, not a copy of it.
-        assert.match(native.stdout, /&\(_z_stage1_frame_binding_point\.x\)/);
-        assert.match(native.stdout, /&\(_z_stage1_frame_binding_point\.y\)/);
+        assert.match(native.stdout, /&\(_z_stage1_frame_binding_point_\.x_\)/);
+        assert.match(native.stdout, /&\(_z_stage1_frame_binding_point_\.y_\)/);
       }
       const executable = resolve(directory, name);
       const built = spawnSync("clang", ["-x", "c", "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-pthread",
@@ -4210,7 +4210,7 @@ test("clears dynamic Arrays through native semantic and emission parity", () => 
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /Z___z_Array_Resource_clear\(&\(self->values\)\)/);
+  assert.match(emission.stdout, /Z___z_Array_Resource_clear\(&\(self->values_\)\)/);
   assert.match(emission.stdout, /while \(self->length > 0\).*Z_Resource_deinit/s);
 
   const directory = mkdtempSync("/tmp/z-native-array-clear-");
@@ -4249,7 +4249,7 @@ test("composes native Array destructuring, zero-copy rest, and Slice parameters"
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /const Z___z_Array_i32 \* const _z_array_destructure_\d+ = &\(batch\.values\)/,
+    /const Z___z_Array_i32 \* const _z_array_destructure_\d+ = &\(batch_\.values_\)/,
   );
   assert.match(
     emission.stdout,
@@ -4261,7 +4261,7 @@ test("composes native Array destructuring, zero-copy rest, and Slice parameters"
   );
   assert.match(
     emission.stdout,
-    /const Z_Document \* const current = &\(\(\*Z___z_Array_Document_at_unchecked\(_z_array_destructure_\d+, 0\)\)\)/,
+    /const Z_Document \* const current_ = &\(\(\*Z___z_Array_Document_at_unchecked\(_z_array_destructure_\d+, 0\)\)\)/,
   );
   assert.match(
     emission.stdout,
@@ -4269,35 +4269,35 @@ test("composes native Array destructuring, zero-copy rest, and Slice parameters"
   );
   assert.match(
     emission.stdout,
-    /const Z___z_Slice_i32 remaining = Z___z_Array_i32_slice_unchecked\(_z_array_destructure_\d+, 1\)/,
+    /const Z___z_Slice_i32 remaining_ = Z___z_Array_i32_slice_unchecked\(_z_array_destructure_\d+, 1\)/,
   );
   assert.match(
     emission.stdout,
-    /\*Z___z_Slice_i32_at\(&\(remaining\), 1\)/,
+    /\*Z___z_Slice_i32_at\(&\(remaining_\), 1\)/,
   );
   assert.match(
     emission.stdout,
-    /const Z___z_Slice_i32 nothing = Z___z_Array_i32_slice_unchecked\(_z_array_destructure_\d+, 0\)/,
+    /const Z___z_Slice_i32 nothing_ = Z___z_Array_i32_slice_unchecked\(_z_array_destructure_\d+, 0\)/,
   );
   assert.match(
     emission.stdout,
-    /const Z___z_Slice_Document remainingDocuments = Z___z_Array_Document_slice_unchecked\(_z_array_destructure_\d+, 1\)/,
+    /const Z___z_Slice_Document remainingDocuments_ = Z___z_Array_Document_slice_unchecked\(_z_array_destructure_\d+, 1\)/,
   );
   assert.match(
     emission.stdout,
-    /\*Z___z_Slice_Document_at\(&\(remainingDocuments\), 0\)/,
+    /\*Z___z_Slice_Document_at\(&\(remainingDocuments_\), 0\)/,
   );
   assert.match(
     emission.stdout,
-    /int32_t _z_function_\d+_addFirstTwo\(Z___z_Slice_i32 values\)/,
+    /int32_t _z_function_\d+_addFirstTwo\(Z___z_Slice_i32 values_\)/,
   );
   assert.match(
     emission.stdout,
-    /addFirstTwo\(Z___z_Array_i32_slice_unchecked\(&\(batch\.values\), 0\)\)/,
+    /addFirstTwo\(Z___z_Array_i32_slice_unchecked\(&\(batch_\.values_\), 0\)\)/,
   );
   assert.match(
     emission.stdout,
-    /firstTitleLength\(Z___z_Array_Document_slice_unchecked\(&\(documents\), 0\)\)/,
+    /firstTitleLength\(Z___z_Array_Document_slice_unchecked\(&\(documents_\), 0\)\)/,
   );
 
   const directory = mkdtempSync("/tmp/z-native-array-destructure-");
@@ -4366,10 +4366,10 @@ test("keeps native inferred binding evidence inside its declaration scope", () =
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /size_t _z_function_\d+_inspectRecords\(Z___z_Array_Record const \*records\)/,
+    /size_t _z_function_\d+_inspectRecords\(Z___z_Array_Record const \*records_\)/,
   );
-  assert.match(emission.stdout, /return _z_function_\d+_takeLength\(&\(\(\*records\)\)\);/);
-  assert.doesNotMatch(emission.stdout, /takeLength\(\(\*records\)\)/);
+  assert.match(emission.stdout, /return _z_function_\d+_takeLength\(&\(\(\*records_\)\)\);/);
+  assert.doesNotMatch(emission.stdout, /takeLength\(\(\*records_?\)\)/);
 
   const directory = mkdtempSync("/tmp/z-native-parameter-scope-");
   const executable = resolve(directory, "program");
@@ -4429,16 +4429,16 @@ test("owns Mutex fields through native aggregate lowering", () => {
   );
   assert.match(
     emission.stdout,
-    /static __attribute__\(\(unused\)\) void Z_Application_publish\(Z_Application \*self, int32_t status\)/,
+    /static __attribute__\(\(unused\)\) void Z_Application_publish\(Z_Application \*self, int32_t status_\)/,
   );
-  assert.match(emission.stdout, /Z_Application_publish\(installed, 7\)/);
+  assert.match(emission.stdout, /Z_Application_publish\(installed_, 7\)/);
   assert.match(emission.stdout, /pthread_mutex_lock/);
   assert.match(emission.stdout, /pthread_mutex_unlock/);
   assert.match(emission.stdout, /mutex_with_lock_Z_Application_increment_[0-9]+_body/);
   assert.match(emission.stdout, /int32_t const \*completed/);
   assert.match(
     emission.stdout,
-    /Z_Snapshot_release\(snapshot\);[\s\S]*return _z_stage1_return_/,
+    /Z_Snapshot_release\(snapshot_\);[\s\S]*return _z_stage1_return_/,
   );
   assert.match(emission.stdout, /PTHREAD_MUTEX_INITIALIZER/);
   assert.match(
@@ -4467,7 +4467,7 @@ test("emits and runs source-backed std/json through the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /const Z___z_Map_6_StringJsonValue_Entry entry = .*?\.entries\[/);
+  assert.match(emission.stdout, /const Z___z_Map_6_StringJsonValue_Entry entry_ = .*?\.entries\[/);
   assert.match(emission.stdout, /Z_TEMPLATE_U64/);
   assert.match(emission.stdout, /Z_TEMPLATE_F64/);
   assert.doesNotMatch(emission.stdout, /json\.(?:parse|stringify)/);
@@ -4572,8 +4572,8 @@ test("emits and runs the first program directly from the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(emission.status, 0, emission.stderr);
-  assert.match(emission.stdout, /int32_t _z_function_\d+_add\(int32_t a, int32_t b\);/);
-  assert.match(emission.stdout, /const int32_t answer = _z_function_\d+_add\(20, 22\);/);
+  assert.match(emission.stdout, /int32_t _z_function_\d+_add\(int32_t a_, int32_t b_\);/);
+  assert.match(emission.stdout, /const int32_t answer_ = _z_function_\d+_add\(20, 22\);/);
 
   const directory = mkdtempSync("/tmp/z-self-host-emit-");
   const executable = resolve(directory, "program");
@@ -4598,11 +4598,11 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(defaultsEmission.status, 0, defaultsEmission.stderr);
   assert.match(
     defaultsEmission.stdout,
-    /Z_RequestOptions defaults = \(Z_RequestOptions\)\{\.retries = 3, \.timeoutMilliseconds = 1000, \.headers = /,
+    /Z_RequestOptions defaults_ = \(Z_RequestOptions\)\{\.retries_ = 3, \.timeoutMilliseconds_ = 1000, \.headers_ = /,
   );
   assert.match(
     defaultsEmission.stdout,
-    /Z_RequestOptions patient = \(Z_RequestOptions\)\{\.retries = 3, \.timeoutMilliseconds = 5000/,
+    /Z_RequestOptions patient_ = \(Z_RequestOptions\)\{\.retries_ = 3, \.timeoutMilliseconds_ = 5000/,
   );
   const defaultsExecutable = resolve(directory, "defaults");
   const defaultsCompilation = spawnSync(
@@ -4626,8 +4626,8 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.equal(mapEmission.status, 0, mapEmission.stderr);
   assert.match(mapEmission.stdout, /_rehash\(.*?calloc\(capacity, sizeof\(size_t\)\)/s);
-  assert.match(mapEmission.stdout, /_set\(&\(indices\), Z_STRING_LITERAL\("answer"\), 42\)/);
-  assert.match(mapEmission.stdout, /_get\(&\(indices\), Z_STRING_LITERAL\("answer"\)\)/);
+  assert.match(mapEmission.stdout, /_set\(&\(indices_\), Z_STRING_LITERAL\("answer"\), 42\)/);
+  assert.match(mapEmission.stdout, /_get\(&\(indices_\), Z_STRING_LITERAL\("answer"\)\)/);
   const mapExecutable = resolve(directory, "map");
   const mapCompilation = spawnSync(
     "clang",
@@ -4649,8 +4649,8 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.equal(setEmission.status, 0, setEmission.stderr);
   assert.match(setEmission.stdout, /_rehash\(.*?calloc\(capacity, sizeof\(size_t\)\)/s);
-  assert.match(setEmission.stdout, /_add\(&\(names\), Z_STRING_LITERAL\("alpha"\)\)/);
-  assert.match(setEmission.stdout, /_has\(&\(names\), Z_STRING_LITERAL\("missing"\)\)/);
+  assert.match(setEmission.stdout, /_add\(&\(names_\), Z_STRING_LITERAL\("alpha"\)\)/);
+  assert.match(setEmission.stdout, /_has\(&\(names_\), Z_STRING_LITERAL\("missing"\)\)/);
   const setExecutable = resolve(directory, "set");
   const setCompilation = spawnSync(
     "clang",
@@ -4673,7 +4673,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(transitiveTypeEmission.status, 0, transitiveTypeEmission.stderr);
   assert.match(
     transitiveTypeEmission.stdout,
-    /int32_t _z_function_\d+_readValue\(Z_Wrapper const \*wrapper\).*?_z_stage1_match_payload_\d+_\d+\.value/s,
+    /int32_t _z_function_\d+_readValue\(Z_Wrapper const \*wrapper_\).*?_z_stage1_match_payload_\d+_\d+\.value_/s,
   );
   const transitiveTypeExecutable = resolve(directory, "transitive-types");
   const transitiveTypeCompilation = spawnSync(
@@ -4729,28 +4729,28 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(moduleEmission.status, 0, moduleEmission.stderr);
   assert.match(
     moduleEmission.stdout,
-    /typedef struct Z_Point.*?int32_t _z_function_\d+_add\(int32_t first, int32_t second\);.*?Z_Point _z_function_\d+_makePoint\(int32_t x, int32_t y\);.*?int32_t _z_function_\d+_sum\(Z_Point point\);.*?int32_t main\(void\);/s,
+    /typedef struct Z_Point.*?int32_t _z_function_\d+_add\(int32_t first_, int32_t second_\);.*?Z_Point _z_function_\d+_makePoint\(int32_t x_, int32_t y_\);.*?int32_t _z_function_\d+_sum\(Z_Point point_\);.*?int32_t main\(void\);/s,
   );
   assert.match(
     moduleEmission.stdout,
-    /typedef struct Z_Session \{.*?Z_Resource resource;.*?static __attribute__\(\(unused\)\) void Z_Session_deinit\(Z_Session \*self\) \{.*?Z_Resource_deinit\(&self->resource\);.*?int32_t _z_function_\d+_resourceId\(Z_Session session\) \{.*?Z_Session_deinit\(&session\);/s,
+    /typedef struct Z_Session \{.*?Z_Resource resource_;.*?static __attribute__\(\(unused\)\) void Z_Session_deinit\(Z_Session \*self\) \{.*?Z_Resource_deinit\(&self->resource_\);.*?int32_t _z_function_\d+_resourceId\(Z_Session session_\) \{.*?Z_Session_deinit\(&session_\);/s,
   );
   assert.match(
     moduleEmission.stdout,
-    /typedef struct Z_ResourceState \{.*?Z_Resource ready;.*?static __attribute__\(\(unused\)\) void Z_ResourceState_deinit\(Z_ResourceState \*self\) \{.*?Z_Resource_deinit\(&self->payload\.ready\);.*?int32_t _z_function_\d+_stateId\(Z_ResourceState value\) \{.*?case Z_ResourceStateTag_ready:.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);/s,
+    /typedef struct Z_ResourceState \{.*?Z_Resource ready_;.*?static __attribute__\(\(unused\)\) void Z_ResourceState_deinit\(Z_ResourceState \*self\) \{.*?Z_Resource_deinit\(&self->payload\.ready_\);.*?int32_t _z_function_\d+_stateId\(Z_ResourceState value_\) \{.*?case Z_ResourceStateTag_ready:.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);/s,
   );
   assert.match(
     moduleEmission.stdout,
-    /int32_t main\(void\) \{.*?Z_Point point = _z_function_\d+_makePoint\(20, 20\);.*?Z_Point directPoint = \(Z_Point\)\{\.x = 1, \.y = 1\};.*?Z_Resource resource = _z_function_\d+_makeResource\(0\);.*?Z_Session session = \(Z_Session\)\{\.resource = resource\};.*?Z_ResourceState current = _z_function_\d+_makeState\(0\);.*?Z_ResourceState direct = \(Z_ResourceState\)\{\.tag = Z_ResourceStateTag_ready, \.payload = \{ \.ready = _z_function_\d+_makeResource\(0\)\}\};.*?Z_ResourceState empty = \(Z_ResourceState\)\{\.tag = Z_ResourceStateTag_empty\};/s,
+    /int32_t main\(void\) \{.*?Z_Point point_ = _z_function_\d+_makePoint\(20, 20\);.*?Z_Point directPoint_ = \(Z_Point\)\{\.x_ = 1, \.y_ = 1\};.*?Z_Resource resource_ = _z_function_\d+_makeResource\(0\);.*?Z_Session session_ = \(Z_Session\)\{\.resource_ = resource_\};.*?Z_ResourceState current_ = _z_function_\d+_makeState\(0\);.*?Z_ResourceState direct_ = \(Z_ResourceState\)\{\.tag = Z_ResourceStateTag_ready, \.payload = \{ \.ready_ = _z_function_\d+_makeResource\(0\)\}\};.*?Z_ResourceState empty_ = \(Z_ResourceState\)\{\.tag = Z_ResourceStateTag_empty\};/s,
   );
   assert.equal(
-    moduleEmission.stdout.match(/Z_Resource_deinit\(&self->resource\);/g)?.length,
+    moduleEmission.stdout.match(/Z_Resource_deinit\(&self->resource_\);/g)?.length,
     1,
   );
   const moduleMainBody = moduleEmission.stdout.slice(
     moduleEmission.stdout.indexOf("int32_t main(void) {"),
   );
-  assert.doesNotMatch(moduleMainBody, /Z_Resource_deinit\(&resource\);/);
+  assert.doesNotMatch(moduleMainBody, /Z_Resource_deinit\(&resource_?\);/);
   const moduleExecutable = resolve(directory, "modules");
   const moduleCompilation = spawnSync(
     "clang",
@@ -4788,13 +4788,13 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(collisionEmission.status, 0, collisionEmission.stderr);
   assert.equal(
     collisionEmission.stdout.match(
-      /int32_t _z_function_\d+_helper\(int32_t value\)/g,
+      /int32_t _z_function_\d+_helper\(int32_t value_\)/g,
     )?.length,
     4,
   );
   assert.doesNotMatch(
     collisionEmission.stdout,
-    /(?:^|\n)int32_t helper\(int32_t value\)/,
+    /(?:^|\n)int32_t helper\(int32_t value_\)/,
   );
   const collisionExecutable = resolve(directory, "collision-modules");
   const collisionCompilation = spawnSync(
@@ -4968,8 +4968,8 @@ test("emits and runs the first program directly from the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(controlFlowEmission.status, 0, controlFlowEmission.stderr);
-  assert.match(controlFlowEmission.stdout, /while \(current <= limit\)/);
-  assert.match(controlFlowEmission.stdout, /if \(answer == 120\)/);
+  assert.match(controlFlowEmission.stdout, /while \(current_ <= limit_\)/);
+  assert.match(controlFlowEmission.stdout, /if \(answer_ == 120\)/);
   const controlFlowExecutable = resolve(directory, "control-flow");
   const controlFlowCompilation = spawnSync(
     "clang",
@@ -5004,27 +5004,27 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(nativeIntegerEmission.status, 0, nativeIntegerEmission.stderr);
   assert.match(
     nativeIntegerEmission.stdout,
-    /size_t _z_function_\d+_addSize\(size_t value\).*?z_stage1_checked_add_usize\(value, (?:2|UINT64_C\(2\))\)/s,
+    /size_t _z_function_\d+_addSize\(size_t value_\).*?z_stage1_checked_add_usize\(value_, (?:2|UINT64_C\(2\))\)/s,
   );
   assert.match(
     nativeIntegerEmission.stdout,
-    /uint8_t _z_function_\d+_doubleByte\(uint8_t value\).*?z_stage1_checked_multiply_u8\(value, 2\)/s,
+    /uint8_t _z_function_\d+_doubleByte\(uint8_t value_\).*?z_stage1_checked_multiply_u8\(value_, 2\)/s,
   );
   assert.match(
     nativeIntegerEmission.stdout,
-    /size_t _z_function_\d+_halveSize\(size_t value\).*?z_stage1_checked_divide_usize\(value, (?:2|UINT64_C\(2\))\)/s,
+    /size_t _z_function_\d+_halveSize\(size_t value_\).*?z_stage1_checked_divide_usize\(value_, (?:2|UINT64_C\(2\))\)/s,
   );
   assert.match(
     nativeIntegerEmission.stdout,
-    /uint8_t _z_function_\d+_remainderByte\(uint8_t value\).*?z_stage1_checked_remainder_u8\(value, 5\)/s,
+    /uint8_t _z_function_\d+_remainderByte\(uint8_t value_\).*?z_stage1_checked_remainder_u8\(value_, 5\)/s,
   );
   assert.match(
     nativeIntegerEmission.stdout,
-    /int32_t _z_function_\d+_halveSigned\(int32_t value\).*?z_stage1_checked_divide_i32\(value, 2\)/s,
+    /int32_t _z_function_\d+_halveSigned\(int32_t value_\).*?z_stage1_checked_divide_i32\(value_, 2\)/s,
   );
   assert.match(
     nativeIntegerEmission.stdout,
-    /typedef struct Z___z_Array_i32 \{.*?void \*data;.*?size_t length;.*?size_t capacity;.*?static __attribute__\(\(unused\)\) void Z___z_Array_i32_deinit\(Z___z_Array_i32 \*self\).*?size_t _z_function_\d+_discard\(Z___z_Array_i32 values\).*?Z___z_Array_i32_deinit\(&values\);/s,
+    /typedef struct Z___z_Array_i32 \{.*?void \*data;.*?size_t length;.*?size_t capacity;.*?static __attribute__\(\(unused\)\) void Z___z_Array_i32_deinit\(Z___z_Array_i32 \*self\).*?size_t _z_function_\d+_discard\(Z___z_Array_i32 values_\).*?Z___z_Array_i32_deinit\(&values_\);/s,
   );
   const nativeIntegerExecutable = resolve(directory, "native-integers");
   const nativeIntegerCompilation = spawnSync(
@@ -5079,38 +5079,38 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(nativeStringEmission.status, 0, nativeStringEmission.stderr);
   assert.match(
     nativeStringEmission.stdout,
-    /Z_String _z_function_\d+_inspect\(Z_String value\)|size_t _z_function_\d+_inspect\(Z_String value\)/,
+    /Z_String _z_function_\d+_inspect\(Z_String value_\)|size_t _z_function_\d+_inspect\(Z_String value_\)/,
   );
-  assert.match(nativeStringEmission.stdout, /z_string_copy_bytes\(value, (?:1|UINT64_C\(1\)), (?:4|UINT64_C\(4\))\)/);
-  assert.match(nativeStringEmission.stdout, /z_string_equal\(middle, Z_STRING_LITERAL\("ell"\)\)/);
-  assert.match(nativeStringEmission.stdout, /z_string_byte_at\(value, (?:0|UINT64_C\(0\))\)/);
-  assert.match(nativeStringEmission.stdout, /Z_String_deinit\(&middle\)/);
-  assert.match(nativeStringEmission.stdout, /Z_String_deinit\(&value\)/);
+  assert.match(nativeStringEmission.stdout, /z_string_copy_bytes\(value_, (?:1|UINT64_C\(1\)), (?:4|UINT64_C\(4\))\)/);
+  assert.match(nativeStringEmission.stdout, /z_string_equal\(middle_, Z_STRING_LITERAL\("ell"\)\)/);
+  assert.match(nativeStringEmission.stdout, /z_string_byte_at\(value_, (?:0|UINT64_C\(0\))\)/);
+  assert.match(nativeStringEmission.stdout, /Z_String_deinit\(&middle_\)/);
+  assert.match(nativeStringEmission.stdout, /Z_String_deinit\(&value_\)/);
   assert.match(
     nativeStringEmission.stdout,
-    /size_t _z_function_\d+_borrowedLength\(Z_String const \*value\).*?\(\(\*value\)\)\.length/s,
-  );
-  assert.match(
-    nativeStringEmission.stdout,
-    /void _z_function_\d+_initialize\(size_t \*value\).*?\(\*value\) = (?:20|UINT64_C\(20\));/s,
+    /size_t _z_function_\d+_borrowedLength\(Z_String const \*value_\).*?\(\(\*value_\)\)\.length/s,
   );
   assert.match(
     nativeStringEmission.stdout,
-    /void _z_function_\d+_increment\(size_t \*value\).*?\(\*value\) = z_stage1_checked_add_usize\(\(\*value\), (?:2|UINT64_C\(2\))\);/s,
+    /void _z_function_\d+_initialize\(size_t \*value_\).*?\(\*value_\) = (?:20|UINT64_C\(20\));/s,
+  );
+  assert.match(
+    nativeStringEmission.stdout,
+    /void _z_function_\d+_increment\(size_t \*value_\).*?\(\*value_\) = z_stage1_checked_add_usize\(\(\*value_\), (?:2|UINT64_C\(2\))\);/s,
   );
   assert.match(
     nativeStringEmission.stdout,
     /_z_function_\d+_borrowedLength\(Z_STRING_LITERAL_ADDRESS\("ok"\)\)/,
   );
-  assert.match(nativeStringEmission.stdout, /z_text_buffer_append\(&\(output\), Z_STRING_LITERAL\("he"\)\)/);
-  assert.match(nativeStringEmission.stdout, /z_text_buffer_append_bytes\(&\(output\), Z_STRING_LITERAL\("llo!"\), (?:0|UINT64_C\(0\)), (?:1|UINT64_C\(1\))\)/);
-  assert.match(nativeStringEmission.stdout, /z_text_buffer_append_ascii\(&\(output\), 108\)/);
-  assert.match(nativeStringEmission.stdout, /z_text_buffer_append_code_point\(&\(output\), 111\)/);
+  assert.match(nativeStringEmission.stdout, /z_text_buffer_append\(&\(output_\), Z_STRING_LITERAL\("he"\)\)/);
+  assert.match(nativeStringEmission.stdout, /z_text_buffer_append_bytes\(&\(output_\), Z_STRING_LITERAL\("llo!"\), (?:0|UINT64_C\(0\)), (?:1|UINT64_C\(1\))\)/);
+  assert.match(nativeStringEmission.stdout, /z_text_buffer_append_ascii\(&\(output_\), 108\)/);
+  assert.match(nativeStringEmission.stdout, /z_text_buffer_append_code_point\(&\(output_\), 111\)/);
   assert.doesNotMatch(
     nativeStringEmission.stdout,
-    /Z_String_deinit\(&output\)/,
+    /Z_String_deinit\(&output_?\)/,
   );
-  assert.match(nativeStringEmission.stdout, /Z_String_deinit\(&built\)/);
+  assert.match(nativeStringEmission.stdout, /Z_String_deinit\(&built_\)/);
   const nativeStringExecutable = resolve(directory, "native-string");
   const nativeStringCompilation = spawnSync(
     "clang",
@@ -5139,7 +5139,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(overflowEmission.status, 0, overflowEmission.stderr);
-  assert.match(overflowEmission.stdout, /z_stage1_checked_add_i32\(maximum, 1\)/);
+  assert.match(overflowEmission.stdout, /z_stage1_checked_add_i32\(maximum_, 1\)/);
   const overflowExecutable = resolve(directory, "overflow");
   const overflowCompilation = spawnSync(
     "clang",
@@ -5158,7 +5158,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.equal(structEmission.status, 0, structEmission.stderr);
   assert.match(structEmission.stdout, /typedef struct Z_Point/);
-  assert.match(structEmission.stdout, /Z_Point point = \(Z_Point\)\{\.x = 20, \.y = 22\};/);
+  assert.match(structEmission.stdout, /Z_Point point_ = \(Z_Point\)\{\.x_ = 20, \.y_ = 22\};/);
   const structExecutable = resolve(directory, "struct");
   const structCompilation = spawnSync(
     "clang",
@@ -5180,7 +5180,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.match(enumEmission.stdout, /Z_Mode_active/);
   assert.match(
     enumEmission.stdout,
-    /Z_Snapshot snapshot = \(Z_Snapshot\)\{\.mode = Z_Mode_active, \.count = 2\};/,
+    /Z_Snapshot snapshot_ = \(Z_Snapshot\)\{\.mode_ = Z_Mode_active, \.count_ = 2\};/,
   );
   const enumExecutable = resolve(directory, "enum");
   const enumCompilation = spawnSync(
@@ -5205,11 +5205,11 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.match(payloadEnumEmission.stdout, /typedef enum Z_ReadingTag/);
   assert.match(
     payloadEnumEmission.stdout,
-    /typedef struct Z_Reading.*?int32_t count;.*?\} payload;/s,
+    /typedef struct Z_Reading.*?int32_t count_;.*?\} payload;/s,
   );
   assert.match(
     payloadEnumEmission.stdout,
-    /return \(Z_Reading\)\{\.tag = Z_ReadingTag_count, \.payload = \{ \.count = value\}\};/,
+    /return \(Z_Reading\)\{\.tag = Z_ReadingTag_count, \.payload = \{ \.count_ = value_\}\};/,
   );
   assert.match(
     payloadEnumEmission.stdout,
@@ -5217,7 +5217,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     payloadEnumEmission.stdout,
-    /Z_Reading _z_stage1_match_\d+ = reading;\n  switch \(_z_stage1_match_\d+\.tag\).*?case Z_ReadingTag_count: \{\n      const int32_t __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.count;\n      return _z_stage1_match_payload_\d+_\d+;/s,
+    /Z_Reading _z_stage1_match_\d+ = reading_;\n  switch \(_z_stage1_match_\d+\.tag\).*?case Z_ReadingTag_count: \{\n      const int32_t __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.count_;\n      return _z_stage1_match_payload_\d+_\d+;/s,
   );
   const payloadEnumExecutable = resolve(directory, "payload-enum");
   const payloadEnumCompilation = spawnSync(
@@ -5246,7 +5246,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     optionEmission.stdout,
-    /return \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_some, \.payload = \{ \.some = value\}\};/,
+    /return \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_some, \.payload = \{ \.some = value_\}\};/,
   );
   assert.match(
     optionEmission.stdout,
@@ -5254,7 +5254,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     optionEmission.stdout,
-    /_z_function_\d+_inspect\(Z___z_Option_i32 option\).*?switch \(_z_stage1_match_\d+\.tag\)/s,
+    /_z_function_\d+_inspect\(Z___z_Option_i32 option_\).*?switch \(_z_stage1_match_\d+\.tag\)/s,
   );
   assert.match(
     optionEmission.stdout,
@@ -5262,35 +5262,35 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     optionEmission.stdout,
-    /inspectResource\(Z___z_Option_Resource option\).*?Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.some;.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);/s,
+    /inspectResource\(Z___z_Option_Resource option_\).*?Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.some;.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);/s,
   );
   assert.match(
     optionEmission.stdout,
-    /discardResource\(void\).*?__attribute__\(\(unused\)\) Z___z_Option_Resource held = _z_function_\d+_resource\(0\);.*?Z___z_Option_Resource_deinit\(&held\);/s,
+    /discardResource\(void\).*?__attribute__\(\(unused\)\) Z___z_Option_Resource held_ = _z_function_\d+_resource\(0\);.*?Z___z_Option_Resource_deinit\(&held_\);/s,
   );
   assert.match(
     optionEmission.stdout,
-    /Z___z_Option_i32 scalar = \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_some, \.payload = \{ \.some = 42\}\};/,
+    /Z___z_Option_i32 scalar_ = \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_some, \.payload = \{ \.some = 42\}\};/,
   );
   assert.match(
     optionEmission.stdout,
-    /Z___z_Option_i32 noScalar = \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_none\};/,
+    /Z___z_Option_i32 noScalar_ = \(Z___z_Option_i32\)\{\.tag = Z___z_Option_i32Tag_none\};/,
   );
   assert.match(
     optionEmission.stdout,
-    /present \? \(Z___z_Option_String\)\{\.tag = Z___z_Option_StringTag_some, \.payload = \{ \.some = Z_STRING_LITERAL\("z"\)\}\} : \(Z___z_Option_String\)\{\.tag = Z___z_Option_StringTag_none\}/,
+    /present_ \? \(Z___z_Option_String\)\{\.tag = Z___z_Option_StringTag_some, \.payload = \{ \.some = Z_STRING_LITERAL\("z"\)\}\} : \(Z___z_Option_String\)\{\.tag = Z___z_Option_StringTag_none\}/,
   );
   assert.match(
     optionEmission.stdout,
-    /Z___z_Option_Note storedNote = .*?_z_stage1_live_note = false, note/s,
+    /Z___z_Option_Note storedNote_ = .*?_z_stage1_live_note = false, note_/s,
   );
   assert.match(
     optionEmission.stdout,
-    /Z___z_Option_User storedUser = .*?\.payload = \{ \.some = Z_User_retain\(user\)/s,
+    /Z___z_Option_User storedUser_ = .*?\.payload = \{ \.some = Z_User_retain\(user_\)/s,
   );
   assert.match(
     optionEmission.stdout,
-    /userId\(Z___z_Option_User const \*option\).*?const Z___z_Option_User \* const _z_stage1_match_\d+ = &\(\(\*option\)\);.*?_z_stage1_match_\d+->payload\.some.*?return _z_stage1_match_payload_/s,
+    /userId\(Z___z_Option_User const \*option_\).*?const Z___z_Option_User \* const _z_stage1_match_\d+ = &\(\(\*option_\)\);.*?_z_stage1_match_\d+->payload\.some.*?return _z_stage1_match_payload_/s,
   );
   assert.doesNotMatch(optionEmission.stdout, /Option\.(?:some|none)/);
   const optionExecutable = resolve(directory, "option");
@@ -5316,7 +5316,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.match(resultEmission.stdout, /typedef enum Z___z_Result_i32_ProblemTag/);
   assert.match(
     resultEmission.stdout,
-    /return \(Z___z_Result_i32_Problem\)\{\.tag = Z___z_Result_i32_ProblemTag_failure, \.payload = \{ \.failure = \(Z_Problem\)\{\.code = 7\}\}\};/,
+    /return \(Z___z_Result_i32_Problem\)\{\.tag = Z___z_Result_i32_ProblemTag_failure, \.payload = \{ \.failure = \(Z_Problem\)\{\.code_ = 7\}\}\};/,
   );
   assert.match(
     resultEmission.stdout,
@@ -5324,7 +5324,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     resultEmission.stdout,
-    /Z___z_Result_i32_Problem result = _z_function_\d+_relay\(shouldFail\);.*?case Z___z_Result_i32_ProblemTag_success:.*?case Z___z_Result_i32_ProblemTag_failure:/s,
+    /Z___z_Result_i32_Problem result_ = _z_function_\d+_relay\(shouldFail_\);.*?case Z___z_Result_i32_ProblemTag_success:.*?case Z___z_Result_i32_ProblemTag_failure:/s,
   );
   assert.match(
     resultEmission.stdout,
@@ -5332,19 +5332,19 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     resultEmission.stdout,
-    /inspectResource\(bool shouldFail\).*?Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.success;.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);.*?Z_Problem __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.failure;.*?Z_Problem_deinit\(&_z_stage1_match_payload_\d+_\d+\);/s,
+    /inspectResource\(bool shouldFail_\).*?Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.success;.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);.*?Z_Problem __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.failure;.*?Z_Problem_deinit\(&_z_stage1_match_payload_\d+_\d+\);/s,
   );
   assert.match(
     resultEmission.stdout,
-    /discardResult\(void\).*?__attribute__\(\(unused\)\) Z___z_Result_Resource_Problem result = _z_function_\d+_loadResource\(false\);.*?Z___z_Result_Resource_Problem_deinit\(&result\);/s,
+    /discardResult\(void\).*?__attribute__\(\(unused\)\) Z___z_Result_Resource_Problem result_ = _z_function_\d+_loadResource\(false\);.*?Z___z_Result_Resource_Problem_deinit\(&result_\);/s,
   );
   assert.match(
     resultEmission.stdout,
-    /_z_function_\d+_relay\(bool shouldFail\).*?_z_stage1_return_\d+ = _z_function_\d+_load\(shouldFail\);\n  Z_Resource_deinit\(&audit\);\n  return _z_stage1_return_\d+;/s,
+    /_z_function_\d+_relay\(bool shouldFail_\).*?_z_stage1_return_\d+ = _z_function_\d+_load\(shouldFail_\);\n  Z_Resource_deinit\(&audit_\);\n  return _z_stage1_return_\d+;/s,
   );
   assert.match(
     resultEmission.stdout,
-    /adjusted\(bool shouldFail\).*?_z_stage1_try_\d+ = _z_function_\d+_load\(shouldFail\);.*?if \(_z_stage1_try_\d+\.tag == Z___z_Result_i32_ProblemTag_failure\).*?Z_Resource_deinit\(&audit\);\n    return _z_stage1_failure_\d+;.*?value = _z_stage1_try_\d+\.payload\.success;/s,
+    /adjusted\(bool shouldFail_\).*?_z_stage1_try_\d+ = _z_function_\d+_load\(shouldFail_\);.*?if \(_z_stage1_try_\d+\.tag == Z___z_Result_i32_ProblemTag_failure\).*?Z_Resource_deinit\(&audit_\);\n    return _z_stage1_failure_\d+;.*?value_ = _z_stage1_try_\d+\.payload\.success;/s,
   );
   assert.match(
     resultEmission.stdout,
@@ -5352,11 +5352,11 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     resultEmission.stdout,
-    /validate\(bool shouldFail\).*?return \(Z___z_Result_void_Problem\)\{\.tag = Z___z_Result_void_ProblemTag_failure, \.payload = \{ \.failure = .*?return \(Z___z_Result_void_Problem\)\{\.tag = Z___z_Result_void_ProblemTag_success\};/s,
+    /validate\(bool shouldFail_\).*?return \(Z___z_Result_void_Problem\)\{\.tag = Z___z_Result_void_ProblemTag_failure, \.payload = \{ \.failure = .*?return \(Z___z_Result_void_Problem\)\{\.tag = Z___z_Result_void_ProblemTag_success\};/s,
   );
   assert.match(
     resultEmission.stdout,
-    /relayVoid\(bool shouldFail\).*?_z_stage1_try_\d+ = _z_function_\d+_validate\(shouldFail\);.*?if \(_z_stage1_try_\d+\.tag == Z___z_Result_void_ProblemTag_failure\).*?Z_Resource_deinit\(&audit\);\n    return _z_stage1_failure_\d+;.*?Z___z_Result_void_Problem _z_stage1_return_\d+ = .*?Z_Resource_deinit\(&audit\);/s,
+    /relayVoid\(bool shouldFail_\).*?_z_stage1_try_\d+ = _z_function_\d+_validate\(shouldFail_\);.*?if \(_z_stage1_try_\d+\.tag == Z___z_Result_void_ProblemTag_failure\).*?Z_Resource_deinit\(&audit_\);\n    return _z_stage1_failure_\d+;.*?Z___z_Result_void_Problem _z_stage1_return_\d+ = .*?Z_Resource_deinit\(&audit_\);/s,
   );
   const resultExecutable = resolve(directory, "result");
   const resultCompilation = spawnSync(
@@ -5384,45 +5384,45 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /static __attribute__\(\(unused\)\) void Z_ResourceState_deinit\(Z_ResourceState \*self\) \{[\s\S]*case Z_ResourceStateTag_ready:[\s\S]*Z_Resource_deinit\(&self->payload\.ready\);/,
+    /static __attribute__\(\(unused\)\) void Z_ResourceState_deinit\(Z_ResourceState \*self\) \{[\s\S]*case Z_ResourceStateTag_ready:[\s\S]*Z_Resource_deinit\(&self->payload\.ready_\);/,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /static __attribute__\(\(unused\)\) void Z_Container_deinit\(Z_Container \*self\) \{[\s\S]*Z_ResourceState_deinit\(&self->state\);/,
+    /static __attribute__\(\(unused\)\) void Z_Container_deinit\(Z_Container \*self\) \{[\s\S]*Z_ResourceState_deinit\(&self->state_\);/,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /_z_function_\d+_inspect\(Z_ResourceState state\).*?Z_ResourceState _z_stage1_match_\d+ = state;\n  switch \(_z_stage1_match_\d+\.tag\).*?case Z_ResourceStateTag_ready: \{\n      Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.ready;.*?_z_stage1_return_\d+ = _z_stage1_match_payload_\d+_\d+\.id;\n      Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);\n      return/s,
+    /_z_function_\d+_inspect\(Z_ResourceState state_\).*?Z_ResourceState _z_stage1_match_\d+ = state_;\n  switch \(_z_stage1_match_\d+\.tag\).*?case Z_ResourceStateTag_ready: \{\n      Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.ready_;.*?_z_stage1_return_\d+ = _z_stage1_match_payload_\d+_\d+\.id_;\n      Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);\n      return/s,
   );
   const inspectDefinition = ownedEnumEmission.stdout.match(
-    /int32_t _z_function_\d+_inspect\(Z_ResourceState state\) \{[^]*?\n\}/,
+    /int32_t _z_function_\d+_inspect\(Z_ResourceState state_\) \{[^]*?\n\}/,
   )?.[0] ?? "";
   assert.doesNotMatch(
     inspectDefinition,
-    /^\s*Z_ResourceState_deinit\(&state\)/m,
+    /^\s*Z_ResourceState_deinit\(&state_\)/m,
   );
   assert.match(
     inspectDefinition,
-    /bool _z_stage1_live_state = true;\n  _z_stage1_live_state = false;\n  Z_ResourceState _z_stage1_match_\d+ = state;/,
+    /bool _z_stage1_live_state = true;\n  _z_stage1_live_state = false;\n  Z_ResourceState _z_stage1_match_\d+ = state_;/,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /inspectValue\(Z_ResourceState state\).*?Z_ResourceState _z_stage1_match_\d+ = state;.*?case Z_ResourceStateTag_ready: \{\n      Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.ready;\n      int32_t _z_stage1_return_\d+ = _z_stage1_match_payload_\d+_\d+\.id;\n      Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);\n      return/s,
+    /inspectValue\(Z_ResourceState state_\).*?Z_ResourceState _z_stage1_match_\d+ = state_;.*?case Z_ResourceStateTag_ready: \{\n      Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.ready_;\n      int32_t _z_stage1_return_\d+ = _z_stage1_match_payload_\d+_\d+\.id_;\n      Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);\n      return/s,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /inspectLocal\(Z_ResourceState state\) \{\n  \(void\)state;\n  bool _z_stage1_live_state = true;\n  __attribute__\(\(unused\)\) int32_t value;\n  _z_stage1_live_state = false;\n  Z_ResourceState _z_stage1_match_\d+ = state;\n  switch \(_z_stage1_match_\d+\.tag\).*?value = _z_stage1_match_payload_\d+_\d+\.id;\n      Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);.*?int32_t _z_stage1_return_\d+ = value;\n  if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);\n  return _z_stage1_return_\d+;/s,
+    /inspectLocal\(Z_ResourceState state_\) \{\n  \(void\)state_;\n  bool _z_stage1_live_state = true;\n  __attribute__\(\(unused\)\) int32_t value_;\n  _z_stage1_live_state = false;\n  Z_ResourceState _z_stage1_match_\d+ = state_;\n  switch \(_z_stage1_match_\d+\.tag\).*?value_ = _z_stage1_match_payload_\d+_\d+\.id_;\n      Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);.*?int32_t _z_stage1_return_\d+ = value_;\n  if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);\n  return _z_stage1_return_\d+;/s,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /selectResource\(Z_ResourceState state\).*?Z_ResourceState _z_stage1_match_\d+ = state;.*?case Z_ResourceStateTag_ready: \{\n      Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.ready;\n      bool _z_stage1_live__z_stage1_match_payload_\d+_\d+ = true;\n      Z_Resource _z_stage1_return_\d+ = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live__z_stage1_match_payload_\d+_\d+\) Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);\n      return _z_stage1_return_\d+;/s,
+    /selectResource\(Z_ResourceState state_\).*?Z_ResourceState _z_stage1_match_\d+ = state_;.*?case Z_ResourceStateTag_ready: \{\n      Z_Resource __attribute__\(\(unused\)\) _z_stage1_match_payload_\d+_\d+ = _z_stage1_match_\d+\.payload\.ready_;\n      bool _z_stage1_live__z_stage1_match_payload_\d+_\d+ = true;\n      Z_Resource _z_stage1_return_\d+ = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live__z_stage1_match_payload_\d+_\d+\) Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n      if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);\n      return _z_stage1_return_\d+;/s,
   );
   const ownedLocalDefinition = ownedEnumEmission.stdout.match(
     /int32_t _z_function_\d+_inspectOwnedLocal\(void\) \{[^]*?\n\}/,
   )?.[0] ?? "";
   assert.match(
     ownedLocalDefinition,
-    /Z_Resource selected;[\s\S]*selected = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);[\s\S]*Z_Resource_deinit\(&selected\);/,
+    /Z_Resource selected_;[\s\S]*selected_ = \(_z_stage1_live__z_stage1_match_payload_\d+_\d+ = false, _z_stage1_match_payload_\d+_\d+\);[\s\S]*Z_Resource_deinit\(&selected_\);/,
   );
   assert.doesNotMatch(
     ownedLocalDefinition,
@@ -5434,19 +5434,19 @@ test("emits and runs the first program directly from the native Z AST", () => {
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /inspectReturnBlock\(Z_ResourceState state\).*?Z_Resource audit = .*?_z_stage1_return_\d+ = audit\.id;\n        Z_Resource_deinit\(&audit\);\n        Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n        if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);\n        return/s,
+    /inspectReturnBlock\(Z_ResourceState state_\).*?Z_Resource audit_ = .*?_z_stage1_return_\d+ = audit_\.id_;\n        Z_Resource_deinit\(&audit_\);\n        Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n        if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);\n        return/s,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /inspectLocalBlock\(Z_ResourceState state\) \{\n  \(void\)state;\n  bool _z_stage1_live_state = true;\n  __attribute__\(\(unused\)\) int32_t value;.*?value = audit\.id;\n        Z_Resource_deinit\(&audit\);.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);.*?int32_t _z_stage1_return_\d+ = value;\n  if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);\n  return _z_stage1_return_\d+;/s,
+    /inspectLocalBlock\(Z_ResourceState state_\) \{\n  \(void\)state_;\n  bool _z_stage1_live_state = true;\n  __attribute__\(\(unused\)\) int32_t value_;.*?value_ = audit_\.id_;\n        Z_Resource_deinit\(&audit_\);.*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);.*?int32_t _z_stage1_return_\d+ = value_;\n  if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);\n  return _z_stage1_return_\d+;/s,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /inspectIf\(Z_ResourceState state, bool inspectNow\) \{\n  \(void\)state;\n  \(void\)inspectNow;\n  bool _z_stage1_live_state = true;.*?_z_stage1_live_state = false;\n    Z_ResourceState _z_stage1_match_\d+ = state;\n    switch \(_z_stage1_match_\d+\.tag\).*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n        if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state\);/s,
+    /inspectIf\(Z_ResourceState state_, bool inspectNow_\) \{\n  \(void\)state_;\n  \(void\)inspectNow_;\n  bool _z_stage1_live_state = true;.*?_z_stage1_live_state = false;\n    Z_ResourceState _z_stage1_match_\d+ = state_;\n    switch \(_z_stage1_match_\d+\.tag\).*?Z_Resource_deinit\(&_z_stage1_match_payload_\d+_\d+\);\n        if \(_z_stage1_live_state\) Z_ResourceState_deinit\(&state_\);/s,
   );
   assert.match(
     ownedEnumEmission.stdout,
-    /observe\(void\).*?Z_Container_deinit\(&container\);\n  Z_ResourceState_deinit\(&state\);\n  return/s,
+    /observe\(void\).*?Z_Container_deinit\(&container_\);\n  Z_ResourceState_deinit\(&state_\);\n  return/s,
   );
   const ownedEnumExecutable = resolve(directory, "owned-enum");
   const ownedEnumCompilation = spawnSync(
@@ -5467,7 +5467,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(cleanupEmission.status, 0, cleanupEmission.stderr);
   assert.match(
     cleanupEmission.stdout,
-    /_z_stage1_return_\d+ = resource\.id;\n  Z_Resource_deinit\(&resource\);\n  return _z_stage1_return_\d+;/,
+    /_z_stage1_return_\d+ = resource_\.id_;\n  Z_Resource_deinit\(&resource_\);\n  return _z_stage1_return_\d+;/,
   );
   const cleanupExecutable = resolve(directory, "cleanup");
   const cleanupCompilation = spawnSync(
@@ -5486,7 +5486,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(moveEmission.status, 0, moveEmission.stderr);
-  assert.match(moveEmission.stdout, /int32_t _z_function_\d+_relay\(Z_Resource resource\) \{\n  \(void\)resource;\n  return _z_function_\d+_inspect\(resource\);\n\}/);
+  assert.match(moveEmission.stdout, /int32_t _z_function_\d+_relay\(Z_Resource resource_\) \{\n  \(void\)resource_;\n  return _z_function_\d+_inspect\(resource_\);\n\}/);
   const moveExecutable = resolve(directory, "move");
   const moveCompilation = spawnSync(
     "clang",
@@ -5506,11 +5506,11 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(localCleanupEmission.status, 0, localCleanupEmission.stderr);
   assert.match(
     localCleanupEmission.stdout,
-    /observeLocal\(void\).*?_z_stage1_return_\d+ = .*?;\n  Z_Resource_deinit\(&resource\);\n  return/s,
+    /observeLocal\(void\).*?_z_stage1_return_\d+ = .*?;\n  Z_Resource_deinit\(&resource_\);\n  return/s,
   );
   assert.match(
     localCleanupEmission.stdout,
-    /moveLocal\(void\) \{\n  __attribute__\(\(unused\)\) Z_Resource resource = .*?;\n  return _z_function_\d+_inspect\(resource\);\n\}/s,
+    /moveLocal\(void\) \{\n  __attribute__\(\(unused\)\) Z_Resource resource_ = .*?;\n  return _z_function_\d+_inspect\(resource_\);\n\}/s,
   );
   const localCleanupExecutable = resolve(directory, "local-cleanup");
   const localCleanupCompilation = spawnSync(
@@ -5534,55 +5534,55 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(cleanupFlowEmission.status, 0, cleanupFlowEmission.stderr);
   assert.match(
     cleanupFlowEmission.stdout,
-    /inspectBranch\(Z_Resource resource, bool chooseFirst\).*?if \(chooseFirst\).*?Z_Resource_deinit\(&resource\);.*?Z_Resource_deinit\(&resource\);/s,
+    /inspectBranch\(Z_Resource resource_, bool chooseFirst_\).*?if \(chooseFirst_\).*?Z_Resource_deinit\(&resource_\);.*?Z_Resource_deinit\(&resource_\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /localBranch\(bool chooseFirst\).*?if \(chooseFirst\).*?Z_Resource_deinit\(&resource\);.*?Z_Resource_deinit\(&resource\);/s,
+    /localBranch\(bool chooseFirst_\).*?if \(chooseFirst_\).*?Z_Resource_deinit\(&resource_\);.*?Z_Resource_deinit\(&resource_\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /branchLocal\(bool chooseFirst\).*?observed = branch\.id;\n    Z_Resource_deinit\(&branch\);.*?observed = alternate\.id;\n    Z_Resource_deinit\(&alternate\);/s,
+    /branchLocal\(bool chooseFirst_\).*?observed_ = branch_\.id_;\n    Z_Resource_deinit\(&branch_\);.*?observed_ = alternate_\.id_;\n    Z_Resource_deinit\(&alternate_\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /earlyBranch\(bool chooseFirst\).*?_z_stage1_return_\d+ = branch\.id;\n    Z_Resource_deinit\(&branch\);\n    return/s,
+    /earlyBranch\(bool chooseFirst_\).*?_z_stage1_return_\d+ = branch_\.id_;\n    Z_Resource_deinit\(&branch_\);\n    return/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /loopLocal\(int32_t limit\).*?Z_Resource_deinit\(&resource\);\n      continue;.*?Z_Resource_deinit\(&resource\);\n      goto (_z_stage1_loop_exit_\d+);.*?Z_Resource_deinit\(&resource\);\n  \}\n  \1: __attribute__\(\(unused\)\);/s,
+    /loopLocal\(int32_t limit_\).*?Z_Resource_deinit\(&resource_\);\n      continue;.*?Z_Resource_deinit\(&resource_\);\n      goto (_z_stage1_loop_exit_\d+);.*?Z_Resource_deinit\(&resource_\);\n  \}\n  \1: __attribute__\(\(unused\)\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /replaceOwner\(int32_t next, bool replace\).*?_z_stage1_assignment_(\d+) = \(Z_Resource\)\{\.id = z_stage1_checked_add_i32\(resource\.id, next\)\};\n    Z_Resource \*_z_stage1_assignment_slot_\1 = &\(resource\);\n    Z_Resource_deinit\(_z_stage1_assignment_slot_\1\);\n    \*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;.*?Z_Resource_deinit\(&resource\);/s,
+    /replaceOwner\(int32_t next_, bool replace_\).*?_z_stage1_assignment_(\d+) = \(Z_Resource\)\{\.id_ = z_stage1_checked_add_i32\(resource_\.id_, next_\)\};\n    Z_Resource \*_z_stage1_assignment_slot_\1 = &\(resource_\);\n    Z_Resource_deinit\(_z_stage1_assignment_slot_\1\);\n    \*_z_stage1_assignment_slot_\1 = _z_stage1_assignment_\1;.*?Z_Resource_deinit\(&resource_\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /static __attribute__\(\(unused\)\) void Z_Envelope_deinit\(Z_Envelope \*self\) \{\n  \(void\)self;\n  Z_Resource_deinit\(&self->resource\);\n\}/,
+    /static __attribute__\(\(unused\)\) void Z_Envelope_deinit\(Z_Envelope \*self\) \{\n  \(void\)self;\n  Z_Resource_deinit\(&self->resource_\);\n\}/,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /static __attribute__\(\(unused\)\) void Z_AuditedEnvelope_deinit\(Z_AuditedEnvelope \*self\) \{\n  \(void\)self;\n  __attribute__\(\(unused\)\) Z_Resource audit = \(Z_Resource\)\{\.id = self->resource\.id\};\n  _z_function_\d+_record\(audit\.id\);\n  Z_Resource_deinit\(&audit\);\n  Z_Resource_deinit\(&self->resource\);\n\}/,
+    /static __attribute__\(\(unused\)\) void Z_AuditedEnvelope_deinit\(Z_AuditedEnvelope \*self\) \{\n  \(void\)self;\n  __attribute__\(\(unused\)\) Z_Resource audit_ = \(Z_Resource\)\{\.id_ = self->resource_\.id_\};\n  _z_function_\d+_record\(audit_\.id_\);\n  Z_Resource_deinit\(&audit_\);\n  Z_Resource_deinit\(&self->resource_\);\n\}/,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /nestedCleanup\(void\).*?_z_stage1_return_\d+ = envelope\.resource\.id;\n  Z_Envelope_deinit\(&envelope\);\n  return/s,
+    /nestedCleanup\(void\).*?_z_stage1_return_\d+ = envelope_\.resource_\.id_;\n  Z_Envelope_deinit\(&envelope_\);\n  return/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /customCleanup\(void\).*?_z_stage1_return_\d+ = envelope\.resource\.id;\n  Z_AuditedEnvelope_deinit\(&envelope\);\n  return/s,
+    /customCleanup\(void\).*?_z_stage1_return_\d+ = envelope_\.resource_\.id_;\n  Z_AuditedEnvelope_deinit\(&envelope_\);\n  return/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /conditionalParameter\(Z_Resource resource, bool transfer\).*?bool _z_stage1_live_resource = true;.*?\(_z_stage1_live_resource = false, resource\).*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource\);.*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource\);/s,
+    /conditionalParameter\(Z_Resource resource_, bool transfer_\).*?bool _z_stage1_live_resource = true;.*?\(_z_stage1_live_resource = false, resource_\).*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource_\);.*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource_\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /conditionalLocal\(bool transfer\).*?Z_Resource resource = .*?;\n  bool _z_stage1_live_resource = true;.*?\(_z_stage1_live_resource = false, resource\).*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource\);/s,
+    /conditionalLocal\(bool transfer_\).*?Z_Resource resource_ = .*?;\n  bool _z_stage1_live_resource = true;.*?\(_z_stage1_live_resource = false, resource_\).*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource_\);/s,
   );
   assert.match(
     cleanupFlowEmission.stdout,
-    /matchCleanup\(Z_Resource resource, Z_Decision decision\).*?case Z_Decision_keep: \{.*?Z_Resource_deinit\(&resource\);.*?case Z_Decision_use: \{.*?Z_Resource_deinit\(&resource\);/s,
+    /matchCleanup\(Z_Resource resource_, Z_Decision decision_\).*?case Z_Decision_keep: \{.*?Z_Resource_deinit\(&resource_\);.*?case Z_Decision_use: \{.*?Z_Resource_deinit\(&resource_\);/s,
   );
   const cleanupFlowExecutable = resolve(directory, "cleanup-flow");
   const cleanupFlowCompilation = spawnSync(
@@ -5623,7 +5623,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
   assert.equal(loopTransferEmission.status, 0, loopTransferEmission.stderr);
   assert.match(
     loopTransferEmission.stdout,
-    /_z_function_\d+_inspect\(Z_Resource resource, int32_t limit\).*?bool _z_stage1_live_resource = true;.*?\(_z_stage1_live_resource = false, resource\).*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource\);/s,
+    /_z_function_\d+_inspect\(Z_Resource resource_, int32_t limit_\).*?bool _z_stage1_live_resource = true;.*?\(_z_stage1_live_resource = false, resource_\).*?if \(_z_stage1_live_resource\) Z_Resource_deinit\(&resource_\);/s,
   );
   const loopTransferExecutable = resolve(directory, "loop-transfer");
   const loopTransferCompilation = spawnSync(
@@ -5687,15 +5687,15 @@ test("emits consuming receivers with guarded cleanup and sole-field transfer", (
   );
   assert.match(
     emission.stdout,
-    /Z_Wrapper_take\(Z_Wrapper self\).*?\(_z_stage1_live_this = false, self\.value\).*?if \(_z_stage1_live_this\) Z_Wrapper_deinit\(&self\);/s,
+    /Z_Wrapper_take\(Z_Wrapper self\).*?\(_z_stage1_live_this = false, self\.value_\).*?if \(_z_stage1_live_this\) Z_Wrapper_deinit\(&self\);/s,
   );
   assert.match(
     emission.stdout,
-    /const int32_t measured = Z_Wrapper_measure\(measuredSource\);/,
+    /const int32_t measured_ = Z_Wrapper_measure\(measuredSource_\);/,
   );
   assert.match(
     emission.stdout,
-    /Z_String taken = Z_Wrapper_take\(takenSource\);/,
+    /Z_String taken_ = Z_Wrapper_take\(takenSource_\);/,
   );
 
   const executable = resolve(directory, "program");
@@ -5819,7 +5819,7 @@ test("emits type-only static byte catalogs through the fixed-point frontend", ()
     );
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(emission.stdout, /typedef struct Z_StaticBytes/);
-    assert.match(emission.stdout, /Z_StaticBytes bytes;/);
+    assert.match(emission.stdout, /Z_StaticBytes bytes_;/);
     assert.equal(/z_stage1_embedded_bytes_/.test(emission.stdout), false);
 
     const executable = resolve(directory, "static-bytes-type-only");
@@ -5866,7 +5866,7 @@ test("preserves imported StaticBytes fields through native module lowering", () 
       { encoding: "utf8" },
     );
     assert.equal(emission.status, 0, emission.stderr);
-    assert.match(emission.stdout, /Z_StaticBytes bytes;/);
+    assert.match(emission.stdout, /Z_StaticBytes bytes_;/);
 
     const executable = resolve(directory, "static-bytes-module");
     const compilation = spawnSync(
@@ -6010,7 +6010,7 @@ hostToolchainTest("copies byte slices into NSData through the fixed-point fronte
     );
     assert.match(
       emission.stdout,
-      /z_stage1_nsdata_copy_bytes\(bytes\)/,
+      /z_stage1_nsdata_copy_bytes\(bytes_\)/,
     );
 
     const executable = resolve(directory, "data-copy");
@@ -6057,11 +6057,11 @@ hostToolchainTest("lowers lexical Objective-C pools without closure allocation n
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(
       emission.stdout,
-      /z_stage1_objc_pool__z_function_\d+_pooledValue_\d+\(const bool \*shouldFail\) \{\n  @autoreleasepool \{/,
+      /z_stage1_objc_pool__z_function_\d+_pooledValue_\d+\(const bool \*shouldFail_\) \{\n  @autoreleasepool \{/,
     );
     assert.match(
       emission.stdout,
-      /return z_stage1_objc_pool__z_function_\d+_pooledValue_\d+\(&\(shouldFail\)\);/,
+      /return z_stage1_objc_pool__z_function_\d+_pooledValue_\d+\(&\(shouldFail_\)\);/,
     );
     assert.doesNotMatch(emission.stdout, /malloc\(sizeof\([^\n]*objc_pool/);
     assert.doesNotMatch(emission.stdout, /_Block_copy|Z_ObjCClosureBox/);
@@ -6173,9 +6173,9 @@ test("emits, joins, and cleans up a native worker task", () => {
     assert.match(emission.stdout, /pthread_create/);
     assert.match(emission.stdout, /pthread_join/);
     assert.match(emission.stdout, /Z_Task_i32_await/);
-    assert.match(emission.stdout, /Z_Task_i32_deinit\(&worker\)/);
+    assert.match(emission.stdout, /Z_Task_i32_deinit\(&worker_\)/);
     assert.match(emission.stdout, /thread_spawn_main_\d+_Context/);
-    assert.match(emission.stdout, /worker_context->adjustment = adjustment;/);
+    assert.match(emission.stdout, /worker_context->adjustment_ = adjustment_;/);
     assert.match(emission.stdout, /free\(worker_context\);/);
 
     const executable = resolve(directory, "thread-task");
@@ -6211,24 +6211,24 @@ test("emits, joins, and cleans up a native worker task", () => {
     assert.equal(ownedEmission.status, 0, ownedEmission.stderr);
     assert.match(
       ownedEmission.stdout,
-      /Z_String_deinit\(&worker_context->message\);/,
+      /Z_String_deinit\(&worker_context->message_\);/,
     );
     assert.match(
       ownedEmission.stdout,
-      /Z_String_deinit\(&worker_context->blockMessage\);/,
+      /Z_String_deinit\(&worker_context->blockMessage_\);/,
     );
     assert.match(
       ownedEmission.stdout,
-      /Z_String_deinit\(&worker_context->input\);/,
+      /Z_String_deinit\(&worker_context->input_\);/,
     );
-    assert.doesNotMatch(ownedEmission.stdout, /Z_String_deinit\(&input\);/);
+    assert.doesNotMatch(ownedEmission.stdout, /Z_String_deinit\(&input_?\);/);
     assert.match(
       ownedEmission.stdout,
       /_z_stage1_live_message = false/,
     );
     assert.match(
       ownedEmission.stdout,
-      /if \(_z_stage1_live_message\) Z_String_deinit\(&message\);/,
+      /if \(_z_stage1_live_message\) Z_String_deinit\(&message_\);/,
     );
 
     const ownedExecutable = resolve(directory, "thread-owned-capture");
@@ -6313,15 +6313,15 @@ test("emits, joins, and cleans up a native worker task", () => {
     assert.equal(sharedEmission.status, 0, sharedEmission.stderr);
     assert.match(
       sharedEmission.stdout,
-      /Z_Snapshot_retain\(worker_context->snapshot\);/,
+      /Z_Snapshot_retain\(worker_context->snapshot_\);/,
     );
     assert.match(
       sharedEmission.stdout,
-      /Z_Snapshot_release\(worker_context->snapshot\);/,
+      /Z_Snapshot_release\(worker_context->snapshot_\);/,
     );
     assert.match(
       sharedEmission.stdout,
-      /Z_Snapshot_release\(snapshot\);/,
+      /Z_Snapshot_release\(snapshot_\);/,
     );
 
     const sharedExecutable = resolve(directory, "thread-shared-capture");
@@ -6363,11 +6363,11 @@ test("emits, joins, and cleans up a native worker task", () => {
     );
     assert.match(
       sharedModuleEmission.stdout,
-      /Z_Snapshot_retain\(worker_context->snapshot\);/,
+      /Z_Snapshot_retain\(worker_context->snapshot_\);/,
     );
     assert.match(
       sharedModuleEmission.stdout,
-      /Z_SharedCounter_retain\(worker_context->shared\);/,
+      /Z_SharedCounter_retain\(worker_context->shared_\);/,
     );
     const sharedModuleExecutable = resolve(
       directory,
@@ -6720,23 +6720,23 @@ test("cleans owned native worker locals across return and throw", () => {
     assert.match(emission.stdout, /bool _z_stage1_live_error = true;/);
     assert.match(
       emission.stdout,
-      /\(_z_stage1_live_local = false, local\)/,
+      /\(_z_stage1_live_local = false, local_\)/,
     );
     assert.match(
       emission.stdout,
-      /\(_z_stage1_live_scratch = false, scratch\)/,
+      /\(_z_stage1_live_scratch = false, scratch_\)/,
     );
     assert.match(
       emission.stdout,
-      /\(_z_stage1_live_error = false, error\)/,
+      /\(_z_stage1_live_error = false, error_\)/,
     );
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_scratch\) Z_String_deinit\(&scratch\);/,
+      /if \(_z_stage1_live_scratch\) Z_String_deinit\(&scratch_\);/,
     );
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_error\) Z_WorkError_deinit\(&error\);/,
+      /if \(_z_stage1_live_error\) Z_WorkError_deinit\(&error_\);/,
     );
 
     const executable = resolve(directory, "thread-owned-local");
@@ -6811,17 +6811,17 @@ test("transfers consumed worker captures into results and failures", () => {
     assert.match(emission.stdout, /_z_stage1_live_errorSource = false/);
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_directSource\) Z_String_deinit\(&directSource\);/,
+      /if \(_z_stage1_live_directSource\) Z_String_deinit\(&directSource_\);/,
     );
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_blockSource\) Z_String_deinit\(&blockSource\);/,
+      /if \(_z_stage1_live_blockSource\) Z_String_deinit\(&blockSource_\);/,
     );
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_errorSource\) Z_String_deinit\(&errorSource\);/,
+      /if \(_z_stage1_live_errorSource\) Z_String_deinit\(&errorSource_\);/,
     );
-    assert.match(emission.stdout, /Z_Task_String_deinit\(&discarded\)/);
+    assert.match(emission.stdout, /Z_Task_String_deinit\(&discarded_\)/);
 
     const executable = resolve(directory, "thread-capture-result");
     const compilation = spawnSync(
@@ -6878,7 +6878,7 @@ test("propagates an owned worker failure through native try await", () => {
     );
     assert.match(
       emission.stdout,
-      /Z_String_deinit\(&value\);[\s\S]*Z_Task___z_Result_String_OwnedError_deinit\(&worker\);/,
+      /Z_String_deinit\(&value_\);[\s\S]*Z_Task___z_Result_String_OwnedError_deinit\(&worker_\);/,
     );
 
     const wrapped = `${emission.stdout}
@@ -6889,7 +6889,7 @@ int main(void) {
     Z___z_Result_i32_OwnedError_deinit(&result);
     return 1;
   }
-  const int status = result.payload.failure.message.length == 13 ? 0 : 2;
+  const int status = result.payload.failure.message_.length == 13 ? 0 : 2;
   Z___z_Result_i32_OwnedError_deinit(&result);
   return status;
 }
@@ -6932,7 +6932,7 @@ int main(void) {
       { encoding: "utf8" },
     );
     assert.equal(positionsEmission.status, 0, positionsEmission.stderr);
-    assert.match(positionsEmission.stdout, /Z_String inferred;/);
+    assert.match(positionsEmission.stdout, /Z_String inferred_;/);
     assert.match(
       positionsEmission.stdout,
       /Z___z_Result_String_WorkError _z_stage1_try_\d+ =/,
@@ -6999,10 +6999,10 @@ int main(void) {
     );
     assert.equal(nestedEmission.status, 0, nestedEmission.stderr);
     const firstAwait = nestedEmission.stdout.indexOf(
-      "Z_Task___z_Result_i32_WorkError_await(&(firstWorker))",
+      "Z_Task___z_Result_i32_WorkError_await(&(firstWorker_))",
     );
     const secondAwait = nestedEmission.stdout.indexOf(
-      "Z_Task___z_Result_i32_WorkError_await(&(secondWorker))",
+      "Z_Task___z_Result_i32_WorkError_await(&(secondWorker_))",
     );
     assert.ok(firstAwait >= 0 && secondAwait > firstAwait);
     assert.match(
@@ -7077,7 +7077,7 @@ int main(void) {
     return 1;
   }
   const int valid = z_string_equal(
-    result.payload.failure.message,
+    result.payload.failure.message_,
     Z_STRING_LITERAL("selected failure")
   ) ? 0 : 2;
   Z___z_Result_i32_WorkError_deinit(&result);
@@ -7837,7 +7837,7 @@ test("preserves while iteration, loop control, and owned locals across main susp
         // while it is live.
         assert.match(
           emission.stdout,
-          /if \(_z_stage1_live_replacement\) Z_String_deinit\(&_z_stage1_frame_binding_replacement\);/,
+          /if \(_z_stage1_live_replacement\) Z_String_deinit\(&_z_stage1_frame_binding_replacement_\);/,
         );
       }
 
@@ -7895,7 +7895,7 @@ test("requests native worker cancellation and joins owned cleanup", () => {
       assert.match(emission.stdout, /bool cancellation_requested;/);
       assert.match(emission.stdout, /_is_cancellation_requested\(/);
       assert.match(emission.stdout, /storage->cancellation_requested = true;/);
-      assert.match(emission.stdout, /_cancel\(&\(worker\)\);/);
+      assert.match(emission.stdout, /_cancel\(&\(worker_\)\);/);
       if (
         !fixture.endsWith("-match.zs")
         && !fixture.endsWith("-while.zs")
@@ -7963,11 +7963,11 @@ test("lowers filesystem lock ownership through the native frontend", () => {
   assert.match(emission.stdout, /z_stage1_fs_lock/);
   assert.match(
     emission.stdout,
-    /Z_FsLock_deinit\(&\(lock\)\);\n  return/,
+    /Z_FsLock_deinit\(&\(lock_\)\);\n  return/,
   );
   assert.doesNotMatch(
     emission.stdout,
-    /Z_FsLock_deinit\(&\(lock\)\);[\s\S]*Z_FsLock_deinit\(&lock\)/,
+    /Z_FsLock_deinit\(&\(lock_?\)\);[\s\S]*Z_FsLock_deinit\(&lock_?\)/,
   );
 
   const directory = mkdtempSync("/tmp/z-self-host-fs-lock-");
@@ -7996,7 +7996,7 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   assert.match(emission.stdout, /typedef struct Z_Arena/);
   assert.match(emission.stdout, /z_stage1_arena_create_\d+_ParsedRecord/);
   assert.match(emission.stdout, /z_stage1_arena_register_cleanup/);
-  assert.match(emission.stdout, /z_stage1_arena_reset\(&\(scratch\)\)/);
+  assert.match(emission.stdout, /z_stage1_arena_reset\(&\(scratch_\)\)/);
 
   const directory = mkdtempSync("/tmp/z-self-host-arena-");
   const executable = resolve(directory, "arena");
@@ -8037,19 +8037,19 @@ test("allocates and reversely cleans Arena values through the native frontend", 
     { encoding: "utf8" },
   );
   assert.equal(managedEmission.status, 0, managedEmission.stderr);
-  assert.match(managedEmission.stdout, /Z_Arena scratch = z_stage1_arena_new/);
+  assert.match(managedEmission.stdout, /Z_Arena scratch_ = z_stage1_arena_new/);
   assert.match(
     managedEmission.stdout,
     /z_stage1_arena_create_\d+_ScratchBatch/,
   );
   assert.match(managedEmission.stdout, /Z_ScratchBatch_deinit/);
-  assert.doesNotMatch(managedEmission.stdout, /Z___z_Array_i32_deinit\(&values\)/);
+  assert.doesNotMatch(managedEmission.stdout, /Z___z_Array_i32_deinit\(&values_?\)/);
   assert.match(
     managedEmission.stdout,
-    /void _z_function_\d+_finish\(Z_Arena region\) \{\n  \(void\)region;\n  Z_Arena_deinit\(&region\);/,
+    /void _z_function_\d+_finish\(Z_Arena region_\) \{\n  \(void\)region_;\n  Z_Arena_deinit\(&region_\);/,
   );
-  assert.match(managedEmission.stdout, /finish\(scratch\);/);
-  assert.doesNotMatch(managedEmission.stdout, /Z_Arena_deinit\(&scratch\)/);
+  assert.match(managedEmission.stdout, /finish\(scratch_\);/);
+  assert.doesNotMatch(managedEmission.stdout, /Z_Arena_deinit\(&scratch_?\)/);
 
   const managedExecutable = resolve(directory, "managed-arena");
   const managedCompilation = spawnSync(
@@ -8157,11 +8157,11 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   assert.equal(graphEmission.status, 0, graphEmission.stderr);
   assert.match(
     graphEmission.stdout,
-    /typedef struct Z_TokenSpan \{\n  Z_TokenCoordinate const \* first;\n  Z_TokenCoordinate const \* last;/,
+    /typedef struct Z_TokenSpan \{\n  Z_TokenCoordinate const \* first_;\n  Z_TokenCoordinate const \* last_;/,
   );
   assert.match(
     graphEmission.stdout,
-    /const Z_TokenCoordinate \* const first = \(\*span\)\.first;/,
+    /const Z_TokenCoordinate \* const first_ = \(\*span_\)\.first_;/,
   );
   assert.match(
     graphEmission.stdout,
@@ -8169,7 +8169,7 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   );
   assert.match(
     graphEmission.stdout,
-    /Z___z_Array_TokenSpan_push\(&\(pendingSpans\), pending\)/,
+    /Z___z_Array_TokenSpan_push\(&\(pendingSpans_\), pending_\)/,
   );
   assert.match(
     graphEmission.stdout,
@@ -8177,11 +8177,11 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   );
   assert.match(
     graphEmission.stdout,
-    /Z_LinkedNode linkedTailPending = \(Z_LinkedNode\)\{\.value = 22, \.next = NULL\};/,
+    /Z_LinkedNode linkedTailPending_ = \(Z_LinkedNode\)\{\.value_ = 22, \.next_ = NULL\};/,
   );
   assert.match(
     graphEmission.stdout,
-    /Z_LinkedNode linkedHeadPending = \(Z_LinkedNode\)\{\.value = 20, \.next = linkedTail\};/,
+    /Z_LinkedNode linkedHeadPending_ = \(Z_LinkedNode\)\{\.value_ = 20, \.next_ = linkedTail_\};/,
   );
   assert.doesNotMatch(
     graphEmission.stdout,
@@ -8189,11 +8189,11 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   );
   assert.match(
     graphEmission.stdout,
-    /struct Z___z_Map_6_StringLinkedNode_Entry \{\n  Z_String key;\n  Z_LinkedNode value;/,
+    /struct Z___z_Map_6_StringLinkedNode_Entry \{\n  Z_String key_;\n  Z_LinkedNode value_;/,
   );
   assert.match(
     graphEmission.stdout,
-    /Z___z_Map_6_StringLinkedNode_get\(storedLinks, Z_STRING_LITERAL\("stored"\)\)/,
+    /Z___z_Map_6_StringLinkedNode_get\(storedLinks_, Z_STRING_LITERAL\("stored"\)\)/,
   );
   assert.match(
     graphEmission.stdout,
@@ -8201,7 +8201,7 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   );
   assert.match(
     graphEmission.stdout,
-    /Z___z_Map_6_StringLinkedNode_remove\(&\(linkedByName\), Z_STRING_LITERAL\("compiler"\)\)/,
+    /Z___z_Map_6_StringLinkedNode_remove\(&\(linkedByName_\), Z_STRING_LITERAL\("compiler"\)\)/,
   );
   assert.match(
     graphEmission.stdout,
@@ -8209,20 +8209,20 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   );
   assert.match(
     graphEmission.stdout,
-    /Z___z_Map_6_StringLinkedNode_delete\(&\(linkedByName\), Z_STRING_LITERAL\("retained"\)\)/,
+    /Z___z_Map_6_StringLinkedNode_delete\(&\(linkedByName_\), Z_STRING_LITERAL\("retained"\)\)/,
   );
   assert.match(
     graphEmission.stdout,
-    /Z___z_Map_6_StringLinkedNode_clear\(&\(linkedByName\)\)/,
+    /Z___z_Map_6_StringLinkedNode_clear\(&\(linkedByName_\)\)/,
   );
   const namedMapDelete = graphEmission.stdout.match(
     /static __attribute__\(\(unused\)\) bool Z___z_Map_6_StringNamedTokenSpan_delete[^]*?\n\}/,
   )?.[0] ?? "";
-  assert.match(namedMapDelete, /Z_NamedTokenSpan_deinit\(&self->entries\[entry\]\.value\)/);
+  assert.match(namedMapDelete, /Z_NamedTokenSpan_deinit\(&self->entries\[entry\]\.value_\)/);
   const namedMapClear = graphEmission.stdout.match(
     /static __attribute__\(\(unused\)\) void Z___z_Map_6_StringNamedTokenSpan_clear[^]*?\n\}/,
   )?.[0] ?? "";
-  assert.match(namedMapClear, /Z_NamedTokenSpan_deinit\(&self->entries\[self->length\]\.value\)/);
+  assert.match(namedMapClear, /Z_NamedTokenSpan_deinit\(&self->entries\[self->length\]\.value_\)/);
   assert.match(namedMapClear, /memset\(self->buckets, 0, self->bucketCount \* sizeof\(size_t\)\)/);
   assert.match(
     graphEmission.stdout,
@@ -8232,7 +8232,7 @@ test("allocates and reversely cleans Arena values through the native frontend", 
     /static __attribute__\(\(unused\)\) void Z_NamedTokenSpan_deinit\(Z_NamedTokenSpan \*self\) \{[^]*?\n\}/,
   )?.[0] ?? "";
   assert.notEqual(namedDestructor, "");
-  assert.match(namedDestructor, /Z_String_deinit\(&self->name\)/);
+  assert.match(namedDestructor, /Z_String_deinit\(&self->name_\)/);
   assert.doesNotMatch(namedDestructor, /self->span/);
   assert.match(
     graphEmission.stdout,
@@ -8240,7 +8240,7 @@ test("allocates and reversely cleans Arena values through the native frontend", 
   );
   assert.match(
     graphEmission.stdout,
-    /if \(_z_stage1_live_namedPending\) Z_NamedTokenSpan_deinit\(&namedPending\)/,
+    /if \(_z_stage1_live_namedPending\) Z_NamedTokenSpan_deinit\(&namedPending_\)/,
   );
   const graphExecutable = resolve(directory, "arena-graph");
   const graphCompilation = spawnSync(
@@ -8277,15 +8277,15 @@ test("allocates and reversely cleans Arena values through the native frontend", 
     { encoding: "utf8" },
   );
   assert.equal(bundleEmission.status, 0, bundleEmission.stderr);
-  assert.match(bundleEmission.stdout, /return \(Z_ParsedFile\)\{\.arena = arena, \.roots = roots\};/);
+  assert.match(bundleEmission.stdout, /return \(Z_ParsedFile\)\{\.arena_ = arena_, \.roots_ = roots_\};/);
   assert.doesNotMatch(bundleEmission.stdout, /malloc\(sizeof\(Z_ParsedFile\)\)/);
   const bundleDestructor = bundleEmission.stdout.match(
     /static __attribute__\(\(unused\)\) void Z_ParsedFile_deinit\(Z_ParsedFile \*self\) \{[^]*?\n\}/,
   )?.[0] ?? "";
   assert.notEqual(bundleDestructor, "");
   assert.ok(
-    bundleDestructor.indexOf("Z___z_Array_NodeRef_deinit(&self->roots)")
-      < bundleDestructor.indexOf("Z_Arena_deinit(&self->arena)"),
+    bundleDestructor.indexOf("Z___z_Array_NodeRef_deinit(&self->roots_)")
+      < bundleDestructor.indexOf("Z_Arena_deinit(&self->arena_)"),
   );
 
   const invalidCases = [
@@ -9371,14 +9371,14 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     );
     assert.equal(protocolEmission.status, 0, protocolEmission.stderr);
     const protocolSource = readFileSync(protocolOutput, "utf8");
-    assert.match(protocolSource, /__strong id<WKURLSchemeHandler> adapter;/);
+    assert.match(protocolSource, /__strong id<WKURLSchemeHandler> adapter_;/);
     assert.match(
       protocolSource,
       /id<WKURLSchemeTask> task/,
     );
     assert.match(
       protocolSource,
-      /\[NSArray arrayWithObject:\s*task\]/,
+      /\[NSArray arrayWithObject:\s*task_\]/,
     );
     assert.match(
       protocolSource,
@@ -9386,7 +9386,7 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     );
     assert.match(
       protocolSource,
-      /z_stage1_objc_adapt_[0-9_]+\(handler\)/,
+      /z_stage1_objc_adapt_[0-9_]+\(handler_\)/,
     );
 
     const projectedBorrowFixture = resolve(
@@ -10005,30 +10005,30 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     );
     assert.match(
       objcEmission,
-      /NativeOwner \* const owner = \[NativeOwner currentOwner\]/,
+      /NativeOwner \* const owner_ = \[NativeOwner currentOwner\]/,
     );
     assert.match(
       objcEmission,
-      /NativeBase \* const base = \[owner base\]/,
+      /NativeBase \* const base_ = \[owner_ base\]/,
     );
-    assert.match(objcEmission, /id const body = \[owner body\]/);
-    assert.match(objcEmission, /\[owner setWritableValue: 9\]/);
-    assert.match(objcEmission, /\[owner setWritableBase: owner\]/);
+    assert.match(objcEmission, /id const body_ = \[owner_ body\]/);
+    assert.match(objcEmission, /\[owner_ setWritableValue: 9\]/);
+    assert.match(objcEmission, /\[owner_ setWritableBase: owner_\]/);
     assert.match(
       objcEmission,
       /Z_NativeRoot \*self = \(Z_NativeRoot \*\)calloc\(1, sizeof\(Z_NativeRoot\)\)/,
     );
     assert.match(
       objcEmission,
-      /Z_NativeRoot \* const root[^=]*= Z_NativeRoot_new\(owner\)/,
+      /Z_NativeRoot \* const root[^=]*= Z_NativeRoot_new\(owner_\)/,
     );
     assert.match(
       objcEmission,
-      /\[owner setTitle: z_stage1_nsstring_from_string\(Z_STRING_LITERAL\("Native Z"\)\)\]/,
+      /\[owner_ setTitle: z_stage1_nsstring_from_string\(Z_STRING_LITERAL\("Native Z"\)\)\]/,
     );
     assert.match(
       objcEmission,
-      /Z_String text = z_stage1_string_from_nsstring\(nativeText\)/,
+      /Z_String text_ = z_stage1_string_from_nsstring\(nativeText_\)/,
     );
     assert.match(
       objcEmission,
@@ -10036,12 +10036,12 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     );
     assert.match(
       objcEmission,
-      /\[body isKindOfClass:\[NativeBase class\]\]/,
+      /\[body_ isKindOfClass:\[NativeBase class\]\]/,
     );
-    assert.match(objcEmission, /\[owner answer\]/);
-    assert.match(objcEmission, /\[base baseValue\]/);
+    assert.match(objcEmission, /\[owner_ answer\]/);
+    assert.match(objcEmission, /\[base_ baseValue\]/);
     // A read of the narrowed `body` is cast to the proved class.
-    assert.match(objcEmission, /\[\(\(NativeBase \*\)body\) baseValue\]/);
+    assert.match(objcEmission, /\[\(\(NativeBase \*\)body_\) baseValue\]/);
 
     writeFileSync(
       resolve(objcProject, "readonly-property-write.zs"),
@@ -10112,16 +10112,16 @@ test("bootstraps a fixed-point native z executable for local use", () => {
     );
     assert.match(
       registrationEmission,
-      /struct Z_NativeRegistrationRoot \{[^}]*__strong ZNativeRegistrationOwner \* owner;[^}]*__strong ZObjCRegistration \* registration;/,
+      /struct Z_NativeRegistrationRoot \{[^}]*__strong ZNativeRegistrationOwner \* owner_;[^}]*__strong ZObjCRegistration \* registration_;/,
     );
-    assert.match(registrationEmission, /self->registration = nil;/);
+    assert.match(registrationEmission, /self->registration_ = nil;/);
     assert.match(
       registrationEmission,
       /Z_NativeRegistrationHandler_retain\(owner\)/,
     );
     assert.match(
       registrationEmission,
-      /Z_NativeRegistrationRoot_publish\(root\)/,
+      /Z_NativeRegistrationRoot_publish\(root_\)/,
     );
     assert.match(
       registrationEmission,
