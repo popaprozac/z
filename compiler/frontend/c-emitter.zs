@@ -34183,8 +34183,9 @@ function emitLoweredC(
   }
   if (programUsesThreadBoundForeignCallbacks(program)) appendForeignCallbackThreadSupport(inout output);
   if (usesProcessArguments) {
-    output.append("static int z_stage1_process_argc = 0;\n");
-    output.append("static char **z_stage1_process_argv = NULL;\n\n");
+    // Windows asks the system for the command line and never reads these.
+    output.append("static __attribute__((unused)) int z_stage1_process_argc = 0;\n");
+    output.append("static __attribute__((unused)) char **z_stage1_process_argv = NULL;\n\n");
   }
   output.append("static inline __attribute__((unused)) int32_t z_stage1_checked_add_i32(int32_t left, int32_t right) {\n");
   output.append("  int32_t result;\n");
