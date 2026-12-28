@@ -65,6 +65,18 @@ function attempted(value: i32): void {
   }
 }
 
+// A pool inside a closure that is kept uses what that closure captured.
+function kept(): void {
+  const count = new Count({ value: 40 });
+  let seen = 0;
+  const read = (extra: i32): void => {
+    objc.pool((): void => { seen = seen + count.value + extra; });
+  };
+  read(1);
+  read(2);
+  console.log(`kept ${seen}`);
+}
+
 function main(): i32 {
   assigned();
   ended(false);
@@ -73,5 +85,6 @@ function main(): i32 {
   moved(false);
   attempted(1);
   attempted(2);
+  kept();
   return 0;
 }

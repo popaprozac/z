@@ -12337,6 +12337,23 @@ function threadClosureCapture(
     });
 }
 
+// `withLock`, `objc.pool` and `thread.spawn` bodies run through a helper that
+// takes what they captured as arguments.
+function runsCallbackInPlace(kind: LoweredExpressionKind): boolean {
+  return kind == LoweredExpressionKind.mutexWithLock
+    || kind == LoweredExpressionKind.objectiveCAutoreleasePool
+    || kind == LoweredExpressionKind.threadSpawn;
+}
+
+// The operand of such a call that is its body written as an expression, or the
+// operand count. The other operands give the helper its arguments.
+function inPlaceBodyOperand(in expression: LoweredExpression): usize {
+  if (expression.kind == LoweredExpressionKind.mutexWithLock && expression.labels[3] != "block"
+    && expression.labels[3] != "lowered-block") return 1;
+  if (expression.kind == LoweredExpressionKind.threadSpawn && expression.labels[0] == "expression") return 0;
+  return expression.children.length;
+}
+
 // Walk executable roots, not the flattened expression arena: another closure's
 // body and a shadowing declaration belong to different invocation scopes.
 // The names a callable reads from outside it, or with `ownLocals`, the uses
@@ -12377,16 +12394,22 @@ function collectCallableExpressionUses(
       expression.children[1], memberLocals, inout uses, walkStatements, ownLocals);
     return;
   }
+  // What a callback that runs in place captured is read here only by the
+  // operands that hand it over; its body reads its helper's parameters.
+  const inPlaceBody = ownLocals ? expression.children.length : inPlaceBodyOperand(expression);
+  const runsInPlace = !ownLocals && runsCallbackInPlace(expression.kind);
   let child: usize = 0;
   if (expression.kind == LoweredExpressionKind.directCall
     || (expression.kind == LoweredExpressionKind.closureValue
       && !expression.closureBlockBody)) child = 1;
   while (child < expression.children.length) {
-    try collectCallableExpressionUses(expressions, statements,
-      expression.children[child], locals, inout uses, walkStatements, ownLocals);
+    if (child != inPlaceBody) {
+      try collectCallableExpressionUses(expressions, statements,
+        expression.children[child], locals, inout uses, walkStatements, ownLocals);
+    }
     child = child + 1;
   }
-  if (walkStatements && expression.kind != LoweredExpressionKind.closureValue) {
+  if (walkStatements && !runsInPlace && expression.kind != LoweredExpressionKind.closureValue) {
     let nestedLocals = copy locals;
     try collectCallableStatementUses(expressions, statements,
       expression.statements, inout nestedLocals, inout uses, ownLocals);
@@ -24436,13 +24459,14 @@ function lowerExpressionExpected(
         // tree, so its uses are not among these. What it captures from
         // outside this closure, this closure captures too: its environment
         // is made in this closure's body. One inside a nested expression
-        // closure is that closure's to forward.
-        let completedLater = Array<usize>();
+        // closure is that closure's to forward. The same goes for a callback
+        // that runs in place, which is no closure value.
+        let forwarded = Array<usize>();
         let lowered = bodyStart;
         while (lowered < output.length) {
           if (output[lowered].kind == LoweredExpressionKind.closureValue
-            && output[lowered].closureBlockBody && !output[lowered].closureBodyLowered) {
-            completedLater.push(output[lowered].closureSourceOffset);
+            && (!output[lowered].closureBlockBody || output[lowered].closureBodyLowered)) {
+            forwarded.push(output[lowered].closureSourceOffset);
           }
           lowered = lowered + 1;
         }
@@ -24453,11 +24477,11 @@ function lowerExpressionExpected(
           } else collectDirectClosures(tree, bodyInput, inout nestedClosures);
         }
         for (const nested of nestedClosures) {
-          let later = false;
-          for (const offset of completedLater) {
-            if (offset == tree.nodes[nested].offset) later = true;
+          let done = false;
+          for (const offset of forwarded) {
+            if (offset == tree.nodes[nested].offset) done = true;
           }
-          if (!later) continue;
+          if (done) continue;
           for (const entry of evidence.closureCaptures) {
             if (entry.offset != tree.nodes[nested].offset) continue;
             for (const candidate of entry.names) {
