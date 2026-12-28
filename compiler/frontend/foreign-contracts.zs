@@ -4024,15 +4024,37 @@ function scalarPointerShape(
 // is Z's own C type depends on the platform, and C can't write one through a
 // pointer to the other. So a call always gives C a number of the type named
 // here. Empty for every other type.
-function distinctPointeeType(in native: RawForeignParameter, in typeName: String): String {
+// A name of the header's own is used as it stands: the system that compiles
+// the C may define it another way than the one that read the header.
+function distinctPointeeType(in native: RawForeignParameter, in typeName: String, cxx: boolean): String {
   if (typeName != "i32" && typeName != "u32" && typeName != "i64" && typeName != "u64") return "";
   const written = pointedNumber(native.nativeType);
   if (written == "int32_t" || written == "uint32_t" || written == "int64_t" || written == "uint64_t") return "";
+  if (!cxx) {
+    if (isHeaderTypeName(written)) return written;
+    if (isHeaderTypeName(native.nativeType)) return `__typeof__(*(${native.nativeType})0)`;
+  }
   const resolved = callbackRawResolvedType(native);
   const number = pointedNumber(resolved);
   return number == "long" || number == "unsigned long" || number == "long long" || number == "unsigned long long"
     ? number
     : "";
+}
+
+// One name, and not one of C's own number types.
+function isHeaderTypeName(in text: String): boolean {
+  if (text == "int" || text == "unsigned" || text == "signed" || text == "long" || text == "short" || text == "char") {
+    return false;
+  }
+  let index: usize = 0;
+  while (index < text.byteLength) {
+    const byte = text.byteAt(index);
+    const letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95;
+    const digit = byte >= 48 && byte <= 57;
+    if (!letter && !digit) return false;
+    index = index + 1;
+  }
+  return text.byteLength > 0;
 }
 
 function pointedNumber(in pointer: String): String {
@@ -7797,7 +7819,7 @@ export function normalizeForeignContractsAt(
               ),
               nullOnly: false,
               fixedValue: "",
-              pointeeType: distinctPointeeType(declarations.parameters[rawParameterIndex], shape.typeName),
+              pointeeType: distinctPointeeType(declarations.parameters[rawParameterIndex], shape.typeName, declarations.cPlusPlus),
             }));
             parameterIndex = parameterIndex + 1;
             continue;

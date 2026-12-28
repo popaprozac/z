@@ -8,6 +8,7 @@ declare module "native-integer-types.h" {
     project inout buffer: Slice<u8> { data to; length room; }
   }
   export function zint_half(value: _, out half: _): _;
+  export function zint_mark(value: _, out mark: _, out next: _): _;
   export function zint_twice(inout value: _): _;
   export function zint_check(in value: _): void throws _ { success 0; }
   export function zint_same(in value: _, in count: _): _;

@@ -1,6 +1,7 @@
 #ifndef Z_NATIVE_INTEGER_TYPES_H
 #define Z_NATIVE_INTEGER_TYPES_H
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,6 +14,20 @@ struct ZintReader__ { ZintCount left; };
 typedef struct ZintReader__ *ZintReader;
 typedef ZintReader ZintAnyReader;
 typedef ZintAnyReader *ZintReaderPointer;
+
+// As `DWORD` in a header that declares Windows' names for other systems too:
+// the system that compiles the C may give it another type.
+#ifdef ZINT_OTHER_SYSTEM
+typedef unsigned long ZintMark;
+#else
+typedef uint32_t ZintMark;
+#endif
+typedef ZintMark *ZintMarkPointer;
+static inline int zint_mark(int value, ZintMark *mark, ZintMarkPointer next) {
+  *mark = (ZintMark)value;
+  *next = (ZintMark)value + 1;
+  return 1;
+}
 
 static inline ZintCount zint_count(int value) { return (ZintCount)value; }
 static inline long long zint_wide(int value) { return value; }

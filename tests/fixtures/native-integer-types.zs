@@ -47,5 +47,10 @@ function main(): i32 {
     success => console.log("checked");
     failure(status) => console.log(`status ${status}`);
   }
+
+  let mark: u32 = 0;
+  let next: u32 = 0;
+  const marked = native.zint_mark(7, out mark, out next);
+  console.log(`mark ${marked} ${mark} ${next}`);
   return 0;
 }

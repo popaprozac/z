@@ -2380,6 +2380,11 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["Sized({ length: 1 })", "Sized is a trait and cannot be called; construct a type that implements it"],
     ["count(Array<Sized>(Icon({ length: 1 })))", "Icon is an enum and cannot be called; name one of its cases, such as Icon.star"],
     ["count(Array<Sized>(Label({ length: 1 })))", ""],
+    // A struct given a value and not its fields passed the check, and then
+    // stopped the compiler.
+    ["Label(1)", "Label construction requires one object literal"],
+    ["Label(1, 2)", "Label construction requires one object literal"],
+    ["count(Array<Sized>(Label((): i32 => 1)))", "name the fields, as in Label({ length: ... })"],
   ] as const) {
     writeFileSync(typeCallVariant, [
       "enum Icon { star, home }", "type Glyph = Icon;", "trait Sized { function size(): i32; }",
@@ -6905,6 +6910,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(integerTypesRun.status, 0, integerTypesRun.stderr);
   assert.equal(integerTypesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${integerTypes}.txt`, "utf8"));
+  // The same C, compiled where the header gives a number another type.
+  const integerTypesEmit = spawnSync(driver, ["emit", `${integerTypes}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(integerTypesEmit.status, 0, integerTypesEmit.stderr);
+  const otherSystem = resolve(directory, "integer-types-other-system");
+  const otherSystemBuild = spawnSync("clang", [
+    "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DZINT_OTHER_SYSTEM", "-", "-o", otherSystem,
+  ], { cwd: resolve(projectRoot, "tests/fixtures"), input: integerTypesEmit.stdout, encoding: "utf8", timeout: 120_000 });
+  assert.equal(otherSystemBuild.status, 0, otherSystemBuild.stderr);
+  const otherSystemRun = spawnSync(otherSystem, [], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(otherSystemRun.stdout, readFileSync(`${integerTypes}.txt`, "utf8"));
   // Handles that are all `void *` to C, whose release may take fixed numbers,
   // and UTF-16 text, with and without a declaration.
   const untypedHandles = resolve(projectRoot, "tests/fixtures/native-untyped-handles");
