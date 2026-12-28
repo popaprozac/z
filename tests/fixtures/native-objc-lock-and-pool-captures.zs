@@ -53,6 +53,18 @@ class PooledLabel {
   }
 }
 
+// The inner closure's own `size` is not the one the pool's body captures.
+function nestedName(): i32 {
+  const size = 4;
+  return objc.pool((): i32 => {
+    const inner = (): i32 => {
+      const size = 9;
+      return size;
+    };
+    return size + inner();
+  });
+}
+
 function main(): i32 {
   native.z_capture_watch();
   const five = named(5);
@@ -71,6 +83,6 @@ function main(): i32 {
   const pooled = Pooled({ size: 3 });
   const label = new PooledLabel({ text: "c" });
   const shouted = label.shout();
-  console.log(pooled.doubled(), shouted);
+  console.log(pooled.doubled(), shouted, nestedName());
   return 0;
 }

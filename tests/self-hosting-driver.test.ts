@@ -4719,8 +4719,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released 20", "released 20", "toggle 20 20 0 0", "released 31", "released 30", "list 2 2",
     "released 31", "released 30", "grow 2 3", "chain 41 42", "worker 7", "released 40", "",
   ].join("\n"));
-  // So does an async one, whose call then runs in a task around the function's
-  // own: the result moves out once, and cancelling the call unwinds it.
+  // A closure captures the variable outside it, not another closure's local of
+  // the same name.
+  const captureNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-capture-names.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(captureNames.status, 0, captureNames.stderr);
+  assert.equal(captureNames.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "kinds 22", "wide 4", "named 3", "7 seven eight 8", "total 10", "stair", "thread 12",
+    "lock 214", "worker 213", "",
+  ].join("\n"));
+  // A field declared in another file takes such a function too.
   const importedFields = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-imported-throwing-fields/main.zs")], {
     encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
   });
@@ -4728,6 +4737,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(importedFields.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "plain 2/0", "both/21", "stacked/0", "stacked/0", "named/0", "not ready: late", "after/0", "title", "pressed 3", "row/0", "",
   ].join("\n"));
+  // So does an async one, whose call then runs in a task around the function's
+  // own: the result moves out once, and cancelling the call unwinds it.
   const asyncWideningRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-function-widening/main.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
@@ -7192,7 +7203,7 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // internal compiler error), and a captured `in` parameter was read as
       // the reference though the helper holds its address. Stage 0 emits C
       // that clang refuses. The last line captures `this` in pool callbacks.
-      ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n6 c!\n"],
+      ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n6 c! 13\n"],
       // objc.pool with no Objective-C header: the std/objc import makes the
       // program Objective-C; native built it as C, where clang refused
       // @autoreleasepool.

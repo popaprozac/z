@@ -722,6 +722,8 @@ export struct LoweredStatement {
   cppPayload: boolean = false;
   // C emission of `for await` in a frame: the awaited step (index + 1).
   streamAwait: usize = 0;
+  // Where the source declares this local; 0 for one that lowering adds.
+  declarationOffset: usize = 0;
   // Declared ahead of this statement. They end with it, or with its block.
   querySlots: Array<LoweredQuerySlot> = Array<LoweredQuerySlot>();
   querySlotsEnd: boolean = false;
@@ -11612,6 +11614,13 @@ function resolvedCallReturnTypeName(
   ));
 }
 
+// Whether a read is of a finished closure's own local or parameter, which can
+// have the name of a variable that the closure around it captures.
+function readsClosureOwn(in expression: LoweredExpression): boolean {
+  return expression.kind == LoweredExpressionKind.localValue
+    && (expressionHasLabel(expression, "closure-local") || expressionHasLabel(expression, "closure-parameter"));
+}
+
 function rewriteClosureParameterValues(
   inout expressions: Array<LoweredExpression>,
   start: usize,
@@ -11623,6 +11632,7 @@ function rewriteClosureParameterValues(
       (expressions[index].kind == LoweredExpressionKind.localValue
         || expressions[index].kind == LoweredExpressionKind.receiverValue)
       && expressions[index].value == parameterName
+      && !readsClosureOwn(expressions[index])
     ) {
       expressions[index].kind = LoweredExpressionKind.parameterValue;
       // The helper holds it by address, even where it names an enclosing
@@ -11793,6 +11803,24 @@ function matchedValue(
     type.name, children, Array<String>());
 }
 
+// What the check found the closure at `offset` to capture, or the one whose
+// body `offset` is in. A closure inside it may have locals of the same names.
+function checkedCaptureNames(in evidence: ModuleSemanticEvidence, offset: usize): Array<String> throws String {
+  // An empty body has no place in it, and captures nothing.
+  if (offset == 0) return Array<String>();
+  let closure: usize = 0;
+  for (const entry of evidence.closureCaptures) {
+    if (entry.offset == offset) return copy entry.names;
+  }
+  for (const extent of evidence.closureScopes) {
+    if (closureScopeHolds(extent, offset) && extent.offset >= closure) closure = extent.offset;
+  }
+  for (const entry of evidence.closureCaptures) {
+    if (entry.offset == closure) return copy entry.names;
+  }
+  throw "native closure lowering lost its checked captures";
+}
+
 function collectMutexClosureCaptures(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -11800,12 +11828,11 @@ function collectMutexClosureCaptures(
   in ownerName: String,
   in expressions: Array<LoweredExpression>,
   start: usize,
-  in statements: Array<LoweredStatement>,
-  statementStart: usize,
   in parameterName: String,
   useOffset: usize,
   ownsCaptures: boolean
 ): Array<LoweredClosureCapture> throws String {
+  const captured = try checkedCaptureNames(evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -11813,6 +11840,7 @@ function collectMutexClosureCaptures(
       (expressions[index].kind != LoweredExpressionKind.localValue
         && expressions[index].kind != LoweredExpressionKind.receiverValue)
       || expressions[index].value == parameterName
+      || readsClosureOwn(expressions[index])
     ) {
       index = index + 1;
       continue;
@@ -11821,27 +11849,7 @@ function collectMutexClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    let declaredInside = false;
-    let scanStatement = statementStart;
-    while (scanStatement < statements.length) {
-      // A local or a for...of binding of the closure's own.
-      if (
-        (statements[scanStatement].kind == LoweredStatementKind.localStatement
-          || statements[scanStatement].kind == LoweredStatementKind.forStatement)
-        && statements[scanStatement].name == captureName
-      ) declaredInside = true;
-      if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
-        for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
-        }
-      }
-      scanStatement = scanStatement + 1;
-    }
-    if (declaredInside) {
-      index = index + 1;
-      continue;
-    }
-    let exists = false;
+    let exists = !containsString(captured, captureName);
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -11900,11 +11908,13 @@ function collectObjCPoolClosureCaptures(
   statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
+  const captured = try checkedCaptureNames(evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
-    if (expressions[index].kind != LoweredExpressionKind.localValue
-      && expressions[index].kind != LoweredExpressionKind.receiverValue) {
+    if ((expressions[index].kind != LoweredExpressionKind.localValue
+      && expressions[index].kind != LoweredExpressionKind.receiverValue)
+      || readsClosureOwn(expressions[index])) {
       index = index + 1;
       continue;
     }
@@ -11926,23 +11936,7 @@ function collectObjCPoolClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    // A local, for...of, or match binding of the pool body's own.
-    let declaredInside = false;
-    let scanStatement = statementStart;
-    while (scanStatement < statements.length) {
-      if (
-        (statements[scanStatement].kind == LoweredStatementKind.localStatement
-          || statements[scanStatement].kind == LoweredStatementKind.forStatement)
-        && statements[scanStatement].name == captureName
-      ) declaredInside = true;
-      if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
-        for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
-        }
-      }
-      scanStatement = scanStatement + 1;
-    }
-    let exists = declaredInside;
+    let exists = !containsString(captured, captureName);
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -12000,7 +11994,7 @@ function collectObjCPoolClosureCaptures(
       mutableBinding = capturedBindingIsMutable(program, evidence, ownerName, captureName, useOffset);
       let prior: usize = 0;
       while (prior < statementStart) {
-        if (statements[prior].kind == LoweredStatementKind.localStatement && statements[prior].name == captureName) {
+        if (declaresVisibleLocal(evidence, statements[prior], captureName, useOffset)) {
           mutableBinding = statements[prior].mutableBinding;
         }
         prior = prior + 1;
@@ -12028,11 +12022,13 @@ function collectThreadClosureCaptures(
   statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
+  const captured = try checkedCaptureNames(evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
-    if (expressions[index].kind != LoweredExpressionKind.localValue
-      && expressions[index].kind != LoweredExpressionKind.receiverValue) {
+    if ((expressions[index].kind != LoweredExpressionKind.localValue
+      && expressions[index].kind != LoweredExpressionKind.receiverValue)
+      || readsClosureOwn(expressions[index])) {
       index = index + 1;
       continue;
     }
@@ -12055,27 +12051,7 @@ function collectThreadClosureCaptures(
       0,
       expressions[index].value.byteLength
     );
-    let declaredInside = false;
-    let scanStatement = statementStart;
-    while (scanStatement < statements.length) {
-      // A local or a for...of binding of the closure's own.
-      if (
-        (statements[scanStatement].kind == LoweredStatementKind.localStatement
-          || statements[scanStatement].kind == LoweredStatementKind.forStatement)
-        && statements[scanStatement].name == captureName
-      ) declaredInside = true;
-      if (statements[scanStatement].kind == LoweredStatementKind.matchArmStatement) {
-        for (const binding of statements[scanStatement].labels) {
-          if (binding == captureName || forFieldBindingName(binding) == captureName) declaredInside = true;
-        }
-      }
-      scanStatement = scanStatement + 1;
-    }
-    if (declaredInside) {
-      index = index + 1;
-      continue;
-    }
-    let exists = false;
+    let exists = !containsString(captured, captureName);
     for (const capture of captures) {
       if (capture.name == captureName) exists = true;
     }
@@ -12086,10 +12062,7 @@ function collectThreadClosureCaptures(
     let resolvedType = Option<LoweredType>.none;
     let priorStatement: usize = 0;
     while (priorStatement < statementStart) {
-      if (
-        statements[priorStatement].kind == LoweredStatementKind.localStatement
-        && statements[priorStatement].name == captureName
-      ) {
+      if (declaresVisibleLocal(evidence, statements[priorStatement], captureName, useOffset)) {
         match (in statements[priorStatement].type) {
           some(type) => resolvedType = Option.some(LoweredType({
             kind: type.kind,
@@ -12287,6 +12260,10 @@ function collectCallableStatementUses(
       // Local statements can own lowering-generated continuation statements.
       try collectCallableStatementUses(expressions, statements,
         statement.children, inout locals, inout uses, ownLocals);
+    } else if (loweredStatementHasLabel(statement, "destructure-normalized")) {
+      // It groups locals of the statements around it.
+      try collectCallableStatementUses(expressions, statements,
+        statement.children, inout locals, inout uses, ownLocals);
     } else {
       let nestedLocals = copy locals;
       if (statement.kind == LoweredStatementKind.forStatement) {
@@ -12431,10 +12408,7 @@ function resolveCallableCaptures(
       priorStatement = hint.scopeStatementStart;
     }
     while (priorStatement < statementStart) {
-      if (
-        statements[priorStatement].kind == LoweredStatementKind.localStatement
-        && statements[priorStatement].name == captureName
-      ) {
+      if (declaresVisibleLocal(evidence, statements[priorStatement], captureName, useOffset)) {
         mutableBinding = statements[priorStatement].mutableBinding;
         match (in statements[priorStatement].type) {
           some(type) => resolvedType = Option.some(LoweredType({
@@ -12790,6 +12764,19 @@ function closureHidesBinding(in evidence: ModuleSemanticEvidence, bindingOffset:
     if (closureScopeHolds(extent, bindingOffset) && !closureScopeHolds(extent, useOffset)) return true;
   }
   return false;
+}
+
+// Whether a lowered statement is a local `name` in scope at `useOffset`: another
+// closure's local of the same name is lowered before it too.
+function declaresVisibleLocal(
+  in evidence: ModuleSemanticEvidence,
+  in statement: LoweredStatement,
+  in name: String,
+  useOffset: usize
+): boolean {
+  return statement.kind == LoweredStatementKind.localStatement
+    && statement.name == name
+    && !closureHidesBinding(evidence, statement.declarationOffset, useOffset);
 }
 
 // Whether a closure around `useOffset` holds the binding at `bindingOffset`.
@@ -19116,7 +19103,6 @@ function lowerExpressionNode(
                   Array<String>("success")
                 );
               }
-              const noStatements = Array<LoweredStatement>();
               captures = try collectMutexClosureCaptures(
                 program,
                 importedTypes,
@@ -19124,8 +19110,6 @@ function lowerExpressionNode(
                 "",
                 output,
                 bodyStart,
-                in noStatements,
-                0,
                 parameterName,
                 tree.nodes[closureInput].offset,
                 ownsCaptures
@@ -26989,6 +26973,7 @@ function testExpressionTypeName(
 
 function threadCaptureBindingOffset(
   in program: Program,
+  in evidence: ModuleSemanticEvidence,
   in arena: StatementArena,
   in ownerName: String,
   in name: String,
@@ -27003,6 +26988,7 @@ function threadCaptureBindingOffset(
       && statement.name == name
       && statement.nameOffset < useOffset
       && statement.nameOffset >= resolvedOffset
+      && !closureHidesBinding(evidence, statement.nameOffset, useOffset)
     ) resolvedOffset = statement.nameOffset;
     if (statement.kind != StatementKind.destructureStatement) continue;
     for (const binding of statement.objectBindings) {
@@ -27010,6 +26996,7 @@ function threadCaptureBindingOffset(
         binding.bindingName == name
         && binding.bindingOffset < useOffset
         && binding.bindingOffset >= resolvedOffset
+        && !closureHidesBinding(evidence, binding.bindingOffset, useOffset)
       ) resolvedOffset = binding.bindingOffset;
     }
   }
@@ -27071,6 +27058,7 @@ function bindThreadMainTask(
 
 function resolveThreadCaptureBindingOffsets(
   in program: Program,
+  in evidence: ModuleSemanticEvidence,
   in arena: StatementArena,
   in ownerName: String,
   useOffset: usize,
@@ -27090,6 +27078,7 @@ function resolveThreadCaptureBindingOffsets(
     );
     const bindingOffset = try threadCaptureBindingOffset(
       program,
+      evidence,
       arena,
       ownerName,
       name,
@@ -29144,6 +29133,7 @@ function completeNativeClosureBlocks(
       }
       try resolveThreadCaptureBindingOffsets(
       program,
+      evidence,
       arena,
       ownerName,
       closureUseOffset,
@@ -29158,7 +29148,7 @@ function completeNativeClosureBlocks(
       && programLiftsWorker(program, arena, expressions[expressionIndex].statements)
     ) {
       try attachLiftedWorker(program, importedTypes, evidence, arena, ownerName, expressionIndex, inout expressions);
-      try resolveThreadCaptureBindingOffsets(program, arena, ownerName, closureUseOffset, expressionIndex, inout expressions);
+      try resolveThreadCaptureBindingOffsets(program, evidence, arena, ownerName, closureUseOffset, expressionIndex, inout expressions);
       expressionIndex = expressionIndex + 1;
       continue;
     }
@@ -29433,6 +29423,7 @@ function completeNativeClosureBlocks(
       }
       try resolveThreadCaptureBindingOffsets(
         program,
+        evidence,
         arena,
         ownerName,
         closureUseOffset,
@@ -29685,8 +29676,6 @@ function completeNativeClosureBlocks(
       ownerName,
       expressions,
       bodyExpressionStart,
-      statements,
-      bodyStatementStart,
       parameterName,
       useOffset,
       expressions[expressionIndex].labels[6] == "move"
@@ -33964,6 +33953,7 @@ function lowerStatementCore(
                   labels: move bindingLabels,
                   matchConsumesSubject: false,
                   matchBindingNeedsCleanup: false,
+                  declarationOffset: arena.nodes[index].offset,
                 }));
                 flattened.push(local);
                 continue;
@@ -34012,6 +34002,7 @@ function lowerStatementCore(
                 labels: move bindingLabels,
                 matchConsumesSubject: false,
                 matchBindingNeedsCleanup: false,
+                declarationOffset: arena.nodes[index].offset,
               }));
               flattened.push(local);
               elementIndex = elementIndex + 1;
@@ -34201,6 +34192,7 @@ function lowerStatementCore(
             labels: move bindingLabels,
             matchConsumesSubject: false,
             matchBindingNeedsCleanup: false,
+            declarationOffset: arena.nodes[index].offset,
           }));
           flattened.push(local);
           if (bindingNeedsCleanup) {
@@ -34964,6 +34956,7 @@ function lowerStatementCore(
                 labels: Array<String>(),
                 matchConsumesSubject: false,
                 matchBindingNeedsCleanup: false,
+                declarationOffset: arena.nodes[index].offset,
               }));
               return localIndex;
             }
@@ -35037,6 +35030,7 @@ function lowerStatementCore(
                 labels: Array<String>(),
                 matchConsumesSubject: false,
                 matchBindingNeedsCleanup: false,
+                declarationOffset: arena.nodes[index].offset,
               }));
               return localIndex;
             }
@@ -35972,6 +35966,7 @@ function lowerStatementCore(
     labels,
     matchConsumesSubject: false,
     matchBindingNeedsCleanup: false,
+    declarationOffset: arena.nodes[index].offset,
   }));
   if (kind == LoweredStatementKind.whileStatement || kind == LoweredStatementKind.forStatement) {
     const body = statements[outputIndex].children[0];
