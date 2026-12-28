@@ -27514,7 +27514,9 @@ function appendMutexWithLockHelpers(
           const nativeCaptureType = try cType(captureType);
           output.append(", ");
           output.append(nativeCaptureType);
-          output.append(ownedCaptures ? " *" : " const *");
+          const writable = ownedCaptures
+            || labelsContain(expression.placedMutableCaptures, expression.labels[captureLabel]);
+          output.append(writable ? " *" : " const *");
           appendCBindingName(
             inout output,
             expression.labels[captureLabel]
@@ -27525,7 +27527,9 @@ function appendMutexWithLockHelpers(
           }
           captureLabel = captureLabel + 2;
         }
-        output.append(") {\n");
+        output.append(") {\n  (void)");
+        appendCBindingName(inout output, expression.labels[0]);
+        output.append(";\n");
         captureLabel = 7;
         while (captureLabel + 1 < expression.labels.length) {
           const captureType = try loweredTypeForIdentity(program, expression.labels[captureLabel + 1]);
@@ -27538,9 +27542,7 @@ function appendMutexWithLockHelpers(
         for (const root of expression.statements) {
           try appendStatement(inout output, declaration, root, 1);
         }
-        if (resultType.kind != LoweredTypeKind.voidType) {
-          output.append("  abort();\n");
-        }
+        appendCallbackBodyEnd(inout output, resultType, expression.labels[4], 1);
         output.append("}\n\n");
       }
       output.append("static __attribute__((unused)) ");
@@ -27567,7 +27569,8 @@ function appendMutexWithLockHelpers(
           const captureIndex = (captureLabel - 7) / 2;
           output.append(` _z_stage1_owned_${captureIndex}`);
         } else {
-          output.append(" const *");
+          const writable = labelsContain(expression.placedMutableCaptures, expression.labels[captureLabel]);
+          output.append(writable ? " *" : " const *");
           appendCBindingName(inout output, expression.labels[captureLabel]);
         }
         captureLabel = captureLabel + 2;
@@ -27766,6 +27769,19 @@ function appendObjCAutoreleasePoolPrototypes(inout output: TextBuffer, in progra
   }
 }
 
+// A body that can throw and has no result succeeds by reaching its end.
+function appendCallbackBodyEnd(
+  inout output: TextBuffer,
+  in resultType: LoweredType,
+  in returnType: String,
+  depth: usize
+): void {
+  if (resultType.kind == LoweredTypeKind.voidType) return;
+  appendIndent(inout output, depth);
+  if (returnType == "void") output.append(`return (Z_${resultType.name}){ .tag = Z_${resultType.name}Tag_success };\n`);
+  else output.append("abort();\n");
+}
+
 function appendObjCAutoreleasePoolHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -27810,9 +27826,7 @@ function appendObjCAutoreleasePoolHelpers(
       for (const root of expression.statements) {
         try appendStatement(inout output, declaration, root, 2);
       }
-      if (resultType.kind != LoweredTypeKind.voidType) {
-        output.append("    abort();\n");
-      }
+      appendCallbackBodyEnd(inout output, resultType, expression.labels[1], 2);
       output.append("  }\n}\n\n");
       expressionIndex = expressionIndex + 1;
     }

@@ -128,6 +128,8 @@ export struct ModuleMatchSubjectType {
 export struct ModuleClosureCaptures {
   offset: usize;
   names: Array<String>;
+  // Those that can be assigned: `let` bindings and `inout` parameters.
+  assignable: Array<String> = Array<String>();
 }
 
 // A checked closure: where it starts and its body ends, and its parameters'

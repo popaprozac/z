@@ -7268,6 +7268,14 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // the reference though the helper holds its address. Stage 0 emits C
       // that clang refuses. The last line captures `this` in pool callbacks.
       ["tests/fixtures/native-objc-lock-and-pool-captures.zs", "7 -1 6 5\n13 22 4\n6 c! 13\n"],
+      // An objc.pool body releases the old values of captured variables it
+      // assigns, and its own locals at its end. Neither happened, and moving
+      // such a local under a condition gave broken C.
+      ["tests/fixtures/native-objc-pool-releases.zs", [
+        "released 1", "released 2", "3 a1b", "released 3", "end 10", "released 10", "released 10",
+        "took 20", "released 20", "took text 20", "moved", "moved", "released 20",
+        "checked 1 30", "released 30", "fine", "released 30", "bad 2", "",
+      ].join("\n")],
       // objc.pool with no Objective-C header: the std/objc import makes the
       // program Objective-C; native built it as C, where clang refused
       // @autoreleasepool.
@@ -7337,6 +7345,17 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "before item 1", "before item 2", "before item 3", "before item 8", "after 1 item 7", "kept item 2 2",
         "with 2", "apart 4 4", "own 15", "square 3", "side -9", "again 4", "round 9", "inner 0 item 1",
         "basket 1 2 1", "emptied 0", "",
+      ].join("\n")],
+      // A captured variable given another value inside withLock, which gave
+      // broken C, and inside thread.spawn, which never released the old one.
+      // No closure released the old value of its own `inout` parameter, and a
+      // throwing withLock body without a result aborted when it succeeded.
+      ["tests/fixtures/native-captured-assignment.zs", [
+        "released 1", "locked 5 5 6 a0b 4", "pushed 5 6", "released 6",
+        "released 20", "released 21", "through 22", "released 22",
+        "released 32", "owned 4 30", "released 30",
+        "released 40", "released 50", "parameters 51", "released 51", "released 41",
+        "unlocked", "unused", "fine", "bad 2", "worker 106", "",
       ].join("\n")],
       // A subclass of a class that observes itself in its initializer: the
       // observation swaps in a runtime subclass of the Z class, which the
