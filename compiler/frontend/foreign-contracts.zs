@@ -3491,13 +3491,38 @@ function unqualifiedObjCNativeType(in nativeType: String): String {
   return output.finish();
 }
 
+// `NSArray *` for `NSArray<NSString *> *`: what a collection holds is erased,
+// as at run time and as a method's types are.
+function withoutTypeArguments(in nativeType: String): String {
+  let output = TextBuffer();
+  let depth: usize = 0;
+  let kept: usize = 0;
+  let index: usize = 0;
+  while (index < nativeType.byteLength) {
+    const byte = nativeType.byteAt(index);
+    if (byte == 60) {
+      if (depth == 0) output.append(nativeType.copyBytes(kept, index));
+      depth = depth + 1;
+    } else if (byte == 62 && depth > 0) {
+      depth = depth - 1;
+      kept = index + 1;
+    }
+    index = index + 1;
+  }
+  if (depth == 0) output.append(nativeType.copyBytes(kept, nativeType.byteLength));
+  return output.finish();
+}
+
 function foreignObjCValueTypeName(
   in declarations: RawForeignModuleDeclarations,
-  in nativeType: String
+  in spelling: String
 ): Option<String> {
+  const nativeType = withoutTypeArguments(spelling);
   const compact = unqualifiedObjCNativeType(nativeType);
   const nullable = stringContainsBytes(nativeType, "_Nullable") || stringContainsBytes(nativeType, "_Null_unspecified");
   if (compact == "id") {
+    // `id<Protocol>` asks for more than any object.
+    if (nativeType.byteLength != spelling.byteLength) return Option<String>.none;
     if (nullable) return Option.some(`${nativeObjCObjectTypeName} | null`);
     return Option.some(copy nativeObjCObjectTypeName);
   }
