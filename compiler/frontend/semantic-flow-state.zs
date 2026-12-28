@@ -145,6 +145,16 @@ export struct NativeClosureEffect {
   path: String;
 }
 
+// A change of `path`, whose variable is at `variable` in the bindings, written
+// at `offset` in the source.
+export struct NativeVariableChange {
+  variable: usize;
+  path: String;
+  offset: usize;
+  line: usize;
+  column: usize;
+}
+
 // What the closure at `offset` in the source does.
 export struct NativeClosureEffects {
   offset: usize;

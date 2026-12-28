@@ -3,6 +3,7 @@ import {
   NativeClosureEffect,
   NativeClosureEffects,
   NativeValueBinding,
+  NativeVariableChange,
   addValueBinding,
   endBindingNarrowingAt,
   liveViewBindingForStoragePath,
@@ -64,11 +65,31 @@ function recordClosureEffect(
   evidence.closureEffectLog.push(NativeClosureEffect({ kind, variable, path: copy path }));
 }
 
-// The code being checked changes `path`, or gives its variable `root` another
-// value.
+function logVariableChange(
+  in tree: ExpressionTree,
+  index: usize,
+  variable: usize,
+  in path: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  evidence.variableChanges.push(NativeVariableChange({
+    variable,
+    path: copy path,
+    offset: tree.nodes[index].offset,
+    line: tree.nodes[index].line,
+    column: tree.nodes[index].column,
+  }));
+}
+
+// The code at `index` changes `path`, or gives its variable `root` another
+// value. `place` is the same change without the caution `path` has about what
+// a class object's method can reach.
 export function recordVariableChange(
+  in tree: ExpressionTree,
+  index: usize,
   in root: String,
   in path: String,
+  in place: String,
   replaces: boolean,
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
@@ -78,6 +99,7 @@ export function recordVariableChange(
   const kind = replaces ? ClosureEffectKind.replaces : ClosureEffectKind.changes;
   recordClosureEffect(bindings, kind, variable, path, inout evidence);
   markClosureCaptureMutation(inout bindings, variable);
+  logVariableChange(tree, index, variable, place, inout evidence);
 }
 
 // Marks what a loop or a match reads where it is, for as long as it runs.
@@ -104,13 +126,15 @@ function hasClosureEffect(in effects: Array<NativeClosureEffect>, in wanted: Nat
   return false;
 }
 
-// Ends the closure at `offset`, whose effects are those logged from `start`.
+// Ends the closure at `offset`, whose effects are those logged from `start`
+// and whose changes are those logged from `firstChange`.
 // `outer` is where the closure is written: a closure there has the same
 // effects, unless this one has a name to call it by. A `move` closure changes
 // only its own copies.
 export function finishClosureEffects(
   offset: usize,
   start: usize,
+  firstChange: usize,
   moves: boolean,
   in outer: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
@@ -127,7 +151,11 @@ export function finishClosureEffects(
   while (evidence.closureEffectLog.length > start) {
     const ended = evidence.closureEffectLog.pop();
   }
-  if (!closureIsNamed(outer, offset)) {
+  const named = closureIsNamed(outer, offset);
+  while ((moves || named) && evidence.variableChanges.length > firstChange) {
+    const elsewhere = evidence.variableChanges.pop();
+  }
+  if (!named) {
     for (const effect of effects) {
       recordClosureEffect(outer, effect.kind, effect.variable, effect.path, inout evidence);
     }
@@ -305,6 +333,7 @@ function applyNamedClosure(
     recordClosureEffect(bindings, effect.kind, effect.variable, effect.path, inout evidence);
     if (effect.kind == ClosureEffectKind.uses) continue;
     markClosureCaptureMutation(inout bindings, effect.variable);
+    logVariableChange(tree, index, effect.variable, effect.path, inout evidence);
     const root = copy bindings[effect.variable].name;
     const reader = variableReader(bindings, effect.variable);
     if (reader.byteLength > 0) throw closureEffectError(module, tree, index,

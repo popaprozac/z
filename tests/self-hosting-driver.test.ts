@@ -4709,6 +4709,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released 10", "drained 10 0", "moved 12 12", "looped 39 39", "released 13", "released 12", "released 14",
     "waited 28", "empty -1 -1", "worker 11", "",
   ].join("\n"));
+  // What a call copied first, or doesn't use, may change in a later argument.
+  const argumentChanges = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-argument-changes.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(argumentChanges.status, 0, argumentChanges.stderr);
+  assert.equal(argumentChanges.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "1 2", "2 3 4", "4 5", "added in order", "name 1, name 7", "name 5, name 7", "2 names", "name 1, name 2",
+    "sent 1, sent 3", "the old channel", "name 9, name 4", "",
+  ].join("\n"));
   // Giving a captured variable another value releases the old one.
   const capturedReplacement = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-replacement.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -5317,6 +5326,62 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     });
     expect(refused.status, body).toBe(1);
     expect(refused.stderr, body).toContain(message);
+  }
+  // What a call, an operator, or a template was lent stays as it is until all of
+  // it is done: most of these read freed memory.
+  const argumentRefusal = resolve(directory, "argument-changes.zs");
+  const changedItems = 'cannot change "items" here: this call is still using "items[0]"';
+  for (const [body, message] of [
+    ["same(items[0], put(inout items));", changedItems],
+    ["same(items[0], grow(inout items));", changedItems],
+    ["same(items[0], other == name ? put(inout items) : copy other);", changedItems],
+    ["same(items[0], text(put(inout items).byteLength));", changedItems],
+    ["const reset = (): String => { items = Array<String>(); return text(2); }; same(items[0], reset());", changedItems],
+    ["if (items[0].startsWith(put(inout items))) return 1;", changedItems],
+    ["same(box.items[0], box.clear());", 'cannot change "box" here: this call is still using "box.items[0]"'],
+    ["same(shelf.box.items[0], shelf.box.clear());",
+      'cannot change "shelf.box" here: this call is still using "shelf.box.items[0]"'],
+    ["console.log(items[0], put(inout items));", changedItems],
+    ["size = count(items, put(inout items));", 'cannot change "items" here: this call is still using "items"'],
+    ["if (items[0] == put(inout items)) return 1;", 'cannot change "items" here: this expression is still using "items[0]"'],
+    ["console.log(`${items[0]} ${put(inout items)}`);", 'cannot change "items" here: this expression is still using "items[0]"'],
+    ["same(items[0], eat(move items));", 'cannot move "items" here: this call is still using "items[0]"'],
+    ["if (items[0] == eat(move items)) return 1;", 'cannot move "items" here: this expression is still using "items[0]"'],
+    ["same(name, eatName(move name));", 'cannot move "name" here: this call is still using "name"'],
+    ["same(name, rename(inout name));", 'cannot change "name" here: this call is still using "name"'],
+    ["console.log(`${name} ${rename(inout name)}`);", 'cannot change "name" here: this expression is still using "name"'],
+    ["items.push(put(inout items));", 'cannot change "items" here: this call is still using "items"'],
+    // A number lent with `in` isn't a copy.
+    ["within(size, bump(inout size));", 'cannot change "size" here: this call is still using "size"'],
+  ] as const) {
+    writeFileSync(argumentRefusal, [
+      'import console from "std/console";',
+      "class Box { items: Array<String>; function clear(inout this): String { this.items = Array<String>(); return text(3); } }",
+      "class Shelf { box: Box; }",
+      "function text(n: usize): String { return `a piece of text ${n}`; }",
+      "function put(inout items: Array<String>): String { items = Array<String>(); return text(7); }",
+      "function grow(inout items: Array<String>): String { items.push(text(3)); return text(5); }",
+      "function eat(items: Array<String>): String { return text(items.length); }",
+      "function eatName(name: String): String { return text(name.byteLength); }",
+      "function rename(inout name: String): String { name = text(8); return text(9); }",
+      "function same(in left: String, right: String): void { console.log(`${left} ${right}`); }",
+      "function count(items: Slice<String>, other: String): usize { return items.length + other.byteLength; }",
+      "function bump(inout n: usize): usize { n = n + 1; return n; }",
+      "function within(in left: usize, right: usize): void {}",
+      "function main(): i32 {",
+      "  let items = Array<String>(text(1)); let name = text(2); const other = text(6); let size: usize = 0;",
+      "  let box = new Box({ items: Array<String>(text(1)) }); let shelf = new Shelf({ box });",
+      `  ${body}`,
+      "  return size == 0 ? 0 : 1;",
+      "}",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", argumentRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, body).toBe(1);
+    expect(refused.stderr, body).toContain(message);
+    expect(refused.stderr, body).toContain("in its own statement first");
   }
   // What the bound does not give. A main-thread type is refused at the call
   // that chose it, with a note at the conversion.
