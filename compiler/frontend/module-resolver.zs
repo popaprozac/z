@@ -15178,6 +15178,22 @@ function inferExpressionNodeKind(
         }
         match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
           some(signature) => {
+            const isEnum = constructionKind == ModuleSymbolKind.enumSymbol;
+            if ((isEnum || constructionKind == ModuleSymbolKind.traitSymbol) && signature.foreignKind.byteLength == 0) {
+              const calledName = sourceTypeDisplayName(modules, moduleIndex, constructionType);
+              let calledAdvice = `${calledName} is a trait and cannot be called; construct a type that implements it`;
+              if (isEnum) calledAdvice = `${calledName} is an enum and cannot be called; name one of its cases`;
+              if (isEnum && signature.variants.length > 0) {
+                calledAdvice = `${calledAdvice}, such as ${calledName}.${signature.variants[0].name}`;
+              }
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                calledAdvice,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
+            }
             if (signature.foreignKind == "viewRecord") {
               throw resolutionError(
                 ModuleResolveErrorKind.typeMismatch,

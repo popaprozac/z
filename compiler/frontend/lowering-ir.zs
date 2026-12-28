@@ -23515,15 +23515,31 @@ function throwingWideningSource(
   in expectedTypeName: String
 ): Option<ModuleFunctionSignature> {
   const expectedCallable = moduleCallableAliasTarget(program, importedTypes, expectedTypeName);
-  const expected = match (nativeFunctionSignature(expectedCallable)) {
-    some(signature) => signature;
-    none => return Option<ModuleFunctionSignature>.none;
-  };
-  if (expected.errorType.byteLength == 0) return Option<ModuleFunctionSignature>.none;
+  // A field of a struct in another file comes with its encoded type, not its
+  // spelling.
+  let encoded = false;
+  let expectedAsynchronous = false;
+  match (nativeFunctionSignature(expectedCallable)) {
+    some(expected) => {
+      if (expected.errorType.byteLength == 0) return Option<ModuleFunctionSignature>.none;
+      expectedAsynchronous = expected.asynchronous;
+    }
+    none => {
+      if (!stringStartsWith(expectedCallable, "Function_")) return Option<ModuleFunctionSignature>.none;
+      encoded = true;
+    }
+  }
+  // `copy work` has the type of `work`.
+  let typed = index;
+  if (
+    tree.nodes[index].kind == ExpressionKind.unaryExpression
+    && tree.nodes[index].value == "copy"
+    && tree.nodes[index].children.length == 1
+  ) typed = tree.nodes[index].children[0];
   // A call shares its callee's offset; its own result type is the call's.
-  const evidenceName = tree.nodes[index].kind == ExpressionKind.callExpression
-    ? resolvedCallReturnTypeName(evidence, tree, index)
-    : loweringExpressionTypeName(program, evidence, tree, index);
+  const evidenceName = tree.nodes[typed].kind == ExpressionKind.callExpression
+    ? resolvedCallReturnTypeName(evidence, tree, typed)
+    : loweringExpressionTypeName(program, evidence, tree, typed);
   let actualName = match (evidenceName) {
     some(name) => name;
     none => return Option<ModuleFunctionSignature>.none;
@@ -23537,9 +23553,22 @@ function throwingWideningSource(
     some(signature) => signature;
     none => return Option<ModuleFunctionSignature>.none;
   };
-  if (actual.errorType.byteLength > 0 || actual.asynchronous != expected.asynchronous) {
+  if (actual.errorType.byteLength > 0) return Option<ModuleFunctionSignature>.none;
+  if (encoded) {
+    // The encoding ends with the error, so the same function type that cannot
+    // fail is the start of the one that may.
+    match (attempt moduleFunctionTypeIdentity(program, importedTypes, actual)) {
+      success(identity) => {
+        if (
+          identity.byteLength < expectedCallable.byteLength
+          && stringStartsWith(expectedCallable, identity)
+        ) return Option.some(actual);
+      }
+      failure(_) => {}
+    }
     return Option<ModuleFunctionSignature>.none;
   }
+  if (actual.asynchronous != expectedAsynchronous) return Option<ModuleFunctionSignature>.none;
   return Option.some(actual);
 }
 
