@@ -39457,6 +39457,11 @@ function collectIntrinsicTypeName(
   }
 }
 
+// Text a program writes is never a type, however it reads.
+function isLiteralText(kind: ExpressionKind): boolean {
+  return kind == ExpressionKind.stringExpression || kind == ExpressionKind.templateTextExpression;
+}
+
 function collectArenaIntrinsicEnums(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -39490,6 +39495,7 @@ function collectArenaIntrinsicEnums(
         match (in expression.tree) {
           some(tree) => {
             for (const node of tree.nodes) {
+              if (isLiteralText(node.kind)) continue;
               try collectIntrinsicTypeName(
                 program,
                 importedTypes,
@@ -39534,6 +39540,7 @@ function collectArenaIntrinsicEnums(
         match (in expression.tree) {
           some(tree) => {
             for (const node of tree.nodes) {
+              if (isLiteralText(node.kind)) continue;
               try collectIntrinsicTypeName(
                 program,
                 importedTypes,
