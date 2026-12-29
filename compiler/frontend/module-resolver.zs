@@ -15648,6 +15648,14 @@ function inferExpressionNodeKind(
               if (shape.fields.length == 0) {
                 return constructionType.copyBytes(0, constructionType.byteLength);
               }
+              const built = sourceTypeDisplayName(modules, moduleIndex, constructionType);
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                `missing field "${shape.fields[0]}" when constructing ${built}`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
             }
             none => {}
           }
