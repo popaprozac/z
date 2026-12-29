@@ -52,6 +52,7 @@ import {
 } from "./parser.zs";
 import {
   ParsedModule,
+  constantIsLiteral,
   moduleSymbolIndex,
 } from "./module-symbols.zs";
 import {
@@ -468,7 +469,7 @@ export enum LoweredExpressionKind {
   stringIsEmpty,
   stringByteAt,
   stringCopyBytes,
-  stringAffix,
+  stringSearch,
   templateValue,
   arrayEmpty,
   arrayValue,
@@ -20326,15 +20327,11 @@ function lowerExpressionNode(
           );
         }
       }
-      // `text.startsWith(prefix)` and `text.endsWith(suffix)` compare bytes.
-      // Only on a String: a struct may have a method of either name.
-      if (
-        tree.nodes[index].children.length == 2
-        && (
-          tree.nodes[calleeInput].value == "startsWith"
-          || tree.nodes[calleeInput].value == "endsWith"
-        )
-      ) {
+      // `text.startsWith(prefix)`, `text.split(separator)` and the others that
+      // look for one text's bytes in another. Only on a String: a struct may
+      // have a method of the same name.
+      const textSearch = stringSearchHelper(tree.nodes[calleeInput].value);
+      if (tree.nodes[index].children.length == 2 && textSearch.byteLength > 0) {
         const affixInput = tree.nodes[index].children[1];
         const textTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
           some(name) => name;
@@ -20361,11 +20358,10 @@ function lowerExpressionNode(
           // A String a call or a template made is held for the statement.
           if (!textView) text = lendTestText(tree, receiverInput, "String", text, inout output);
           if (!affixView) affix = lendTestText(tree, affixInput, "String", affix, inout output);
-          const comparison = tree.nodes[calleeInput].value == "startsWith" ? "starts_with" : "ends_with";
           return pushExpression(
             inout output,
-            LoweredExpressionKind.stringAffix,
-            comparison,
+            LoweredExpressionKind.stringSearch,
+            textSearch,
             Array<usize>(text, affix),
             Array<String>(textView ? "view" : "value", affixView ? "view" : "value")
           );
@@ -22445,6 +22441,7 @@ function lowerExpressionNode(
           || target == "fs.realPath"
           || target == "process.args"
           || target == "process.executablePath"
+          || target == "process.environment"
           || target == "process.run"
           || target == "thread.drainMain"
           || target == "thread.mainWakeDescriptor"
@@ -27617,6 +27614,18 @@ function ownConditionalTextArms(
     }
     branch = branch + 1;
   }
+}
+
+// The runtime helper behind each method that looks for one text in another,
+// or "" for any other name.
+function stringSearchHelper(in methodName: String): String {
+  if (methodName == "startsWith") return "starts_with";
+  if (methodName == "endsWith") return "ends_with";
+  if (methodName == "contains") return "contains";
+  if (methodName == "byteIndexOf") return "byte_index_of";
+  if (methodName == "lastByteIndexOf") return "last_byte_index_of";
+  if (methodName == "split") return "split";
+  return "";
 }
 
 // A String a call, a template, or a conditional of them made for an
@@ -39234,7 +39243,7 @@ function appendParameterDefaultHelpers(
       some(_) => {
         const target = parameterDefaultHelperName(moduleIndex, ownerName, declaration.name, parameterIndex);
         let helper = try lowerDefaultValueHelper(program, importedTypes, evidence, sourcePath, target,
-          parameter.defaultValue, parameter.type, parameter.name);
+          parameter.defaultValue, parameter.type.name, parameter.name);
         rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout helper);
         functions.push(move helper);
       }
@@ -39253,7 +39262,7 @@ function lowerGenericFieldDefault(
   in field: FieldDeclaration
 ): LoweredFunction throws String {
   return try lowerDefaultValueHelper(program, importedTypes, evidence, sourcePath, targetName,
-    field.defaultValue, field.type, field.name);
+    field.defaultValue, field.type.name, field.name);
 }
 
 // The hidden function that evaluates a field's or a parameter's default: no
@@ -39265,7 +39274,7 @@ function lowerDefaultValueHelper(
   in sourcePath: String,
   in targetName: String,
   in defaultValue: Option<ExpressionSyntax>,
-  in type: TypeReference,
+  in typeName: String,
   in name: String
 ): LoweredFunction throws String {
   match (in defaultValue) {
@@ -39279,7 +39288,7 @@ function lowerDefaultValueHelper(
           evidence,
           tree,
           root,
-          type.name,
+          typeName,
           inout expressions
         );
         value = wrapImplicitOwnedTransfer(
@@ -39288,10 +39297,10 @@ function lowerDefaultValueHelper(
           value,
           inout expressions
         );
-        const returnType = try lowerModuleType(
+        const returnType = try lowerModuleTypeName(
           program,
           importedTypes,
-          type
+          typeName
         );
         return LoweredFunction({
           name: targetName.copyBytes(0, targetName.byteLength),
@@ -39321,6 +39330,128 @@ function lowerDefaultValueHelper(
       none => throw `native generic default helper could not project ${name}`;
     }
     none => throw `native generic default helper lost ${name}`;
+  }
+}
+
+// A constant's data is lowered as the result of a hidden function, as a default
+// is. storeConstantData takes it from there. No name in a program has a space.
+export function constantDataName(in constantName: String): String {
+  return `${constantName} data`;
+}
+
+function lowerConstantData(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in sourcePath: String,
+  in name: String,
+  in declaration: ModuleConstantDeclaration
+): LoweredFunction throws String {
+  let typeName = "";
+  match (in declaration.typeAnnotation) {
+    some(type) => typeName = copy type.name;
+    none => match (in declaration.initializer.tree) {
+      some(tree) => match (resolvedExpressionTypeName(evidence, tree, tree.root)) {
+        some(inferred) => typeName = inferred;
+        none => {}
+      }
+      none => {}
+    }
+  }
+  const value = Option.some(copy declaration.initializer);
+  const hidden = constantDataName(name);
+  return try lowerDefaultValueHelper(program, importedTypes, evidence, sourcePath, hidden, value,
+    typeName, declaration.name);
+}
+
+function pushConstantLiteral(in constant: LoweredConstant, inout output: Array<LoweredExpression>): usize {
+  if (constant.type.kind == LoweredTypeKind.cstringType) {
+    const text = pushExpression(inout output, LoweredExpressionKind.stringValue, constant.value, Array<usize>(),
+      Array<String>());
+    return pushExpression(inout output, LoweredExpressionKind.cstringProjection, "", Array<usize>(text), Array<String>());
+  }
+  const typeName = loweredTypeIdentity(constant.type);
+  return pushExpression(inout output, constant.initializerKind, constant.value, Array<usize>(), Array<String>(copy typeName));
+}
+
+// Appends the data at `index` of `source` to `output`. C accepts no other
+// constant and no call in a constant's value, so both are written out.
+function pushConstantData(
+  in constants: Array<LoweredConstant>,
+  in functions: Array<LoweredFunction>,
+  source: usize,
+  index: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const kind = functions[source].expressions[index].kind;
+  const children = copy functions[source].expressions[index].children;
+  if (
+    children.length == 1
+    && (kind == LoweredExpressionKind.copyValue
+      || kind == LoweredExpressionKind.moveValue
+      || kind == LoweredExpressionKind.retainValue)
+  ) return try pushConstantData(constants, functions, source, children[0], inout output);
+  let named = "";
+  // A header's own constant has this kind too, and stays.
+  if (kind == LoweredExpressionKind.foreignValue || kind == LoweredExpressionKind.localValue) {
+    named = copy functions[source].expressions[index].value;
+  }
+  if (kind == LoweredExpressionKind.directCall && children.length == 1) {
+    named = copy functions[source].expressions[children[0]].value;
+  }
+  if (named.byteLength > 0) {
+    for (const constant of constants) {
+      if (constant.name != named) continue;
+      if (constant.initializerKind != LoweredExpressionKind.structValue) return pushConstantLiteral(constant, inout output);
+      named = constantDataName(constant.name);
+      break;
+    }
+    let place: usize = 0;
+    while (place < functions.length) {
+      if (functions[place].name == named) {
+        match (in functions[place].fallthroughExpression) {
+          some(value) => return try pushConstantData(constants, functions, place, value, inout output);
+          none => {}
+        }
+      }
+      place = place + 1;
+    }
+    if (kind != LoweredExpressionKind.foreignValue) throw `constant data needs ${named}, which is not data`;
+  }
+  let moved = Array<usize>();
+  for (const child of children) {
+    moved.push(try pushConstantData(constants, functions, source, child, inout output));
+  }
+  let value = copy functions[source].expressions[index];
+  value.children = moved;
+  output.push(value);
+  return output.length - 1;
+}
+
+// Leaves each constant's hidden function holding only data. It is marked as a
+// class body is: the emitter reads it, and writes no function for it.
+function storeConstantData(
+  in constants: Array<LoweredConstant>,
+  inout functions: Array<LoweredFunction>
+): void throws String {
+  for (const constant of constants) {
+    if (constant.initializerKind != LoweredExpressionKind.structValue) continue;
+    const name = constantDataName(constant.name);
+    let index: usize = 0;
+    while (index < functions.length) {
+      if (functions[index].name == name) {
+        const root = match (in functions[index].fallthroughExpression) {
+          some(value) => copy value;
+          none => throw `constant data lost ${name}`;
+        };
+        let expressions = Array<LoweredExpression>();
+        const stored = try pushConstantData(constants, functions, index, root, inout expressions);
+        functions[index].expressions = expressions;
+        functions[index].fallthroughExpression = Option.some(stored);
+        functions[index].classBody = true;
+      }
+      index = index + 1;
+    }
   }
 }
 
@@ -43567,6 +43698,8 @@ function moduleConstantNumericType(in value: String): String {
   return "i32";
 }
 
+// A constant that is one literal, an empty `Once` or an embedded file. Any other
+// is data that lowerConstantData lowers.
 function lowerModuleConstant(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -43574,7 +43707,7 @@ function lowerModuleConstant(
   moduleIndex: usize,
   in sourcePath: String,
   inout embeddedBytes: Array<LoweredEmbeddedBytes>
-): LoweredConstant throws String {
+): Option<LoweredConstant> throws String {
   match (in declaration.initializer.tree) {
     some(tree) => {
       const root = view tree.nodes[tree.root];
@@ -43625,13 +43758,13 @@ function lowerModuleConstant(
               name: "StaticBytes",
             });
           };
-          return LoweredConstant({
+          return Option.some(LoweredConstant({
             name: `__z_module_${moduleIndex}_${declaration.name}`,
             type,
             initializerKind: LoweredExpressionKind.emptyValue,
             value: move storageName,
             embeddedLength,
-          });
+          }));
         }
       }
       if (
@@ -43652,17 +43785,18 @@ function lowerModuleConstant(
                 importedTypes,
                 callee
               );
-              return LoweredConstant({
+              return Option.some(LoweredConstant({
                 name: `__z_module_${moduleIndex}_${declaration.name}`,
                 type,
                 initializerKind: LoweredExpressionKind.onceEmpty,
                 value: "",
-              });
+              }));
             }
           }
           none => {}
         }
       }
+      if (!constantIsLiteral(declaration)) return Option<LoweredConstant>.none;
       let initializerKind = LoweredExpressionKind.integerValue;
       let value = root.value.copyBytes(0, root.value.byteLength);
       let inferredType = "i32";
@@ -43675,21 +43809,10 @@ function lowerModuleConstant(
       } else if (root.kind == ExpressionKind.numberExpression) {
         initializerKind = LoweredExpressionKind.integerValue;
         inferredType = moduleConstantNumericType(root.value);
-      } else if (
-        root.kind == ExpressionKind.unaryExpression
-        && root.children.length == 1
-        && (
-          root.value == "+"
-          || root.value == "-"
-        )
-        && tree.nodes[root.children[0]].kind == ExpressionKind.numberExpression
-      ) {
-        initializerKind = LoweredExpressionKind.integerValue;
+      } else {
         const operand = view tree.nodes[root.children[0]].value;
         value = `${root.value}${operand}`;
         inferredType = moduleConstantNumericType(operand);
-      } else {
-        throw `module constant ${declaration.name} requires a cleanup-free literal initializer in the first native tier`;
       }
       const type = match (in declaration.typeAnnotation) {
         some(annotation) => try lowerModuleType(
@@ -43703,12 +43826,12 @@ function lowerModuleConstant(
           inferredType
         );
       };
-      return LoweredConstant({
+      return Option.some(LoweredConstant({
         name: `__z_module_${moduleIndex}_${declaration.name}`,
         type,
         initializerKind,
         value,
-      });
+      }));
     }
     none => throw `module constant ${declaration.name} has no initializer`;
   }
@@ -44776,7 +44899,10 @@ function appendLoweredProgramBody(
       sourcePath,
       inout embeddedBytes
     );
-    constants.push(move loweredConstant);
+    match (loweredConstant) {
+      some(constant) => constants.push(constant);
+      none => {}
+    }
   }
 
   appendPrivateTypeAliases(program, privateTypeCollisionNames, moduleIndex, inout importedTypes);
@@ -45463,6 +45589,23 @@ function appendLoweredProgramBody(
         none => {}
       }
     }
+  }
+  for (const declaration of program.constants) {
+    const name = `__z_module_${moduleIndex}_${declaration.name}`;
+    let stored = false;
+    for (const constant of constants) {
+      if (constant.name == name) stored = true;
+    }
+    if (stored) continue;
+    let data = try lowerConstantData(program, importedTypes, evidence, sourcePath, name, declaration);
+    rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout data);
+    constants.push(LoweredConstant({
+      name,
+      type: copy data.returnType,
+      initializerKind: LoweredExpressionKind.structValue,
+      value: "",
+    }));
+    functions.push(move data);
   }
   // A parameter's default, like a field's, is evaluated by a helper in the
   // declaring module, which callers in any module name the same way
@@ -46227,6 +46370,7 @@ function lowerProgramUnchecked(
   let traits = Array<LoweredTrait>();
   try appendLoweredTraits(program, importedTypes, genericStructUses, 0, inout enums, inout traits);
   rewriteNativeCExportCallTargets(inout functions);
+  try storeConstantData(constants, inout functions);
   const classBodies = appendClassBodiesForPasses(structs, inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);
@@ -47891,6 +48035,7 @@ function lowerModulesIncludingTests(
   }
   try rewriteCheckedCallTargets(parsed, graph, nativeCExportNames, inout functions, inout structs);
   rewriteNativeCExportCallTargets(inout functions);
+  try storeConstantData(constants, inout functions);
   const classBodies = appendClassBodiesForPasses(structs, inout functions);
   annotateObjectiveCEnumPayloads(enums, inout functions);
   markCxxMovedLocals(inout functions);

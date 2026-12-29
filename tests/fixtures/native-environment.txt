@@ -1,0 +1,8 @@
+Z_TEST_TEXT: 17 bytes [café 日本 😀]
+Z_TEST_EMPTY: 0 bytes []
+Z_TEST_UNSET: not set
+: not set
+Z_TEST_TEXT=: not set
+café 日本 😀
+app://index.html
+Z_TEST_INVALID: not set

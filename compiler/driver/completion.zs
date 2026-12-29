@@ -542,7 +542,8 @@ function builtInMethodNames(): Array<String> {
   return Array<String>(
     "uncheckedAt", "uncheckedSet", "slice", "push", "clear", "pop", "reserveCapacity", "append", "appendRepeated",
     "copyWithin", "appendBytes", "appendAscii", "appendCodePoint", "finish", "byteAt", "copyBytes", "startsWith",
-    "endsWith", "has", "get", "set", "add", "remove", "delete", "initialize", "state", "reset", "upgrade", "next", "unlock",
+    "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split", "has", "get", "set", "add", "remove", "delete",
+    "initialize", "state", "reset", "upgrade", "next", "unlock",
     "wrappingAdd", "wrappingSubtract", "wrappingMultiply", "wrappingShiftLeft", "saturatingAdd", "saturatingSubtract",
     "saturatingMultiply", "toBits", "freeze"
   );
@@ -719,7 +720,8 @@ function offerStandardModule(in header: String, inout matches: Matches): void {
   } else if (header == "std/process") {
     offerCall(inout matches, "args", "(): Array<String>");
     offerCall(inout matches, "executablePath", "(): String throws String  // the running program's real path");
-    offerCall(inout matches, "run", "(in program: String, in arguments: Array<String>): process.Output throws String");
+    offerCall(inout matches, "environment", "(in name: String): Option<String> throws String  // none when it is not set");
+    offerCall(inout matches, "run", "(in program: String, arguments: Slice<String>): i32 throws String  // its exit code");
   } else if (header == "std/io") {
     offerNamed(inout matches, "stdin", PROPERTY, "stdin.read(inout bytes: Array<u8>): usize throws String");
     offerNamed(inout matches, "stdout", PROPERTY, "stdout.write(bytes), stdout.flush()");

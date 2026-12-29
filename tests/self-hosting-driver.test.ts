@@ -2173,12 +2173,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
     ), `${visibility}: ${rejection.stderr}`);
   }
-  // String has byteAt, copyBytes, startsWith, and endsWith; any other method
-  // was emitted as written. startsWith and endsWith take a String.
+  // A method String doesn't have was emitted as written, and the ones that look
+  // for a text take a String.
   const stringMethodVariant = resolve(directory, "string-method-variant.zs");
   for (const [call, message] of [
     ["text.reversed()", '3:15: error: String has no method "reversed"'],
     ["text.endsWith(1)", "3:24: error: expected String, found i32"],
+    ["text.contains(1)", "3:24: error: expected String, found i32"],
   ]) {
     writeFileSync(stringMethodVariant, `function main(): i32 {\n  const text = "done";\n  return ${call} ? 0 : 1;\n}\n`);
     const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -5015,6 +5016,56 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
   assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
+  // A constant holds plain data, not only one literal: Stage 0 is frozen
+  // without it.
+  const dataConstants = resolve(projectRoot, "tests/fixtures/native-data-constants");
+  const dataConstantsRun = spawnSync(driver, ["run", resolve(dataConstants, "main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(dataConstantsRun.status, 0, dataConstantsRun.stderr);
+  assert.equal(dataConstantsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(dataConstants, "expected.txt"), "utf8"));
+  const notData = 'constant "A" must be plain data; nothing runs before main, so its value cannot be computed';
+  const constantRefusal = resolve(directory, "constant-data.zs");
+  for (const [declaration, message] of [
+    ["const A = count();", notData],
+    ["const A = 1 + 2;", notData],
+    ["const A = `text ${1}`;", notData],
+    ["const A = RED.red;", notData],
+    ["const A = new Node({ size: 1 });", notData],
+    ["const A = (): i32 => { return 1; };", notData],
+    ["const A = Made(1);", notData],
+    ["const A = Spec({ size: count(), color: RED });", notData],
+    ["const A = Held({ size: 1 });", 'constant "A" cannot hold a Held: it declares deinit, and a constant is never cleaned up'],
+    ["const A = Color({ ...RED, red: 3 });", 'constant "A" must write every field: `...` copies them while the program runs'],
+    ["const A = Sum({ size: 1 });", 'constant "A" must write field "twice" of Sum: its default is not one literal'],
+    ["const A: Shape = Square({ size: 2 });",
+      'constant "A" cannot hold a Shape: it is built while the program runs, and a constant is plain data'],
+    ["const A = Spec({ size: 1, color: B }); const B: Color = C; const C: Color = B;", 'constant "B" needs its own value'],
+    ["const A = Option.none;", 'constant "A" needs a type, as its value doesn\'t say one'],
+    ["const A = Color({ red: missing, green: 1 });", "missing"],
+    ["const A = Color({ red: 1 });", "green"],
+    ["const A = Color({ red: 300, green: 1 });", "u8"],
+  ] as const) {
+    writeFileSync(constantRefusal, [
+      "struct Color { red: u8; green: u8; }",
+      "struct Spec { size: i32; color: Color; }",
+      "struct Held { size: i32; deinit { count(); } }",
+      "struct Made { size: i32; constructor(size: i32) { this.size = size; } }",
+      "struct Sum { size: i32; twice: i32 = 1 + 1; }",
+      "class Node { size: i32; }",
+      "trait Shape { function area(): i32; }",
+      "struct Square implements Shape { size: i32; function area(): i32 { return this.size; } }",
+      "function count(): i32 { return 1; }",
+      "const RED = Color({ red: 1, green: 2 });",
+      declaration,
+      "function main(): i32 { return 0; }",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", constantRefusal], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, `${declaration}\n${refused.stderr}`);
+    assert.ok(refused.stderr.includes("constant-data.zs:11:"), `${declaration}\n${refused.stderr}`);
+    assert.ok(refused.stderr.includes(message), `${declaration}\n${refused.stderr}`);
+  }
   // Text was read as if it named a type: some of it stopped the compiler.
   const textLikeTypesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-text-like-types.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -5051,6 +5102,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "true false true false", "true true true false", "false false true true", "true true false false",
     "2 false true true true false", "true false false true true", "true true false", "7 0 true", "chained true", "",
   ].join("\n"));
+  // The searches and `split` work on bytes, as startsWith does, and an empty
+  // separator stops the program: Stage 0 has none of them.
+  const stringSearchFixture = resolve(projectRoot, "tests/fixtures/native-string-search");
+  const stringSearchRun = spawnSync(driver, ["run", `${stringSearchFixture}.zs`], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(stringSearchRun.status, 0, stringSearchRun.stderr);
+  assert.equal(stringSearchRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(`${stringSearchFixture}.txt`, "utf8"));
+  const emptySeparator = resolve(directory, "empty-separator.zs");
+  writeFileSync(emptySeparator, 'function main(): i32 {\n  const text = "a b";\n  const parts = text.split("");\n  return i32(parts.length);\n}\n');
+  const emptySeparatorRun = spawnSync(driver, ["run", emptySeparator], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(emptySeparatorRun.status, 0);
+  assert.match(emptySeparatorRun.stderr, /Z runtime error: split needs a separator that is not empty/);
   // A String a call or a template made, compared or read where it stands or
   // written as a template part, is destroyed once (each leaked before):
   // Stage 0 refuses `made(5).byteAt(2)`. So is one, or a key, made for a
@@ -7227,6 +7294,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(unicodeRun.status, 0, unicodeRun.stderr);
   assert.equal(unicodeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(resolve(unicodePaths, "main.txt"), "utf8"));
+  // Environment variables, one of them in bytes that are no text.
+  const environment = resolve(directory, "native-environment.zs");
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-environment.zs"), environment);
+  const environmentText = readFileSync(resolve(projectRoot, "tests/fixtures/native-environment.txt"), "utf8");
+  for (const [setting, expected] of [
+    ["", environmentText],
+    ["export Z_TEST_INVALID=$(printf '\\377');", environmentText.replace("INVALID: not set", "INVALID: the environment variable is not valid UTF-8")],
+  ] as const) {
+    const run = spawnSync("/bin/sh", ["-c", `${setting} exec "$0" run "$1"`, driver, environment], {
+      env: { ...process.env, Z_TEST_TEXT: "café 日本 😀", Z_TEST_EMPTY: "" },
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected);
+  }
   const bufferProject = resolve(directory, "byte-buffers");
   mkdirSync(bufferProject);
   const bufferHeader = readFileSync(`${byteBuffers}.h`, "utf8");

@@ -179,10 +179,45 @@ function port(): u16 {
 Module storage is immutable: Z has module-level `const`, not module-level
 `let`. An exported constant requires an explicit type so its public contract
 cannot change when its initializer is edited; a private constant may infer its
-type. The first executable tier accepts cleanup-free literal `boolean`, numeric,
-and `String` values, plus string literals explicitly typed `cstring`. Calls,
-runtime initialization, and ownership-bearing module values remain outside this
-tier, so importing a module does not run an initializer.
+type.
+
+A constant holds plain data, which is part of the program file, so importing a
+module runs nothing. Its value is built from literals, struct literals, enum
+cases including `Option.some(…)` and `Option.none`, fixed arrays, and other
+constants, in any order:
+
+```z
+struct Color {
+  red: u8;
+  green: u8;
+  blue: u8;
+}
+
+struct Theme {
+  name: String;
+  accent: Color;
+  shades: Color[2];
+  outline: Option<Color>;
+}
+
+const INK = Color({ red: 20, green: 20, blue: 24 });
+
+export const DARK: Theme = Theme({
+  name: "Dark",
+  accent: INK,
+  shades: [INK, Color({ red: 60, green: 60, blue: 70 })],
+  outline: Option.none,
+});
+```
+
+A program reads a constant in place and lends it to an `in` parameter. Storing
+one, or giving it away, gives a copy, and the constant stays as it was. A program
+cannot change a constant or lend it `inout`.
+
+Arithmetic, calls, `new`, `...`, and templates are refused, because they run
+code. So are structs with their own constructor or `deinit`, and constants that
+need each other. A struct literal may leave out a field whose default is one
+literal, and an optional field. `cstring` constants need their type written.
 
 Package implementation APIs use `internal`:
 
@@ -2204,7 +2239,8 @@ Read-only operations preserve that representation for intrinsic containers.
 A local `view Array<T>` supports checked indexing, `length`, and `for...of`
 iteration without copying the growable buffer. A `view String` supports
 comparison, interpolation and typed console formatting, `byteLength`,
-`isEmpty`, `byteAt`, `startsWith` and `endsWith` (native compiler only), and
+`isEmpty`, `byteAt`, `startsWith`, `endsWith`, `contains`, `byteIndexOf`,
+`lastByteIndexOf` and `split` (native compiler only), and
 the explicit owned `copyBytes` operation. These
 operations do not create a second lifetime:
 the container or string view remains tied to the original named owner until its
@@ -4899,6 +4935,24 @@ ends with another string's exact UTF-8 bytes (native compiler only). The
 argument is borrowed and nothing is allocated. An empty prefix or suffix always
 matches, and one longer than the string never does.
 
+Four more methods look for one string's bytes in another (native compiler only):
+
+```z
+if (path.contains("..")) return none;
+const dot = path.lastByteIndexOf(".");   // Option<usize>
+const parts = header.split(", ");        // Array<String>
+```
+
+`contains(needle)` reports whether the needle occurs. `byteIndexOf(needle)` and
+`lastByteIndexOf(needle)` give the byte offset where its first or last match
+starts, or `none`. An offset always falls between characters, so it can be
+passed to `copyBytes`. An empty needle matches at the start, and last at the end.
+
+`split(separator)` gives the text between the separators as independently owned
+strings, so `"a,,b".split(",")` is `a`, an empty string and `b`. A string without
+the separator gives one part, and so does an empty string. An empty separator
+stops the program.
+
 Public source locations deliberately use one-based lines and columns plus
 zero-based UTF-16 code-unit offsets. UTF-16 is a protocol coordinate—not Z's
 text representation or character model—and matches LSP/VS Code plus the
@@ -5200,6 +5254,18 @@ target, because only Z `main` receives and installs the process argument vector.
 Static and shared libraries receive a source diagnostic; their host should pass
 required arguments through an explicit `@abi(c)` function until an embedding
 argument contract is designed.
+
+`process.environment(name)` returns the value of an environment variable as an
+`Option<String>`: `none` when it isn't set, and an empty string when it is set to
+nothing (native compiler only). It throws a `String` when the value isn't valid
+UTF-8. It works in libraries too.
+
+```z
+const address = (try process.environment("APP_DEV_URL")) ?? "app://index.html";
+```
+
+Z has no way to change a variable: C allows that only while no other thread reads
+one.
 
 `std/io` reads standard input and writes standard output as bytes, for
 programs that speak a byte protocol over pipes (native compiler only):

@@ -7,6 +7,7 @@ import {
   ExpressionTree,
   FunctionDeclaration,
   Parameter,
+  Statement,
   StatementArena,
   StatementKind,
 } from "./parser.zs";
@@ -20,6 +21,7 @@ import {
   moduleResolutionError,
   reportUnresolved,
 } from "./semantic-model.zs";
+import { constantHoldsData } from "./semantic-type-validation.zs";
 
 export function isPublicCAbiReservedWord(in name: String): boolean {
   return name == "alignas"
@@ -583,6 +585,17 @@ export function resolveAggregateNames(
   }
 }
 
+// A block in a constant's value, which requireConstantValue refuses.
+function holdsStatements(in expression: ExpressionSyntax): boolean {
+  match (in expression.tree) {
+    some(tree) => for (const node of tree.nodes) {
+      if (node.statements.length > 0) return true;
+    }
+    none => {}
+  }
+  return false;
+}
+
 // Checks every name in the module's bodies and defaults. An error in one is
 // recorded in a report that collects, and thrown otherwise.
 export function validateModuleNames(
@@ -590,6 +603,13 @@ export function validateModuleNames(
   in symbols: Array<ModuleSymbol>,
   inout report: ErrorReport
 ): void throws ModuleResolveError {
+  const noBindings = Array<String>();
+  const noStatements = StatementArena({ nodes: Array<Statement>(), roots: Array<usize>() });
+  for (const declaration of module.program.constants) {
+    if (!constantHoldsData(module, declaration) || holdsStatements(declaration.initializer)) continue;
+    report.place = declaration.offset;
+    try resolveExpression(module, symbols, noStatements, declaration.initializer, noBindings, inout report);
+  }
   for (const declaration of module.program.functions) {
     try resolveFunctionNames(module, symbols, declaration, false, false, inout report);
   }

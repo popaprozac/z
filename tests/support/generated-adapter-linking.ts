@@ -149,7 +149,7 @@ export struct Builder {
     writeFileSync(adapterFile, adapterSource);
     // Ordinary initialization restrictions are unchanged by adapter discovery.
     writeFileSync(resolve(generated, "constants.zs"), "function value(): i32 { return 0; }\nexport const EXTRA: i32 = value();\n");
-    rejected(/constant.*literal initializer/);
+    rejected(/constant.*(literal initializer|must be plain data)/);
 
     // Real service adapters return a generated ARC implementation, not a scalar.
     // The caller's generic replacement observes that nominal type before the

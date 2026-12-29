@@ -326,6 +326,10 @@ jobs:
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
           done
 
+          # Environment variables, which Windows keeps as UTF-16.
+          (cd tests/fixtures && Z_TEST_TEXT='café 日本 😀' Z_TEST_EMPTY='' timeout 60 "$z" run native-environment.zs | tr -d '\r' | tee "$RUNNER_TEMP/environment.txt")
+          grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/environment.txt" | diff <(tr -d '\r' < tests/fixtures/native-environment.txt) -
+
           # Windows' own COM objects, through its C headers.
           if [ "$RUNNER_OS" = Windows ]; then
             (cd tests/fixtures/native-com-windows && timeout 60 "$z" run . | tr -d '\r' | tee "$RUNNER_TEMP/com.txt")
