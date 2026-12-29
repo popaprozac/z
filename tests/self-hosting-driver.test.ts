@@ -14373,6 +14373,13 @@ test("calls COM objects from their C header alone natively", () => {
     const expected = readFileSync(resolve(projectRoot, `tests/fixtures/${name}.txt`), "utf8");
     assert.deepEqual(run(`${name}.zs`), lines(expected), name);
   }
+  // A program that also names a file takes the text helpers once: Windows
+  // compiled two copies of them.
+  const emitted = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-com-objects.zs")], {
+    encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(emitted.status, 0, emitted.stderr);
+  assert.equal(emitted.stdout.match(/wchar_t \*z_com_wide_counted\(const char \*text/g)?.length, 1);
   // A new object, then an old one, which doesn't have the newer interface.
   assert.deepEqual(run("native-com-queries.zs"), [
     "newer true false", "printed 2 7", "borrowed Quill false, early Quill!, kept Quill!",
