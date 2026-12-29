@@ -8985,6 +8985,17 @@ function appendBorrowedEnvironmentStorage(
   output.append(`_environment _z_stage1_environment_${index} = {};\n`);
 }
 
+// Which child is the arrow body of a worker or a `withLock`. It is written as a
+// C function of its own, which makes and destroys what the body needs.
+// `children.length` for any other expression.
+function separateBodyChild(in expression: LoweredExpression): usize {
+  if (expression.kind == LoweredExpressionKind.threadSpawn && expression.labels.length > 0
+    && expression.labels[0] == "expression") return 0;
+  if (expression.kind == LoweredExpressionKind.mutexWithLock && expression.labels.length > 3
+    && (expression.labels[3] == "expression" || expression.labels[3] == "expression-void-success")) return 1;
+  return expression.children.length;
+}
+
 function containsBorrowedTemporary(
   in declaration: LoweredFunction,
   index: usize
@@ -9005,8 +9016,11 @@ function containsBorrowedTemporary(
     declaration.expressions[index].kind
       == LoweredExpressionKind.borrowedTemporary
   ) return true;
-  for (const child of declaration.expressions[index].children) {
-    if (containsBorrowedTemporary(declaration, child)) return true;
+  const separate = separateBodyChild(declaration.expressions[index]);
+  let child: usize = 0;
+  while (child < declaration.expressions[index].children.length) {
+    if (child != separate && containsBorrowedTemporary(declaration, declaration.expressions[index].children[child])) return true;
+    child = child + 1;
   }
   return false;
 }
@@ -9034,13 +9048,13 @@ function appendBorrowedTemporaryInitializers(
     appendBorrowedEnvironmentStorage(inout output, declaration, index, depth);
     return;
   }
-  for (const child of declaration.expressions[index].children) {
-    try appendBorrowedTemporaryInitializers(
-      inout output,
-      declaration,
-      child,
-      depth
-    );
+  const separate = separateBodyChild(declaration.expressions[index]);
+  let child: usize = 0;
+  while (child < declaration.expressions[index].children.length) {
+    if (child != separate) {
+      try appendBorrowedTemporaryInitializers(inout output, declaration, declaration.expressions[index].children[child], depth);
+    }
+    child = child + 1;
   }
   if (
     declaration.expressions[index].kind
@@ -9121,9 +9135,11 @@ function appendBorrowedTemporaryCleanups(
     if (declaration.expressions[index].cxxStorage) output.append(".get()");
     output.append(");\n");
   }
+  const separate = separateBodyChild(declaration.expressions[index]);
   let child = declaration.expressions[index].children.length;
   while (child > 0) {
     child = child - 1;
+    if (child == separate) continue;
     const childExpression = declaration.expressions[index].children[child];
     appendBorrowedTemporaryCleanups(
       inout output,
@@ -27317,10 +27333,16 @@ function appendOwnerThreadSpawnHelpers(
           output.append("  abort();\n");
         }
       } else {
-        output.append("  return ");
         const body = expression.children[0];
+        const kept = containsBorrowedTemporary(declaration, body);
+        try appendBorrowedTemporaryInitializers(inout output, declaration, body, 1);
+        if (!kept) output.append("  return ");
+        else if (resultType.kind == LoweredTypeKind.voidType) output.append("  ");
+        else output.append(`  ${nativeResultType} _z_stage1_result = `);
         try appendExpression(inout output, declaration, body);
         output.append(";\n");
+        appendBorrowedTemporaryCleanups(inout output, declaration, body, 1);
+        if (kept && resultType.kind != LoweredTypeKind.voidType) output.append("  return _z_stage1_result;\n");
       }
       output.append("}\n\n");
       output.append("#if defined(_WIN32)\nstatic DWORD WINAPI ");
@@ -27704,6 +27726,7 @@ function appendMutexWithLockHelpers(
         appendCBindingName(inout output, expression.labels[0]);
         output.append(";\n");
       }
+      if (!blockBody) try appendBorrowedTemporaryInitializers(inout output, declaration, expression.children[1], 1);
       if (expression.labels[3] == "expression-void-success") {
         output.append("  ");
         try appendExpression(inout output, declaration, expression.children[1]);
@@ -27750,6 +27773,7 @@ function appendMutexWithLockHelpers(
         );
       }
       output.append(";\n");
+      if (!blockBody) appendBorrowedTemporaryCleanups(inout output, declaration, expression.children[1], 1);
       if (ownedCaptures) {
         let remaining = expression.labels.length;
         while (remaining > 7) {

@@ -4729,6 +4729,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(heldObjects.status, 0, heldObjects.stderr);
   assert.equal(heldObjects.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-held-objects.txt"), "utf8"));
+  // A worker's arrow body and a `withLock` one make and release what they lend.
+  const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
+    encoding: "utf8", timeout: 60_000,
+  });
+  assert.equal(arrowTemporaries.status, 0, arrowTemporaries.stderr);
+  assert.equal(arrowTemporaries.stdout.replace(/^(?:compiled|cache hit).*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.txt"), "utf8"));
   // A closure that can run again keeps the Option it captured, and releases what
   // it holds once.
   const capturedOption = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-option-match.zs")], {
