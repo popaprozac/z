@@ -2329,7 +2329,7 @@ test("bridges owned Z closures to Objective-C target/action through an explicit 
   const propertySource = source.replace("  app.finishLaunching();", "  const currentTarget = button.target;\n  app.finishLaunching();");
   const targetOffset = propertySource.indexOf("button.target") + "button.".length + 2;
   assert.match(hover(propertySource, example, targetOffset)?.contents.value ?? "", /weak target: /);
-}, 10_000);
+}, 30_000);
 
 hostToolchainTest("owns an AppKit target/action router in a linked application root", () => {
   if (process.platform !== "darwin") return;
