@@ -106,8 +106,8 @@ receiver type for one trait implementation cannot overwrite another instance's
 member-call evidence. An independent test covers instance methods, static
 methods, and methods on a generic owner without generated code.
 
-Module constants still have the existing literal/Once/embed initialization
-restrictions. This change does not introduce arbitrary runtime initializers or
+Module constants still hold only plain data, an empty `Once`, or an embedded
+file. This change does not introduce arbitrary runtime initializers or
 permit recursive value layouts. A future runtime-initialization tier must model
 its dependencies explicitly; generated call references are not such a model.
 

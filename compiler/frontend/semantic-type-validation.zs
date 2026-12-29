@@ -24,6 +24,7 @@ import {
 } from "./parser.zs";
 import {
   ParsedModule,
+  constantIsLiteral,
   embedBytesInitializer,
   moduleSymbolIndex,
   reexportSymbolIndex,
@@ -1898,6 +1899,22 @@ function moduleConstantNumericType(in name: String): boolean {
     || name == "f64";
 }
 
+// Whether the constant's value is checked as an expression and stored as data,
+// unlike one literal, an empty `Once` or an embedded file.
+export function constantHoldsData(
+  in module: ParsedModule,
+  in declaration: ModuleConstantDeclaration
+): boolean {
+  if (constantIsLiteral(declaration)) return false;
+  match (in declaration.initializer.tree) {
+    some(tree) => {
+      const once = onceInitializerType(tree);
+      return once.byteLength == 0 && !embedBytesInitializer(module, tree);
+    }
+    none => return false;
+  }
+}
+
 function onceInitializerType(
   in tree: ExpressionTree
 ): String {
@@ -2090,23 +2107,13 @@ function validateModuleConstantType(
           && tree.nodes[root.children[0]].kind
             == ExpressionKind.numberExpression
         );
-      const supported = root.kind == ExpressionKind.stringExpression
-        || root.kind == ExpressionKind.booleanExpression
-        || numberLiteral
-        || onceType.byteLength > 0
-        || embeddedBytes;
       // A boolean built from compile-time values (`!build.release`, `A && B`)
       // becomes its literal once the build mode is known (comptime.zs).
       const constantSymbol = moduleSymbolIndex(modules[moduleIndex], declaration.name);
       if (constantSymbol < modules[moduleIndex].symbols.length
         && modules[moduleIndex].symbols[constantSymbol].compileTimeBoolean) return;
-      if (!supported) throw validationError(
-        ModuleResolveErrorKind.typeMismatch,
-        module.path,
-        `module constant ${declaration.name} requires a cleanup-free literal initializer in the first native tier`,
-        declaration.line,
-        declaration.column
-      );
+      // settleModuleConstants checks it once every type is known.
+      if (constantHoldsData(module, declaration)) return;
       if (onceType.byteLength > 0) {
         try validateTypeNameShape(
           module,

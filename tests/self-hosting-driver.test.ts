@@ -5016,6 +5016,56 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
   assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
+  // A constant holds plain data, not only one literal: Stage 0 is frozen
+  // without it.
+  const dataConstants = resolve(projectRoot, "tests/fixtures/native-data-constants");
+  const dataConstantsRun = spawnSync(driver, ["run", resolve(dataConstants, "main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(dataConstantsRun.status, 0, dataConstantsRun.stderr);
+  assert.equal(dataConstantsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(dataConstants, "expected.txt"), "utf8"));
+  const notData = 'constant "A" must be plain data; nothing runs before main, so its value cannot be computed';
+  const constantRefusal = resolve(directory, "constant-data.zs");
+  for (const [declaration, message] of [
+    ["const A = count();", notData],
+    ["const A = 1 + 2;", notData],
+    ["const A = `text ${1}`;", notData],
+    ["const A = RED.red;", notData],
+    ["const A = new Node({ size: 1 });", notData],
+    ["const A = (): i32 => { return 1; };", notData],
+    ["const A = Made(1);", notData],
+    ["const A = Spec({ size: count(), color: RED });", notData],
+    ["const A = Held({ size: 1 });", 'constant "A" cannot hold a Held: it declares deinit, and a constant is never cleaned up'],
+    ["const A = Color({ ...RED, red: 3 });", 'constant "A" must write every field: `...` copies them while the program runs'],
+    ["const A = Sum({ size: 1 });", 'constant "A" must write field "twice" of Sum: its default is not one literal'],
+    ["const A: Shape = Square({ size: 2 });",
+      'constant "A" cannot hold a Shape: it is built while the program runs, and a constant is plain data'],
+    ["const A = Spec({ size: 1, color: B }); const B: Color = C; const C: Color = B;", 'constant "B" needs its own value'],
+    ["const A = Option.none;", 'constant "A" needs a type, as its value doesn\'t say one'],
+    ["const A = Color({ red: missing, green: 1 });", "missing"],
+    ["const A = Color({ red: 1 });", "green"],
+    ["const A = Color({ red: 300, green: 1 });", "u8"],
+  ] as const) {
+    writeFileSync(constantRefusal, [
+      "struct Color { red: u8; green: u8; }",
+      "struct Spec { size: i32; color: Color; }",
+      "struct Held { size: i32; deinit { count(); } }",
+      "struct Made { size: i32; constructor(size: i32) { this.size = size; } }",
+      "struct Sum { size: i32; twice: i32 = 1 + 1; }",
+      "class Node { size: i32; }",
+      "trait Shape { function area(): i32; }",
+      "struct Square implements Shape { size: i32; function area(): i32 { return this.size; } }",
+      "function count(): i32 { return 1; }",
+      "const RED = Color({ red: 1, green: 2 });",
+      declaration,
+      "function main(): i32 { return 0; }",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", constantRefusal], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, `${declaration}\n${refused.stderr}`);
+    assert.ok(refused.stderr.includes("constant-data.zs:11:"), `${declaration}\n${refused.stderr}`);
+    assert.ok(refused.stderr.includes(message), `${declaration}\n${refused.stderr}`);
+  }
   // Text was read as if it named a type: some of it stopped the compiler.
   const textLikeTypesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-text-like-types.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",

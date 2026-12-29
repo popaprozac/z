@@ -1,0 +1,9 @@
+Light: 745, 0, outline 255, custom -7, 2.25, for daylight
+Dark: 64, 70, no outline, bold, 1.5, no note
+Light copy: 496, 0, outline 255, custom -7, 2.25, for daylight
+Light 250
+-99 1 42
+12 none
+not a number
+1000
+64 255

@@ -36,6 +36,7 @@ import {
   resolveAggregateNames,
   validateModuleNames,
 } from "./semantic-names.zs";
+import { placeInConstant, requireConstantData, waitsForConstant } from "./semantic-constants.zs";
 import { nativeInitializerSelector, optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
 import {
   fillsObjCObjects,
@@ -355,6 +356,7 @@ import {
   headerTypeIsAmbiguous,
   traitRequirementMethods,
   typeHasMainExecutorLifecycle,
+  constantHoldsData,
   moduleTypeFailures,
   validateModuleTypes,
 } from "./semantic-type-validation.zs";
@@ -448,6 +450,8 @@ import {
   ParameterMode,
   ReceiverMode,
   StatementArena,
+  Statement,
+  ModuleConstantDeclaration,
   StatementKind,
   TraitDeclaration,
   TypeParameter,
@@ -4227,6 +4231,10 @@ function inferMatchExpressionNodeType(
     subjectRoot.byteLength > 0
     && valueBindingIsBorrowed(bindings, subjectRoot)
   ) borrowedMatch = true;
+  // A constant keeps its value, so a match only looks at it.
+  const constantSubject = subjectRoot.byteLength > 0 && subjectRootType.byteLength == 0
+    && placeInConstant(modules, moduleIndex, tree, subjectIndex);
+  if (constantSubject) borrowedMatch = true;
   // A shared Option stored in a field or element is matched in place: its
   // payload is lent, not taken from the owner that still releases it. A
   // local is still consumed, so an arm may await with the payload it owns.
@@ -4248,6 +4256,7 @@ function inferMatchExpressionNodeType(
   if (sharesCapture) evidence.sharedMatchOffsets.add(tree.nodes[index].offset);
   if (
     tree.nodes[index].value == "in"
+    && !constantSubject
     && (
       subjectRoot.byteLength == 0
       || subjectRootType.byteLength == 0
@@ -22952,6 +22961,84 @@ function requireDispatchCarriedSyntax(
   }
 }
 
+// The type of a constant's value, checked with no locals in scope as `expected`
+// ("" when its type isn't written).
+function inferConstantValue(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in declaration: ModuleConstantDeclaration,
+  in expected: String,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const noStatements = StatementArena({ nodes: Array<Statement>(), roots: Array<usize>() });
+  let bindings = Array<NativeValueBinding>();
+  const inferred = try inferExpressionTypeExpected(module, modules, moduleIndex, noStatements,
+    declaration.initializer, expected, inout bindings, inout evidence);
+  if (expected.byteLength > 0) {
+    try requireExpressionSyntaxType(module, modules, moduleIndex, declaration.initializer, expected, inferred, bindings);
+  } else if (inferred.byteLength == 0) {
+    let untyped = codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0604", module.path,
+      `constant "${declaration.name}" needs a type, as its value doesn't say one`, declaration.line, declaration.column, 1);
+    untyped.help = `write its type, as in const ${declaration.name}: Option<i32> = Option.none`;
+    throw untyped;
+  }
+  return inferred;
+}
+
+// Checks that each constant's value is plain data, and gives a constant whose
+// type isn't written the type of its value. One may use another of its module,
+// whichever comes first.
+function settleModuleConstants(
+  in module: ParsedModule,
+  inout modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in report: ErrorReport
+): Array<DeclarationFailure> {
+  let failures = Array<DeclarationFailure>();
+  let waiting = Array<usize>();
+  let position: usize = 0;
+  while (position < module.program.constants.length) {
+    const declaration = view module.program.constants[position];
+    const index = position;
+    position = position + 1;
+    const symbolIndex = moduleSymbolIndex(modules[moduleIndex], declaration.name);
+    if (symbolIndex >= modules[moduleIndex].symbols.length) continue;
+    if (modules[moduleIndex].symbols[symbolIndex].compileTimeBoolean || !constantHoldsData(module, declaration)) continue;
+    if (offsetIsUnresolved(report, declaration.offset)) {
+      failures.push(DeclarationFailure({ offset: declaration.offset, error: followingError(module.path) }));
+      continue;
+    }
+    match (attempt requireConstantData(module, modules, moduleIndex, declaration)) {
+      success => if (modules[moduleIndex].symbols[symbolIndex].valueType.byteLength == 0) waiting.push(index);
+      failure(error) => failures.push(DeclarationFailure({ offset: declaration.offset, error }));
+    }
+  }
+  let settled = true;
+  while (settled) {
+    settled = false;
+    let later = Array<usize>();
+    for (const index of waiting) {
+      const declaration = view module.program.constants[index];
+      if (waitsForConstant(modules[moduleIndex], declaration)) {
+        later.push(index);
+        continue;
+      }
+      settled = true;
+      let trial = emptySemanticEvidence();
+      match (attempt inferConstantValue(module, modules, moduleIndex, declaration, "", inout trial)) {
+        success(type) => {
+          const symbolIndex = moduleSymbolIndex(modules[moduleIndex], declaration.name);
+          modules[moduleIndex].symbols[symbolIndex].valueType = type;
+        }
+        failure(error) => failures.push(DeclarationFailure({ offset: declaration.offset, error }));
+      }
+    }
+    waiting = later;
+  }
+  return failures;
+}
+
 // A field's default value is checked once, where it is declared, as a typed
 // initializer with no locals in scope: it runs wherever the aggregate is
 // built. An aggregate bound to the main executor evaluates its defaults there. What
@@ -23295,6 +23382,20 @@ function validateExpressionTypesAndLocals(
       match (attempt planNativeObjCSubclasses(module, modules, moduleIndex, evidence)) {
         success(planned) => evidence.objectiveCSubclasses = planned;
         failure(error) => evidence.report.errors.push(error);
+      }
+    }
+  }
+  for (const declaration of module.program.constants) {
+    const constant = moduleSymbolIndex(modules[moduleIndex], declaration.name);
+    if (constant >= modules[moduleIndex].symbols.length) continue;
+    if (modules[moduleIndex].symbols[constant].compileTimeBoolean || !constantHoldsData(module, declaration)) continue;
+    const outcome = attempt inferConstantValue(module, modules, moduleIndex, declaration,
+      modules[moduleIndex].symbols[constant].valueType, inout evidence);
+    match (outcome) {
+      success(_) => {}
+      failure(error) => {
+        const failures = evidence.report.failures;
+        try reportError(error, false, failures, inout evidence);
       }
     }
   }
@@ -24206,6 +24307,15 @@ function checkDeclarations(
       index = index + 1;
     }
   }
+  if (!round.failed) {
+    index = 0;
+    while (index < parsed.length) {
+      const failures = settleModuleConstants(parsed[index], inout modules, index, reports[index]);
+      if (failures.length > 0) round.failed = true;
+      round.failures[index] = failures;
+      index = index + 1;
+    }
+  }
   return round;
 }
 
@@ -24369,6 +24479,12 @@ export function resolveModuleDeclarations(
     const failures = moduleTypeFailures(parsed[index], modules, index, inout report);
     for (const failure of failures) {
       if (!failure.error.dependent) errors.push(copy failure.error);
+    }
+    if (failures.length == 0) {
+      const constantFailures = settleModuleConstants(parsed[index], inout modules, index, report);
+      for (const failure of constantFailures) {
+        if (!failure.error.dependent) errors.push(copy failure.error);
+      }
     }
     index = index + 1;
   }
