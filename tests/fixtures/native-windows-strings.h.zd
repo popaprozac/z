@@ -1,0 +1,8 @@
+declare module "native-windows-strings.h" {
+  export function ILabel.Split(at: _, out head: _, out tail: _): void throws _;
+  export function ILabel.MakePen(width: _, out pen: _ | null { deinit close_pen; }): void throws _;
+  export function open_pen(width: _, out pen: _ | null { deinit close_pen; }): void throws _;
+  export function close_pen(move pen: _): _;
+  export function OpenStamp(number: _, out stamp: _ | null { deinit CloseStamp; }): void throws _;
+  export function CloseStamp(move stamp: _): _;
+}

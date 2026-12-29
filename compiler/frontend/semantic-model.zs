@@ -566,16 +566,22 @@ export struct ModuleComCall {
   slot: String = "";
   // It returns an HRESULT, and a negative one is thrown.
   status: boolean = false;
-  // `value`, `text`, `handler`, `output` or `null`, for each argument after the
-  // object.
+  // `value`, `text`, `hstring`, `bstr`, `handler`, `output` or `null`, for each
+  // argument after the object.
   arguments: Array<String> = Array<String>();
   handlers: Array<ModuleComHandler> = Array<ModuleComHandler>();
   outputs: Array<ModuleComOutput> = Array<ModuleComOutput>();
-  // What it gives: `value`, `boolean`, `text`, `object`, `maybe` for an object
-  // that may be null, or "" for nothing.
+  // What it gives: `value`, `boolean`, `text`, `hstring`, `bstr`, `object`,
+  // `maybe` for an object that may be null, or "" for nothing.
   result: String = "";
   // The C type of the variable that receives an output parameter.
   resultType: String = "";
+}
+
+// Windows' texts that carry their length, and that only its own functions make
+// and drop. A null one is empty.
+export function isCountedText(in kind: String): boolean {
+  return kind == "hstring" || kind == "bstr";
 }
 
 export function followsComRules(in call: ModuleComCall): boolean {

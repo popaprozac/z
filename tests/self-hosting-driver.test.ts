@@ -14350,7 +14350,7 @@ test("calls COM objects from their C header alone natively", () => {
   };
   // Every object and text that a call gave is let go, and every closure an
   // object kept: the last line counts them.
-  for (const name of ["native-com-objects", "native-com-handlers", "native-com-corrections"]) {
+  for (const name of ["native-com-objects", "native-com-handlers", "native-com-corrections", "native-windows-strings"]) {
     const expected = readFileSync(resolve(projectRoot, `tests/fixtures/${name}.txt`), "utf8");
     assert.deepEqual(run(`${name}.zs`), lines(expected), name);
   }
@@ -14380,7 +14380,8 @@ test("calls COM objects from their C header alone natively", () => {
       /nothing can ask an object whether it is a com\.IPageBuffers: the header has no IID for it/],
     ["in buffers: com.IPageBuffers", "try buffers.CopyTitle();", /has no method CopyTitle: Z leaves it out, as its argument "\w+" \(.*\) has no type in Z/],
     ["in buffers: com.IPageBuffers", "try buffers.CopyPixels(4);", /has no method CopyPixels: Z leaves it out, as its argument "\w+" \(.*\) has no type in Z/],
-    ["in buffers: com.IPageBuffers", "try buffers.get_Name();", /has no method get_Name/],
+    ["in buffers: com.IPageBuffers", "try buffers.get_Name();",
+      /has no method get_Name: Z leaves it out, as its BSTR is a String in Z, which needs SysAllocStringLen, SysStringLen, and SysFreeString, and the header does not declare them all/],
     ["in buffers: com.IPageBuffers", "try buffers.GetSize();", /has no method GetSize/],
     ["", "try com.CopyPageTitle();", /no checked function "CopyPageTitle"/],
   ];
@@ -14450,6 +14451,27 @@ function main(): i32 { match (attempt use()) { success => return 0; failure(stat
   ] as Array<[string, RegExp]>) {
     writeFileSync(resolve(project, "page.h.zd"), `declare module "page.h" {\n  ${line}\n}\n`);
     const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${line}\n${check.stdout}`);
+    assert.match(check.stderr, expected, line);
+  }
+  // What a call fills in: Z drops a text and an object itself, and a handle only
+  // when a line says how.
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-windows-strings.h"), resolve(project, "strings.h"));
+  const strings = resolve(project, "strings.zs");
+  writeFileSync(strings, 'import com from "./strings.h";\nfunction main(): i32 { return 0; }\n');
+  for (const [line, expected] of [
+    ["ILabel.Split(at: _, out head: _ | null { deinit WindowsDeleteString; }, out tail: _): void throws _;",
+      /output "head" of "ILabel\.Split" is a String, which Z already drops; leave deinit off/],
+    ["ILabel.MakePen(width: _, out pen: _ { deinit close_pen; }): void throws _;",
+      /output "pen" is missing when the call fails; write out pen: _ \| null \{ deinit close_pen; \}/],
+    ["ILabel.MakePen(width: _, out pen: _ | null { deinit Missing; }): void throws _;", /Missing/],
+    ["ILabel.Draw(in pen: _ { deinit close_pen; }): _;", /output "pen" requires the out capability/],
+    ["CreateLabel(text: _, out label: _ | null { deinit close_pen; }): void throws _;",
+      /output "label" of "CreateLabel" is a COM object, which Z releases itself; leave deinit off/],
+    ["WindowsDeleteString(text: _): void throws _;", /an HSTRING is a String in Z, which drops it; WindowsDeleteString cannot be called/],
+  ] as Array<[string, RegExp]>) {
+    writeFileSync(resolve(project, "strings.h.zd"), `declare module "strings.h" {\n  export function ${line}\n}\n`);
+    const check = spawnSync(driver, ["check", strings], { encoding: "utf8" });
     assert.equal(check.status, 1, `${line}\n${check.stdout}`);
     assert.match(check.stderr, expected, line);
   }
