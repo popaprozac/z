@@ -8,7 +8,7 @@ standard-library features.
 Run it from the repository root:
 
 ```sh
-bun run z run examples/applications/zapp-skeleton/main.zs
+z run examples/applications/zapp-skeleton/main.zs
 ```
 
 Expected output:

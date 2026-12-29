@@ -29,7 +29,7 @@ On macOS, install raylib with Homebrew and run the project target:
 
 ```sh
 brew install raylib
-bun run z run examples/applications/z-raylib
+z run examples/applications/z-raylib
 ```
 
 The source uses the portable header spelling `"raylib.h"` rather than embedding

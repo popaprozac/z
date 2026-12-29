@@ -86,7 +86,7 @@ belong to exactly one manifest tier.
 
 ## Native semantic parity policy
 
-The fixed-point native compiler has two different kinds of evidence:
+The native compiler has two different kinds of evidence:
 
 - positive execution parity: Stage 0 and native C are strict-compiled and run
   with matching arguments, exit status, standard output, and standard error;
@@ -185,10 +185,7 @@ mechanism.
 Run a source module and tests in its project-owned import graph with:
 
 ```sh
-bun run z test path/to/module.test.zs
-
-# After `bun run bootstrap`:
-.z-cache/bootstrap/z test path/to/module.test.zs
+z test path/to/module.test.zs
 ```
 
 `*.test.zs` is an organizational convention, not a separate source mode.
@@ -196,8 +193,7 @@ Inline tests can use private declarations from their own module; dedicated
 test modules exercise exported APIs through ordinary imports. Normal `build`,
 `run`, and `emit` paths omit test bodies, names, and runner code.
 
-Both Stage 0 and the fixed-point native `z` compile synchronous test bodies
-into one native runner. The native command discovers tests in the entry
+`z test` compiles synchronous test bodies into one native runner. It discovers tests in the entry
 module's owned import graph, preserves source locations in expectation
 failures, continues after failures, and exits nonzero when any test fails.
 Filtering, project-wide discovery, reusable assertion helpers, and async tests

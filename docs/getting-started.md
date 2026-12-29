@@ -1,28 +1,43 @@
 # Getting started
 
-This guide gets the stage-0 Z compiler, native toolchain, and editor support
-running. Z is pre-alpha; commands are repository-local and there is not yet a
-versioned compiler distribution or package manager.
+This guide builds `z`, runs a first program, and sets up the editor. Z is
+pre-alpha: there is no versioned compiler distribution or package manager yet,
+so you build the compiler from this repository.
 
 ## Requirements
 
-- [Bun](https://bun.sh/) matching the repository's `packageManager` version as
-  closely as practical for development, tests, and the local bootstrap
-  ceremony;
-- Clang on `PATH` for native C-family compilation;
-- macOS plus Xcode Command Line Tools for AppKit, Objective-C, and Swift probes.
+- [Bun](https://bun.sh/) 1.3.14 or newer, for the build and the repository's
+  tests;
+- Clang on `PATH`;
+- on macOS, Xcode Command Line Tools for AppKit, Objective-C, and Swift; on
+  Windows, llvm-mingw.
 
-The compiler has no third-party package dependencies. From the repository root,
-confirm the toolchain with:
+The compiler has no third-party package dependencies.
+
+## Build `z`
 
 ```sh
-bun --version
-clang --version
-bun run test
+bun run bootstrap
+export PATH="$PWD/.z-cache/bootstrap:$PATH"
+z version
 ```
 
-Use the focused commands in [Testing Z](testing.md) when working on one compiler
-subsystem. CI runs those same tiers independently.
+The build starts from Stage 0, the first compiler, which is written in
+TypeScript. Stage 0 emits generation one of the Z compiler, and generation one
+builds generation two in release mode. The build fails unless the C of both is
+byte-identical. The resulting `z` keeps its generated `.c` file for inspection
+and has the standard library beside it, which it finds relative to its own path.
+It needs neither Bun nor TypeScript.
+
+Run `bun run bootstrap` again after you change the compiler or pull changes.
+
+New language behavior lands only in `z`. Stage 0 is frozen, and refuses programs
+that use anything newer. `bun run z` runs it, which is needed for Swift targets
+and a few other programs: see
+[what still needs Stage 0](bootstrap-status.md#what-still-needs-stage-0).
+
+`bun run test` runs the repository's tests. Use the focused commands in
+[Testing Z](testing.md) when working on one compiler subsystem.
 
 ## Your first Z program
 
@@ -38,10 +53,10 @@ function main(): i32 {
 }
 ```
 
-Run it through the bootstrap CLI:
+Run it:
 
 ```sh
-bun run z run hello.zs
+z run hello.zs
 ```
 
 `main` is required for an executable entry point and returns the native process
@@ -77,32 +92,20 @@ the optimizer may remove work only when doing so preserves those choices.
 
 ## CLI commands
 
-The repository Stage-0 command accepts either a source file or a project
-directory where shown:
-
-```text
-z build <project-directory | z.json> [--release]
-z check <file.zs | project-directory | z.json> [--native-frontend] [--timings]
-z emit [file.zs | project-directory | z.json]
-z metadata [file.zs | project-directory | z.json]
-z run <file.zs | project-directory | z.json> [--release] [-- program arguments]
-z test <file.zs | project-directory | z.json>
-```
+Each command accepts a source file, a project directory, or a `z.json`, except
+that `z build` takes a project. Without a path, it uses the current directory.
 
 | Command | Purpose |
 | --- | --- |
-| `bun run z check file.zs` | Parse, type-check, and validate ownership without producing a binary |
-| `bun run z check path/to/project` | Check the `target.entry` selected by that project's `z.json`; the native `z` also checks everything its library exports |
-| `bun run z check file.zs --native-frontend --timings` | Run the opt-in hybrid native frontend and report parity timings |
-| `bun run z emit file.zs` | Print the generated C-family source for one source entry |
-| `bun run z emit path/to/project` | Print the generated C-family source selected by `target.entry` without writing artifacts |
-| `bun run z metadata path/to/project` | Print versioned checked public-symbol and public-call metadata for external tools |
-| `bun run z run file.zs` | Generate, compile, link, and execute a native binary |
-| `bun run z run path/to/project` | Run the executable target selected by that project's `z.json` |
-| `bun run z run path/to/project --release` | Run that target through an optimized native build |
-| `bun run z build path/to/project` | Build an executable, static library, or shared library into its public `build/` directory |
-| `bun run z build path/to/project --release` | Build the same target with optimization enabled |
-| `bun run z test path/to/project` | Run tests reachable from the selected entry without requiring `main` |
+| `z check file.zs` | Parse, type-check, and validate ownership without producing a binary |
+| `z check path/to/project` | The same for a project: its target's entry, and everything its library exports |
+| `z emit file.zs` | Print the generated C-family source |
+| `z emit path/to/project` | Print the source selected by `target.entry` without writing artifacts |
+| `z metadata path/to/project` | Print versioned checked public-symbol and public-call metadata for external tools |
+| `z run file.zs` | Generate, compile, link, and execute a native binary |
+| `z run path/to/project --release` | Run a project's executable target through an optimized native build |
+| `z build path/to/project` | Build an executable, static library, or shared library into its public `build/` directory |
+| `z test path/to/project` | Run tests reachable from the selected entry without requiring `main` |
 
 `z run` streams stdout and stderr while the program is alive, including during
 a native GUI event loop.
@@ -181,8 +184,7 @@ These requirements resolve from the package manifest and compose transitively.
 The consumer still owns its deployment target and any app-specific native
 artifacts.
 
-With the native `z` executable on `PATH`, project mode makes the current
-manifest authoritative:
+From inside a project, `.` selects its manifest:
 
 ```sh
 cd path/to/project
@@ -191,22 +193,13 @@ z run .
 z build .
 ```
 
-The repository's `bun run z` script itself runs from the repository package
-root, so pass it the project path instead:
-
-```sh
-bun run z check path/to/project
-bun run z run path/to/project
-bun run z build path/to/project
-```
-
 Passing a `.zs` path remains an explicit entry override. It uses the surrounding
 project's deployment and native-link settings but does not replace
 `target.entry`, which keeps focused smoke programs convenient:
 
 ```sh
-bun run z check path/to/project/smoke.zs
-bun run z run path/to/project/smoke.zs
+z check path/to/project/smoke.zs
+z run path/to/project/smoke.zs
 ```
 
 An executable build publishes the target's named native binary. The
@@ -240,48 +233,23 @@ The VS Code/Cursor extension associates every `z.json` with Z's bundled JSON
 Schema. Target fields, artifact kinds, native-link settings, and Swift settings
 therefore complete and validate while the manifest is edited. The compiler's
 path-existence, host-platform, and ABI checks remain authoritative at build
-time. Unknown manifest keys are rejected by the schema, Stage 0, and the native
-compiler so misspelled configuration cannot silently become a no-op.
+time. Unknown manifest keys are rejected by the schema and the compiler, so
+misspelled configuration cannot silently become a no-op.
 
-## Local native compiler
-
-The repository can turn the self-hosting fixed-point proof into a directly
-usable native compiler:
-
-```sh
-bun run bootstrap
-.z-cache/bootstrap/z check hello.zs
-.z-cache/bootstrap/z run hello.zs
-```
-
-The bootstrap command asks the trusted Stage 0 seed to emit generation one,
-strict-compiles it, then asks that native compiler to build generation two in
-release mode. It refuses publication unless generation-two C is byte-identical
-to the seed emission. The resulting executable is named `z`, retains its
-generated `.c` sidecar for inspection, and has the source-backed standard
-library beside it. `z` finds the library relative to its own executable path
-and reads native headers with the `clang` it finds, so modules such as
-`std/json`, ordinary commands, and native-header imports do not require Bun on
-`PATH`.
-
-This is a reproducible local bootstrap procedure, not a versioned compiler
-distribution. Bun remains necessary to create the first generation. A future
-release will ship trusted platform artifacts so end users do not perform this
-seed ceremony.
-
-The bootstrapped native command accepts the same project-directory forms for
-`check`, `run`, and `build`, alongside its explicit artifact surface:
+## Command details
 
 ```text
 z check [entry.zs | project-directory | z.json]
 z test [entry.zs | project-directory | z.json]
 z emit [entry.zs | project-directory | z.json]
 z metadata [entry.zs | project-directory | z.json] [--declarations]
-z emit <entry.zs> <output.c>                 # bootstrap compatibility
 z build [project-directory | z.json] [--release]
-z build <entry.zs> <output> [--release]      # bootstrap compatibility
 z run [entry.zs | project-directory | z.json] [--release] [-- args...]
+z lsp
 ```
+
+The bootstrap also uses `z emit <entry.zs> <output.c>` and
+`z build <entry.zs> <output> [--release]`.
 
 Given a project, `check`, `test`, and `metadata` cover its target's entry, its
 library's entry, and every `library.exports` file, whether or not an entry
@@ -311,40 +279,6 @@ it is safe; the next run makes what it needs again. Contracts whose headers or t
 changed are removed from both, at most once a day; see
 [the Foreign Interface IR](foreign-interface-ir.md).
 
-The native-frontend flag enables a deliberately narrow hybrid mode. Stage 0
-still produces the user-facing diagnostics first; after it succeeds, the native frontend
-receives the same canonical source-module batch, and its validated semantic
-graph must match before the check can succeed. The compiler indexes native local,
-selective-import, and namespace symbols from that graph; parity reuses the
-batch's existing stage-0 ASTs rather than parsing each module again. It also
-executes and checks every indexed binding/signature query; `--timings` reports
-that compiler-owned parity separately from native execution. During stage-zero
-semantic analysis, successful non-generic Z function, method, and explicit class
-constructor calls use their native callable contracts after source-level names
-are rebased onto the linked lowering declarations. For methods, that includes
-static/instance identity, visibility, and the `in`/`inout`/`move this` receiver
-capability enforced by the ordinary ownership engine. Non-generic aggregate
-construction, field access, and source enum variants likewise take their kind,
-field type/visibility/readonly state, and payload shape from native metadata.
-Explicit non-generic Z types nested inside closures, arrays, slices, `Option`,
-`Weak`, views, and `Task` annotations are recursively rebuilt through the native
-type index before becoming semantic local or block contracts.
-Stage zero independently verifies each contract. Direct generic functions,
-methods on generic owners, separately generic instance methods, separately
-generic static methods on non-generic owners, and generic constructors now share
-the native resolver's concrete substitution evidence. The fixed-point emitter
-also demand-specializes direct generic free-function calls, deduplicating
-inferred and explicit demands across imports and recursively propagating calls
-dependent on an enclosing generic-function specialization. It likewise
-materializes demanded generic ARC classes with synthesized allocation,
-specialized instance methods, atomic retain/release, custom cleanup, and
-ownership-bearing fields. Native failures are held
-until stage zero succeeds, so enabling the hybrid does not displace the existing
-diagnostic. The hybrid loads the native frontend as a shared library that it
-builds under `.z-cache/stage1-*`, named by a fingerprint of `compiler/src` and
-`compiler/frontend`; after building a new one it keeps the three most recently
-used builds of each kind and removes the rest.
-
 ## Source modules
 
 Declarations are private to a source file unless exported:
@@ -372,8 +306,9 @@ const CONFIG_REVISION = 1;
 ```
 
 Public constants require an explicit type. Private constants such as
-`CONFIG_REVISION` may infer one. The current literal-only tier deliberately has
-no module-level `let` or runtime module initialization.
+`CONFIG_REVISION` may infer one. A constant holds plain data: literals, struct
+literals, enum cases, fixed arrays, and other constants. There is no module-level
+`let` or runtime module initialization.
 
 Import namespaces, selected declarations, values, or aliases:
 
@@ -392,10 +327,10 @@ function main(): i32 {
 }
 ```
 
-Run the repository version with:
+Run the repository's version with:
 
 ```sh
-bun run z run examples/language/modules/main.zs
+z run examples/language/modules/main.zs
 ```
 
 ## Native modules
@@ -405,7 +340,7 @@ of truth:
 
 ```z
 import stdio from "stdio.h";
-import { sqlite3_open, sqlite3_close as closeDatabase } from "sqlite3.h";
+import { sqlite3_libversion_number as sqliteVersion } from "sqlite3.h";
 ```
 
 Namespace and selective imports do not introduce wrapper calls. Project-authored
@@ -438,8 +373,8 @@ The compiler applies that minimum version consistently while importing headers,
 checking native availability, compiling generated source, and building a local
 Swift target. APIs introduced after the minimum or obsoleted by it fail at the Z
 use site; applicable deprecations are warnings. Omitting both fields leaves
-versioned availability unchecked rather than guessing a target. Stage 0 accepts
-only the host platform and does not cross-compile.
+versioned availability unchecked rather than guessing a target. A program is
+built on the platform it runs on.
 
 `target.link.libraries` contains portable library names rather than raw linker
 flags: `"sqlite3"` becomes `-lsqlite3` for the current native toolchain. Names
@@ -505,7 +440,7 @@ cache key and reach header import. Stage 0 does not read `pkgConfig`.
 Run the macOS probe in project mode:
 
 ```sh
-bun run z run examples/interop/c/deployment-target
+z run examples/interop/c/deployment-target
 ```
 
 ## Editor setup
@@ -576,6 +511,5 @@ z lsp
 - Read the [C export design](c-exports.md) and run the
   [Z-to-C example](../examples/interop/c/z-export) for the executable scalar
   bidirectional interop slice.
-- Check [bootstrap status](bootstrap-status.md) before assuming a designed form
-  is executable in stage 0.
-- Use `bun run z emit ...` when learning how a Z construct maps to native code.
+- Check [bootstrap status](bootstrap-status.md) for the limits of a feature.
+- Use `z emit` when learning how a Z construct maps to native code.

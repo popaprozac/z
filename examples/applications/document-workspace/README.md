@@ -8,7 +8,7 @@ that every native lease is released when the workspace finishes.
 Run it from the repository root:
 
 ```sh
-bun run z run examples/applications/document-workspace/main.zs
+z run examples/applications/document-workspace/main.zs
 ```
 
 Expected shape:

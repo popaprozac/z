@@ -1,9 +1,8 @@
 # C Export Design
 
 Status: scalar functions, owned UTF-8 `String` inputs, borrowed `Slice<u8>` inputs, checked by-value C-layout
-structs, and fixed-representation C enums implemented in both the Stage-0 and
-fixed-point native compilers. Project-built libraries also publish a
-target-scoped runtime lifecycle and enter it around every public call.
+structs, and fixed-representation C enums are implemented. Project-built
+libraries also publish a target-scoped runtime lifecycle and enter it around every public call.
 
 This note defines the first direction for calling Z from C-family consumers.
 It complements header-first native imports: importing a header brings native
@@ -384,11 +383,11 @@ z build .
 z build . --release
 ```
 
-The repository Stage-0 wrapper runs from the package root, so its equivalent is:
+Or pass the project's path:
 
 ```sh
-bun run z build path/to/project
-bun run z build path/to/project --release
+z build path/to/project
+z build path/to/project --release
 ```
 
 The first command produces a debuggable library. `--release` selects optimized

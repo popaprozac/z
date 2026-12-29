@@ -298,7 +298,7 @@ bindings, in Z's ordinary capability vocabulary:
 ```z
 @thread(main)
 function apply(in config: Config, inout value: i32, buffer: Buffer): i32 {
-  value += config.increment;
+  value = value + config.increment;
   consume(move buffer);
   return value;
 }

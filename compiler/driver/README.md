@@ -82,8 +82,6 @@ nothing can be written: an entry module or a `z.json` that cannot be read.
 Without the flag, any error fails the command with exit 1, so `diagnostics` is
 always empty.
 
-This is still narrower than the Stage-0 compiler in language and foreign
-coverage even though it already has a more artifact-oriented command surface.
 The native driver finds the nearest `z.json`, requires a portable target name
 and `.zs` entry, and parses its kind, deployment, include-directory,
 link-directory, and library fields. Project-directory `check`, `test`, `run`,
@@ -99,10 +97,7 @@ and APIs removed at or before it are rejected before emission. When no platform
 is configured, the driver supplies its host platform, but never invents a minimum
 OS version. Deprecation warnings and remaining native availability composition
 are separate parity work; native subclass execution remains gated.
-Swift target preparation, broader foreign declaration records, cross-platform
-target selection, custom profiles, polished diagnostics, build-cache eviction,
-and the complete production command options remain with Stage 0
-until equivalent native paths are proven. Versioned shared-library policy,
+Swift target preparation remains with Stage 0. Versioned shared-library policy,
 Windows import-library publication, and header-only emission are not
 implemented yet. Project `emit` prints its selected complete translation unit
 without writing artifacts. `run` creates missing project-local cache parents
@@ -193,10 +188,9 @@ zero-initializes output storage, destroys partially produced values before a
 typed status propagates, narrows explicit null guards, and lowers
 `Option.fromNullable` without repeating the native producer call. A
 `borrowed;` pointer result becomes a nullable local view:
-it receives no cleanup and cannot escape or become owned `Option` storage. C++,
-Objective-C, Swift, unions, callbacks, owner-tied borrowed provenance, and richer
-`.zd` facts remain with Stage 0 until their raw records and
-normalized FIIR cross together.
+it receives no cleanup and cannot escape or become owned `Option` storage. The
+[declaration reference](../../docs/z-declarations.md) lists the `.zd` forms that
+still need Stage 0.
 After a load that read a header, at most once a day for each cache
 directory, the driver removes foreign artifacts whose recorded inputs changed;
 see [the Foreign Interface IR](../../docs/foreign-interface-ir.md).

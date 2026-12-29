@@ -18,7 +18,7 @@ main.zs -> generated/adapters.zs -> main.zs
            synthetic edge         authored import in generated source
 ```
 
-Both Stage 0 and the fixed-point native compiler reject it as a circular Z
+Both Stage 0 and the native compiler reject it as a circular Z
 module import. The reduced probe uses no AppKit, async machinery, or Zapp
 runtime: `Builder.register<T>` adapts an entry-defined `Payload` into an `i32`
 for the same receiver's internal `install` method. The base graph checks; both

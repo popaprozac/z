@@ -204,7 +204,7 @@ The dynamic tier accepts synchronous `(): void` and explicitly async
 fallible children locally with `attempt await` because its synchronous
 submitter has no task result through which to receive an unhandled error.
 The scope owns the submitted async root and all of its structured descendants.
-The fixed-point native compiler executes this explicit form as well. A scope
+The native compiler executes this explicit form as well. A scope
 created without an enclosing Z task owns an embedded serial executor on the
 current thread; it does not create an OS thread. `schedule(thread.main, ...)`
 still performs the declared placement, while `close()` drives and joins every
@@ -614,8 +614,7 @@ struct Job {
 }
 
 async function publish(sender: Sender<Job>): void throws ChannelClosed<Job> {
-  const job = Job({ id: 42 });
-  try await sender.send(move job);
+  try await sender.send(Job({ id: 42 }));
   sender.close();
 }
 

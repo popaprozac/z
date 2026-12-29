@@ -12,7 +12,7 @@ retains the handler, lookup returns an independently retained `Option<Handler>`,
 and the router releases every stored handler when its own ARC lifetime ends.
 
 ```sh
-bun run z run examples/applications/message-router/main.zs
+z run examples/applications/message-router/main.zs
 ```
 
 Expected output:
@@ -25,7 +25,7 @@ The companion native-callback entry sends a checked C callback through the
 same Z-owned router:
 
 ```sh
-bun run z run examples/applications/message-router/native-callback.zs
+z run examples/applications/message-router/native-callback.zs
 ```
 
 Here the adjacent `callbacks.h.zd` contract gives the C callback an owned,

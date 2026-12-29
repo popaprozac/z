@@ -7,7 +7,7 @@ process execution without a shell.
 Run it from the repository root:
 
 ```sh
-bun run z run examples/applications/source-stager/main.zs -- examples/language/basics/first.zs
+z run examples/applications/source-stager/main.zs -- examples/language/basics/first.zs
 ```
 
 The program copies the requested Z source into `.z-cache/self-host-input.zs`,

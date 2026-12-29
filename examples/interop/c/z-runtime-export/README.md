@@ -25,7 +25,7 @@ the shutdown race deterministic.
 From the repository root:
 
 ```sh
-bun run z build examples/interop/c/z-runtime-export
+z build examples/interop/c/z-runtime-export
 
 clang -std=c11 -Wall -Wextra -Werror -pthread \
   -I examples/interop/c/z-runtime-export \

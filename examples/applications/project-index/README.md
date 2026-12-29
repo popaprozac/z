@@ -21,19 +21,19 @@ The model deliberately combines recently landed language features:
 Run the deterministic ownership smoke test:
 
 ```sh
-bun run z run examples/applications/project-index/smoke.zs
+z run examples/applications/project-index/smoke.zs
 ```
 
 Run the fixed 4,000-entry Map/Set workload used to compare the former dense and
 current hashed storage without changing application source:
 
 ```sh
-bun run z run examples/applications/project-index/benchmark.zs
+z run examples/applications/project-index/benchmark.zs
 ```
 
 Index real files:
 
 ```sh
-bun run z run examples/applications/project-index/main.zs -- \
+z run examples/applications/project-index/main.zs -- \
   compiler/frontend/lexer.zs compiler/frontend/parser.zs
 ```
