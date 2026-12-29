@@ -3307,6 +3307,23 @@ expression, and it accepts a bare last expression.
 Integer arithmetic is checked. Intentional overflow uses explicit wrapping or
 saturating operations.
 
+The native compiler leaves out a check that can't fail. A `usize` or `u64` that
+starts at 0 and that one line raises by 1, at most once in each pass of one
+loop, can't get ahead of the number that counts the passes, so the loop is as
+fast as the same one in C:
+
+```zs
+let found: usize = 0;
+for (const item of items) {
+  if (item == wanted) { found = found + 1; }
+}
+```
+
+The loop is a `for` over a collection, or a `while` whose condition needs
+`at < end` for an index that every pass raises. A smaller type, another start, a
+second line that changes the number, or a closure that captures it keeps the
+check.
+
 ### Compile-time conditions
 
 `if comptime (condition)` chooses a branch while compiling, and only that
