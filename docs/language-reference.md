@@ -1790,9 +1790,69 @@ the place holds then. An awaited call and a task keep what they are lent in the
 same way, until they are done or cancelled.
 
 Only the object is kept, not what its fields contain. An item or a payload of
-another type, such as a `String` or a struct, is read where it is stored. Code
-that runs meanwhile must not change that collection or field through another
-name for the object; the compiler does not find this yet.
+another type, such as a `String` or a struct, is read where it is stored. A
+program that changes that collection or field while it is still being read stops,
+and names both lines:
+
+```zs
+class Log {
+  lines: Array<String>;
+
+  function clear(inout this): void {
+    this.lines = Array<String>();
+  }
+}
+
+function print(log: Log): void {
+  let same = log;
+  for (const line of log.lines) {
+    same.clear();
+    console.log(line);
+  }
+}
+```
+
+```
+Z runtime error: log.zs:5: this changes "lines", which the loop at log.zs:11 is still reading
+```
+
+A read ends when nothing uses it anymore, so the same loop is correct with the
+two statements in the other order:
+
+- a loop reads its item until the item's last use in each pass
+- a `match` reads its payload until the payload's last use in the arm
+- a `view` local and a map lookup read the place they came from until the
+  local's last use, and keep the object it is in until then
+- an expression reads the items, fields and `view`s it has already reached until
+  it is done with them, so `show(log.lines[0], shrink(log))` stops when `shrink`
+  removes the line
+- a call reads what it is lent with `in` until the function it runs last uses
+  it, or until it returns when the compiler doesn't know that function
+- an awaited call and a task read what they are lent until they are done or
+  cancelled
+
+A generator keeps a read while it waits in `yield`: the code that asks for the
+next value must not change what the generator uses after the wait. An item whose
+last use is in the `yield`, as in `yield copy line`, is done with before it.
+
+Take a `copy` first to use the old value after a change. Adding to a list, a set
+or a map during a loop over it is allowed, and the loop visits the new items. A
+call that is lent one of the list's items, or the list as a `Slice`, is
+different: adding can move the items, so it counts as a change. So does a map
+lookup that is still in use. The check covers the whole field:
+replacing `lines[3]` is a change of `lines`. Assigning a number frees nothing
+and is never one.
+
+A method that changes its struct, and a function with an `inout` parameter, work
+on the storage itself. While one runs, other code may change that storage too:
+only the loops, matches and calls inside it are reads. If the storage is an item
+of a list, or a `Slice` of one, the list has to keep its items where they are
+until the call returns, and what the call changes is a change of the list.
+
+The compiler checks a read only when something that can run during it may change
+the same storage. Every other read costs nothing. A checked read adds its address
+to a list that the thread keeps and takes it out again. A change that can break
+one looks through that list, which is empty most of the time.
 
 Cost: the reference count goes up once and down once for each object read from a
 field or an element. One that a local, a parameter, or `this` names needs

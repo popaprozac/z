@@ -4745,6 +4745,90 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(arrowTemporaries.status, 0, arrowTemporaries.stderr);
   assert.equal(arrowTemporaries.stdout.replace(/^(?:compiled|cache hit).*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.txt"), "utf8"));
+  // Two names for one object: a change through one of them is fine once nothing
+  // uses what the other is reading.
+  const readAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-changes-while-reading.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(readAndChanged.status, 0, readAndChanged.stderr);
+  assert.equal(readAndChanged.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-changes-while-reading.txt"), "utf8"));
+  // Before that it would leave a freed value, so the program stops there and
+  // names both lines.
+  const changeWhileReading = [
+    'import console from "std/console";',
+    'import { delay } from "std/time"; import { Generator } from "std/iteration";',
+    "function text(n: i32): String { return `text ${n}, long enough to be on the heap`; }",
+    "struct Row { cells: Array<String>;",
+    "  function show(app: App): void {",
+    "    for (const cell of this.cells) { wipe(app); console.log(cell); } }",
+    "  function take(inout this, in other: Row): void {",
+    "    this.cells.clear(); console.log(other.cells[0]); } }",
+    "class App { rows: Array<Row>; lines: Array<String>; last: Option<String>; function more(inout this): void { this.lines.push(text(9)); }",
+    "  function clear(inout this): void { this.lines.clear(); this.last = Option.none; }",
+    "  function wipe(inout this): void { this.rows[0].cells.clear(); }",
+    "  function grow(inout this): void { while (this.rows.length < 64) { this.rows.push(Row({ cells: Array<String>() })); } } }",
+    "function clear(app: App): void { let changed = app; changed.clear(); }",
+    "function wipe(app: App): void { let changed = app; changed.wipe(); }",
+    "function made(): App { return new App({ rows: Array<Row>(Row({ cells: Array<String>(text(1), text(2)) })),",
+    "  lines: Array<String>(text(3), text(4)), last: Option.some(text(5)) }); }",
+    "function print(in line: String, app: App): void { clear(app); console.log(line); }",
+    "async function size(in line: String): usize { await delay(5); return line.byteLength; }",
+    "async function clearSoon(app: App): void { await delay(1); clear(app); }",
+  ].join("\n");
+  const stopped: [string, string, RegExp][] = [
+    ["loop", "function main(): i32 { const app = made(); for (const line of app.lines) { clear(app); console.log(line); } return 0; }",
+      /main\.zs:10: this changes "lines", which the loop at main\.zs:20 is still reading/],
+    ["match", "function main(): i32 { const app = made(); match (in app.last) { some(held) => { clear(app); console.log(held); } none => {} } return 0; }",
+      /main\.zs:10: this changes "last", which the match at main\.zs:20 is still reading/],
+    ["call", "function both(left: App, right: App): void { print(left.lines[1], right); }\n"
+      + "function main(): i32 { const app = made(); both(app, app); return 0; }",
+      /main\.zs:10: this changes "lines", which the call at main\.zs:20 is still reading/],
+    ["method-of-an-element", "function main(): i32 { const app = made(); app.rows[0].show(app); return 0; }",
+      /main\.zs:11: this changes "(rows|cells)", which the call at main\.zs:20 is still reading/],
+    ["grown-list", "function main(): i32 { const app = made(); for (const cell of app.rows[0].cells) { let changed = app; changed.grow(); console.log(cell); } return 0; }",
+      /main\.zs:12: this changes "rows", which the loop at main\.zs:20 is still reading/],
+    ["one-item-lent-twice", "function take(left: App, right: App): void { let first = left; first.rows[0].take(right.rows[0]); }\n"
+      + "function main(): i32 { const app = made(); take(app, app); return 0; }",
+      /main\.zs:8: this changes "cells", which the call at main\.zs:20 is still reading/],
+    ["slice", "function empty(inout lines: Slice<String>): void { lines[0] = text(6); }\n"
+      + "struct Page { lines: Array<String>; function wipe(inout this): void { empty(inout this.lines); } }\n"
+      + "class Book { page: Page; }\n"
+      + "function read(left: Book, right: Book): void { let first = left; for (const line of right.page.lines) { first.page.wipe(); console.log(line); } }\n"
+      + "function main(): i32 { const book = new Book({ page: Page({ lines: Array<String>(text(3)) }) }); read(book, book); return 0; }",
+      /main\.zs:20: this changes "lines", which the loop at main\.zs:23 is still reading/],
+    ["grown-slice", "function show(lines: Slice<String>, app: App): void { for (const line of lines) { let changed = app; changed.more(); console.log(line); } }\n"
+      + "function both(left: App, right: App): void { show(left.lines, right); }\n"
+      + "function main(): i32 { const app = made(); both(app, app); return 0; }",
+      /main\.zs:9: this changes "lines", which the call at main\.zs:21 is still reading/],
+    ["awaited", "async function main(): i32 { const app = made(); const soon = task clearSoon(app); const n = await size(app.lines[1]); await soon; console.log(`${n}`); return 0; }",
+      /main\.zs:10: this changes "lines", which the call at main\.zs:20 is still reading/],
+    ["later-argument", "function shrink(app: App): i32 { clear(app); return 1; }\n"
+      + "function show(in line: String, n: i32): void { console.log(line); }\n"
+      + "function both(left: App, right: App): void { show(left.lines[0], shrink(right)); }\n"
+      + "function main(): i32 { const app = made(); both(app, app); return 0; }",
+      /main\.zs:10: this changes "lines", which the (call|expression) at main\.zs:22 is still reading/],
+    ["template", "function shrink(app: App): i32 { clear(app); return 1; }\n"
+      + "function both(left: App, right: App): void { console.log(`${left.lines[0]} ${shrink(right)}`); }\n"
+      + "function main(): i32 { const app = made(); both(app, app); return 0; }",
+      /main\.zs:10: this changes "lines", which the (call|expression) at main\.zs:21 is still reading/],
+    ["view", "function same(in row: Row): view Row { return view row; }\n"
+      + "function both(left: App, right: App): void { const row = same(left.rows[0]); let changed = right; changed.grow(); console.log(row.cells[0]); }\n"
+      + "function main(): i32 { const app = made(); both(app, app); return 0; }",
+      /main\.zs:12: this changes "rows", which the view at main\.zs:21 is still reading/],
+    ["generator", "function lines(app: App): Generator<i32> { for (const line of app.lines) { yield 1; console.log(line); } }\n"
+      + "function both(left: App, right: App): void { for (const n of lines(left)) { clear(right); console.log(`${n}`); } }\n"
+      + "function main(): i32 { const app = made(); both(app, app); return 0; }",
+      /main\.zs:10: this changes "lines", which the loop at main\.zs:20 is still reading/],
+  ];
+  for (const [name, body, message] of stopped) {
+    const program = resolve(directory, "changed-while-reading", name, "main.zs");
+    mkdirSync(dirname(program), { recursive: true });
+    writeFileSync(program, `${changeWhileReading}\n${body}\n`);
+    const run = spawnSync(driver, ["run", program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.notEqual(run.status, 0, `${name}: ${run.stdout}`);
+    assert.match(run.stderr, message, name);
+  }
   // A closure that can run again keeps the Option it captured, and releases what
   // it holds once.
   const capturedOption = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-captured-option-match.zs")], {
