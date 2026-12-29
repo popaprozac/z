@@ -34511,9 +34511,10 @@ function emitLoweredC(
     // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
     output.append("#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#if !defined(_DEFAULT_SOURCE)\n#define _DEFAULT_SOURCE 1\n#endif\n#endif\n");
   }
-  // The fields that a literal here leaves out are zero on purpose, which newer
-  // versions of clang warn about in C++.
-  output.append("#if defined(__cplusplus) && defined(__has_warning)\n#if __has_warning(\"-Wmissing-designated-field-initializers\")\n#pragma clang diagnostic ignored \"-Wmissing-designated-field-initializers\"\n#endif\n#endif\n");
+  // The fields that a literal here leaves out are zero on purpose, which clang
+  // can warn about in C++. Newer versions have a name for just that, and this
+  // one includes it.
+  output.append("#if defined(__cplusplus) && defined(__clang__)\n#pragma clang diagnostic ignored \"-Wmissing-field-initializers\"\n#endif\n");
   output.append("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
   if (programUsesCxxMoves(program)) {
     output.append("#if defined(__cplusplus)\n#include <memory>\n#include <new>\n#include <utility>\n");
