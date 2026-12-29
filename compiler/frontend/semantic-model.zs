@@ -568,8 +568,8 @@ export struct ModuleComCall {
   slot: String = "";
   // It returns an HRESULT, and a negative one is thrown.
   status: boolean = false;
-  // `value`, `text`, `hstring`, `bstr`, `handler`, `output` or `null`, for each
-  // argument after the object.
+  // `value`, `text`, `hstring`, `bstr`, `identity`, `handler`, `output` or
+  // `null`, for each argument after the object.
   arguments: Array<String> = Array<String>();
   handlers: Array<ModuleComHandler> = Array<ModuleComHandler>();
   outputs: Array<ModuleComOutput> = Array<ModuleComOutput>();
@@ -578,6 +578,11 @@ export struct ModuleComCall {
   result: String = "";
   // The C type of the variable that receives an output parameter.
   resultType: String = "";
+  // C's last two parameters are an interface's id and an untyped pointer to the
+  // object that has it. The caller names the interface as a type argument.
+  asks: boolean = false;
+  // The constant that holds the id, once a call has named the interface.
+  identity: String = "";
 }
 
 // Windows' texts that carry their length, and that only its own functions make

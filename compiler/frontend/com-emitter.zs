@@ -356,7 +356,10 @@ export function appendComFunction(
     const place = index + call.arguments.length;
     const whole = place >= parameterTypes.length
       && isCountedText(call.arguments[place - parameterTypes.length]);
+    const lent = place >= parameterTypes.length
+      && call.arguments[place - parameterTypes.length] == "identity";
     if (whole) output.append(`Z_String parameter_${index}`);
+    else if (lent) output.append(`const ${parameterTypes[index]} *parameter_${index}`);
     else output.append(filled ? `${parameterTypes[index]} *parameter_${index}` : `${parameterTypes[index]} parameter_${index}`);
     index = index + 1;
   }
@@ -408,7 +411,11 @@ export function appendComFunction(
     else output.append(kind == "output" ? `&output_${index + first}` : `parameter_${index + first}`);
     index = index + 1;
   }
-  if (outputs) output.append(index + first > 0 ? ", &result" : "&result");
+  if (outputs) {
+    if (index + first > 0) output.append(", ");
+    if (call.asks) output.append(`&${call.identity}, `);
+    output.append("&result");
+  }
   output.append(")");
   if (!call.status && call.result == "boolean") output.append(" != 0");
   output.append(";\n");

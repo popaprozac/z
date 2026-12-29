@@ -6850,6 +6850,36 @@ function isWindowsBoolean(in nativeType: String): boolean {
   return nativeType == "BOOL" || nativeType == "WINBOOL";
 }
 
+// The type of the id that a parameter takes, or "". Windows' headers pass the id
+// of an interface, a class, or a folder as a constant pointer to a constant
+// GUID. A pointer without that last `const` may be to an array of them.
+function identityTypeName(in declarations: RawForeignModuleDeclarations, in parameter: RawForeignParameter): String {
+  const resolved = resolvedParameterType(parameter);
+  if (compactNativeType(resolved) != "conststruct_GUID*const") return "";
+  // Its typedefs, such as IID and CLSID, are one type in Z.
+  for (const type of declarations.types) {
+    if (type.kind != "record") continue;
+    const record = match (in type.canonicalNativeName) {
+      some(name) => copy name;
+      none => "";
+    };
+    if (record == "_GUID") return copy type.qualifiedName;
+  }
+  return "";
+}
+
+// The type parameter of a call that gives the interface its caller names.
+export const askedInterface: String = "T";
+
+// Whether the last two parameters are an interface's id and the place for the
+// object that has it. The header says nothing else about the object's type.
+function asksForInterface(in parameters: Array<RawForeignParameter>, start: usize, count: usize): boolean {
+  if (count < 2) return false;
+  const asked = compactNativeType(parameters[start + count - 2].nativeType);
+  const place = resolvedParameterType(parameters[start + count - 1]);
+  return asked == "constIID*const" && compactNativeType(place) == "void**";
+}
+
 struct ComResult {
   typeName: String = "";
   kind: String = "";
@@ -7081,6 +7111,7 @@ function comParameter(
   let capability = "value";
   let kind = "value";
   const counted = countedText(parameter.nativeType, resolved);
+  const identity = identityTypeName(declarations, parameter);
   if (counted.byteLength > 0) {
     try requireTextFunctions(declarations, counted);
     typeName = "cstring";
@@ -7089,7 +7120,11 @@ function comParameter(
     typeName = "cstring";
     kind = "text";
   } else if (isWindowsBoolean(parameter.nativeType)) typeName = "boolean";
-  else {
+  else if (identity.byteLength > 0) {
+    typeName = copy identity;
+    capability = "in";
+    kind = "identity";
+  } else {
     const object = pointedInterface(types, interfaces, resolved);
     let handler = ModuleComHandler({
       argument: position, interfaceName: "", identity: "", parameters: Array<String>(),
@@ -7121,11 +7156,12 @@ function comParameter(
       }
     }
   }
+  const abiMode = kind == "identity" ? "in" : capability == "in" ? "inValue" : "value";
   call.arguments.push(kind);
   return NativeForeignParameterContract({
     name,
     capability: copy capability,
-    abiMode: capability == "in" ? "inValue" : "value",
+    abiMode,
     typeName,
     nullOnly: false,
     fixedValue: "",
@@ -7225,14 +7261,17 @@ function describedComParameter(
     });
   }
   let mapped = try comParameter(declarations, interfaces, parameter, position, inout types, inout call);
+  // C reads text and an id through a pointer, and a line may leave `in` off.
   const text = mapped.typeName == "cstring";
-  if (declared.capability != mapped.capability && !(text && declared.capability == "in")) {
+  const identity = mapped.abiMode == "in";
+  if (declared.capability != mapped.capability && !(text && declared.capability == "in")
+    && !(identity && declared.capability == "value")) {
     throw mapped.capability == "value"
       ? `parameter "${declared.name}" is passed by value; write ${declared.name}: _`
       : `parameter "${declared.name}" requires the ${mapped.capability} capability`;
   }
   if (declared.nullable) {
-    if (mapped.capability != "in") {
+    if (mapped.capability != "in" || identity) {
       throw `parameter "${declared.name}" cannot be sometimes null; write ${declared.name}: null when it always is`;
     }
     mapped.typeName = `${mapped.typeName} | null`;
@@ -7273,22 +7312,29 @@ function describedComFunction(
     if (declared.capability == "out") namesOutput = true;
   }
   const answers = returned == "HRESULT";
+  const asks = answers && asksForInterface(parameters, parameterStart, parameterCount);
+  // How many of C's parameters the result stands for.
+  const covered: usize = asks ? 2 : 1;
   let result = ComResult({});
-  if (answers && parameterCount > 0) {
+  if (asks) result = ComResult({ typeName: copy askedInterface, kind: "object", nativeType: "void *" });
+  else if (answers && parameterCount > 0) {
     match (comResult(declarations, interfaces, parameters[parameterStart + parameterCount - 1], inout types)) {
       some(output) => { result = output; }
       none => {}
     }
   }
   const listed = contract.parameters.length;
-  const givesResult = result.kind.byteLength > 0 && !namesOutput && listed + 1 == parameterCount;
+  if (asks && listed + covered > parameterCount) {
+    throw `a line for "${contract.name}" leaves off its last two parameters: the interface that a call names stands for them`;
+  }
+  const givesResult = result.kind.byteLength > 0 && (asks || !namesOutput) && listed + covered == parameterCount;
   if (listed != parameterCount && !givesResult) {
     throw `Z declaration for "${contract.name}" has ${listed} parameters but Clang reports ${parameterCount}`;
   }
   if (!givesResult && result.kind.byteLength > 0 && contract.parameters[listed - 1].capability != "out") {
     throw `"${contract.parameters[listed - 1].name}" is the output of "${contract.name}"; name it with out, or leave it off to get it as the result`;
   }
-  let call = ModuleComCall({ slot: copy slot, status: answers });
+  let call = ModuleComCall({ slot: copy slot, status: answers, asks });
   let returnType = "void";
   const written = view contract.returnTypeName;
   if (givesResult) {
@@ -7341,6 +7387,7 @@ function isComLine(
 ): boolean {
   const overload = view declarations.overloads[overloadIndex];
   if (overload.returnNativeType != "HRESULT" || declarations.cPlusPlus || overload.variadic) return false;
+  if (asksForInterface(declarations.parameters, overload.parameterStart, overload.parameterCount)) return true;
   if (contract.returnKind == "status") return contract.successValues.length == 0;
   if (contract.parameters.length + 1 != overload.parameterCount) return false;
   const last = view declarations.parameters[overload.parameterStart + overload.parameterCount - 1];
@@ -7396,7 +7443,13 @@ function comFunction(
   let count = parameterCount;
   let returnType = "void";
   if (status) {
-    if (count > 0) {
+    if (asksForInterface(parameters, parameterStart, count)) {
+      returnType = copy askedInterface;
+      call.asks = true;
+      call.result = "object";
+      call.resultType = "void *";
+      count = count - 2;
+    } else if (count > 0) {
       const result = comResult(declarations, interfaces, parameters[parameterStart + count - 1], inout types);
       match (result) {
         some(output) => {
@@ -7691,6 +7744,7 @@ export function normalizeForeignContractsAt(
       (
         declarations.types[indexedType].kind == "enum"
         || declarations.types[indexedType].kind == "scalar"
+        || declarations.types[indexedType].kind == "record"
       )
       && !constantTypeIndices.has(declarations.types[indexedType].typeName)
     ) {

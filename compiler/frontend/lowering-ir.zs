@@ -14120,8 +14120,10 @@ function foreignWrapperName(in resolution: ModuleCallResolution): String {
     || (resolution.foreignSuccessValues.length == 0 && !followsComRules(resolution.comCall)
       && !adaptsArguments(resolution))
   ) return "";
-  const name = `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
-  return resolution.comCall.slot.byteLength > 0 ? `${name}_${resolution.comCall.slot}` : copy name;
+  let name = `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
+  if (resolution.comCall.slot.byteLength > 0) name = `${name}_${resolution.comCall.slot}`;
+  if (resolution.comCall.identity.byteLength > 0) name = `${name}_${resolution.comCall.identity}`;
+  return name;
 }
 
 function resolvedCallTarget(

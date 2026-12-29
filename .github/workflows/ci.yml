@@ -321,7 +321,7 @@ jobs:
           # byte buffers whose lengths C keeps in several integer types, C's
           # `long`, whose width depends on the platform, values named after words
           # that Windows' headers define, and a program with a C++ header.
-          for program in native-com-objects native-com-handlers native-com-corrections native-windows-strings native-byte-buffers native-integer-types native-untyped-handles native-header-macro-names native-partial-structs native-cpp-throws; do
+          for program in native-com-objects native-com-handlers native-com-corrections native-com-ids native-windows-strings native-byte-buffers native-integer-types native-untyped-handles native-header-macro-names native-partial-structs native-cpp-throws; do
             (cd tests/fixtures && timeout 60 "$z" run $program.zs | tr -d '\r' | tee "$RUNNER_TEMP/$program.txt")
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
           done
@@ -333,7 +333,7 @@ jobs:
           # Windows' own COM objects, through its C headers.
           if [ "$RUNNER_OS" = Windows ]; then
             (cd tests/fixtures/native-com-windows && timeout 60 "$z" run . | tr -d '\r' | tee "$RUNNER_TEMP/com.txt")
-            printf '!first, !café 😀 4 1 true\nrunning true stream false\nno prefix -2147221010\nWindows.Foundation.Collections.PropertySet\n' > "$RUNNER_TEMP/com-expected.txt"
+            printf '!first, !café 😀 4 1 true\nrunning true stream false\nno prefix -2147221010\nWindows.Foundation.Collections.PropertySet\nshown 3 of 1 file true\nno list in it -2147467262\n' > "$RUNNER_TEMP/com-expected.txt"
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/com.txt" | diff "$RUNNER_TEMP/com-expected.txt" -
 
             # And its plain functions: SHA-256 of "abc", an algorithm that doesn't

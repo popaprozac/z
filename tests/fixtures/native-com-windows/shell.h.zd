@@ -1,0 +1,3 @@
+declare module "./shell.h" {
+  export function CoCreateInstance(rclsid: _, pUnkOuter: null, dwClsContext: _): _;
+}

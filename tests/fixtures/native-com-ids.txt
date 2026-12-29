@@ -1,0 +1,9 @@
+4 square 3
+3, square, no name -2147467262, no name -2147024809
+slots 2 list true
+squares 1 folder 70
+found 3
+promised true
+found nothing
+broken promise -2147467261
+left 0
