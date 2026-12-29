@@ -20919,7 +20919,7 @@ function lowerExpressionNode(
       ) {
         match (importedValueStructIndex(importedTypes, constructionName)) {
           some(_) => importedValueConstruction = true;
-          none => {}
+          none => importedValueConstruction = importedStructIsForeign(importedTypes, constructionName);
         }
       }
       if (
@@ -21386,7 +21386,13 @@ function lowerExpressionNode(
             for (const field of imported.fields) {
               if (containsString(labels, field.name)) continue;
               let value: usize = 0;
-              if (field.defaultTarget.byteLength > 0) {
+              if (imported.kind == LoweredTypeKind.foreignStructType) {
+                // C makes a field that its literal leaves out zero, one that Z
+                // has no type for included.
+                if (field.defaultTarget.byteLength == 0) continue;
+                value = pushExpression(inout output, LoweredExpressionKind.foreignValue,
+                  field.defaultTarget, Array<usize>(), Array<String>());
+              } else if (field.defaultTarget.byteLength > 0) {
                 const callee = pushExpression(
                   inout output,
                   LoweredExpressionKind.localValue,
@@ -41489,7 +41495,7 @@ function importedTypesForModule(
                 type: fieldType,
                 optionalField: false,
                 borrowedView: false,
-                defaultTarget: "",
+                defaultTarget: field.foreignSize ? `sizeof(${signature.foreignNativeName})` : "",
               }));
             }
             types.push(LoweredImportedType({

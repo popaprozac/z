@@ -321,7 +321,7 @@ jobs:
           # byte buffers whose lengths C keeps in several integer types, C's
           # `long`, whose width depends on the platform, and values named after
           # words that Windows' headers define.
-          for program in native-com-objects native-com-handlers native-com-corrections native-byte-buffers native-integer-types native-untyped-handles native-header-macro-names; do
+          for program in native-com-objects native-com-handlers native-com-corrections native-byte-buffers native-integer-types native-untyped-handles native-header-macro-names native-partial-structs; do
             (cd tests/fixtures && timeout 60 "$z" run $program.zs | tr -d '\r' | tee "$RUNNER_TEMP/$program.txt")
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
           done

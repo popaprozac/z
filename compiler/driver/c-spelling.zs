@@ -125,6 +125,26 @@ export function declaredSpelling(in spelling: String): String {
   return plainSpelling(spelling);
 }
 
+// Whether a type's own pointer is marked `_Nonnull`, as in `char * _Nonnull` and
+// `void (* _Nonnull)(int)`. One inside it, as in `void (*)(char * _Nonnull)`, says
+// nothing about the value.
+export function neverNull(in spelling: String): boolean {
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index < spelling.byteLength) {
+    const byte = spelling.byteAt(index);
+    if (byte == 40) {
+      start = index;
+      while (index < spelling.byteLength && spelling.byteAt(index) != 41) { index = index + 1; }
+      break;
+    }
+    index = index + 1;
+    if (byte == 42) start = index;
+  }
+  const outermost = spelling.copyBytes(start, index);
+  return nativeSpellingHasWord(outermost, "_Nonnull");
+}
+
 // The Z type of a C builtin type, `void` included, or an empty string.
 export function builtinTypeName(in spelling: String, longWidth: usize): String {
   const name = withoutQualifiers(spelling);

@@ -11,8 +11,9 @@ import {
   builtinTypeName,
   declaredSpelling,
   handleSpelling,
-  plainSpelling,
+  neverNull,
   noteWideTypedef,
+  plainSpelling,
   pointsToStruct,
   resolvedParameterSpelling,
   returnSpelling,
@@ -677,7 +678,8 @@ function appendType(inout output: TextBuffer, inout header: CHeader, index: usiz
     const written = plainSpelling(header.nodes[field].written);
     const text = textSpelling(header.typedefs, written);
     const spelling = match (in text) { some(resolved) => copy resolved; none => copy written; };
-    appendText(inout output, spelling);
+    if (neverNull(header.nodes[field].written)) appendText(inout output, `${spelling} _Nonnull`);
+    else appendText(inout output, spelling);
     const fieldSource = nodeSource(header.nodes[field]);
     appendSource(inout output, fieldSource);
     output.append("\n");
