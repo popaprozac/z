@@ -20319,6 +20319,9 @@ function lowerExpressionNode(
                   }
                   none => {}
                 }
+              } else {
+                argument = try lendLookupKey(program, importedTypes, evidence, tree,
+                  receiverValueTypeName, argumentInput, argument, inout output);
               }
               children.push(argument);
             }
@@ -20458,6 +20461,9 @@ function lowerExpressionNode(
                   }
                   none => {}
                 }
+              } else {
+                value = try lendLookupKey(program, importedTypes, evidence, tree,
+                  receiverValueTypeName, argumentInput, value, inout output);
               }
               children.push(value);
               argument = argument + 1;
@@ -20907,9 +20913,10 @@ function lowerExpressionNode(
       let children = Array<usize>();
       children.push(receiver);
       let argument: usize = 1;
+      const takesText = tree.nodes[calleeInput].value == "append" || tree.nodes[calleeInput].value == "appendBytes";
       while (argument < tree.nodes[index].children.length) {
         const argumentInput = tree.nodes[index].children[argument];
-        const value = try lowerExpression(
+        let value = try lowerExpression(
           program,
           importedTypes,
           evidence,
@@ -20917,6 +20924,9 @@ function lowerExpressionNode(
           argumentInput,
           inout output
         );
+        if (takesText && argument == 1) {
+          value = lendReadText(program, importedTypes, evidence, tree, argumentInput, value, inout output);
+        }
         children.push(value);
         argument = argument + 1;
       }
@@ -27396,6 +27406,81 @@ function lendTestText(
   return pushExpression(
     inout output, LoweredExpressionKind.borrowedTemporary,
     "String", Array<usize>(value), Array<String>()
+  );
+}
+
+// Whether an expression makesUnownedText names lends what another place owns
+// after all: a call that returns a view, a `??` that lends its payload, or a
+// conditional of such.
+function lendsStoredValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize
+): boolean {
+  if (tree.nodes[input].kind == ExpressionKind.conditionalExpression && tree.nodes[input].children.length == 3) {
+    return lendsStoredValue(program, importedTypes, evidence, tree, tree.nodes[input].children[1])
+      || lendsStoredValue(program, importedTypes, evidence, tree, tree.nodes[input].children[2]);
+  }
+  const called = tree.nodes[input].kind == ExpressionKind.callExpression;
+  if (!called && tree.nodes[input].kind != ExpressionKind.binaryExpression) return false;
+  const madeType = called
+    ? resolvedCallReturnTypeName(evidence, tree, input)
+    : evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input);
+  return match (in madeType) {
+    some(typeName) => stringStartsWith(typeName, "view ");
+    none => false;
+  };
+}
+
+// A String made for a built-in method that only reads it: a TextBuffer copies
+// its bytes, and a Map or a Set compares it with the keys it has.
+function lendReadText(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (lendsStoredValue(program, importedTypes, evidence, tree, input)) return value;
+  return lendTestText(tree, input, "String", value, inout output);
+}
+
+// The key a Map or a Set looks for. One made for the call, such as
+// `seen.has(Point({ name: read() }))`, is the statement's to release too.
+function lendLookupKey(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  in collectionTypeName: String,
+  input: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const keyTypeName = match (genericTypeShape(collectionTypeName)) {
+    some(generic) => copy generic.arguments[0];
+    none => return value;
+  };
+  const keyType = try lowerModuleTypeName(program, importedTypes, keyTypeName);
+  if (keyType.kind == LoweredTypeKind.stringType) {
+    return lendReadText(program, importedTypes, evidence, tree, input, value, inout output);
+  }
+  if (!moduleTypeNeedsCleanup(program, importedTypes, keyType)
+    || !makesUnownedText(tree, input) || !unownedTextIsFresh(tree, input, value, output)
+    || lendsStoredValue(program, importedTypes, evidence, tree, input)) return value;
+  // shortcut: a conditional that picks a stored key is left alone, as one with
+  // only made keys is held; hold both once a conditional can own a stored arm.
+  if (tree.nodes[input].kind == ExpressionKind.conditionalExpression
+    && (!makesUnownedText(tree, tree.nodes[input].children[1])
+      || !makesUnownedText(tree, tree.nodes[input].children[2]))) return value;
+  const held = keyType.kind == LoweredTypeKind.classType ? "class" : "discarded";
+  return pushExpression(
+    inout output, LoweredExpressionKind.borrowedTemporary,
+    keyType.name, Array<usize>(value), Array<String>(held)
   );
 }
 

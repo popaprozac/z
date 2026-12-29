@@ -1676,10 +1676,11 @@ Arguments run left to right, and the temporary is made at its own place among
 them. It is destroyed exactly once after the call, including when the call
 throws. An operand that `&&`, `||`, or `?:` skips creates no temporary. This
 applies to function, method, and constructor calls and to calls through
-function values. A directly awaited call keeps the temporary in the task frame
-until the child completes; a hot `task` child still requires named,
-address-stable storage. `inout`/`out` still require explicit mutable caller
-storage.
+function values, and to a text or a key that a built-in method only reads, as in
+`buffer.append(describe(item))` and `seen.has(key(3))`. A directly awaited call
+keeps the temporary in the task frame until the child completes; a hot `task`
+child still requires named, address-stable storage. `inout`/`out` still require
+explicit mutable caller storage.
 
 Within one call, borrows and moves of the same storage must not overlap unless
 all are read-only (`in`). A by-value argument that copies takes no part in
