@@ -22,6 +22,7 @@ and lets Clang turn that into a program.
 | C | Functions, structs, enums, macros, callbacks, and byte buffers straight from a header; ownership and errors from a `.zd` |
 | Objective-C | Objects, blocks, protocols, native subclasses, and `NSError` methods as throwing functions |
 | Windows | COM objects, asked for by interface, and event handlers from their C headers, `HSTRING`, `BSTR`, and UTF-16 text and paths |
+| Linux | GTK's objects, widget types, and signals from its C headers and a `.zd` |
 | C++ and Swift | Selected C++ values, methods, and move-only resources; Swift through the headers it generates |
 | Tools | `check`, `run`, `build`, `test`, `emit`, and `metadata`, and a language server for VS Code and Cursor |
 

@@ -2,7 +2,7 @@
 title: Windows and COM
 description: Call Windows functions and COM objects from their C headers, with text, ownership, and errors handled.
 sidebar:
-  order: 7
+  order: 8
 ---
 
 Z reads Windows' own C headers, as it does any other. A COM interface in such a
@@ -159,4 +159,4 @@ for the call, and a handler is one small object. Z adds no lookup and no runtime
 library.
 :::
 
-Next: [C++ interop](/interop/cpp/).
+Next: [Linux and GTK](/interop/linux-and-gtk/).

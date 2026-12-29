@@ -152,6 +152,8 @@ Continue through the complete progression:
 2. [Z declaration contracts](/interop/z-declaration-contracts/)
 3. [Unsafe native calls](/interop/unsafe-native-calls/)
 4. [Raw native source](/interop/raw-native-source/)
-5. [Objective-C](/interop/objective-c/), [Windows and COM](/interop/windows-and-com/),
-   [C++](/interop/cpp/), and [Swift](/interop/swift/)
-6. [Exporting Z through C](/interop/exporting-z-through-c/)
+5. [Platforms](/interop/platforms/): what macOS, Windows, and Linux each ask for
+6. [Objective-C](/interop/objective-c/), [Windows and COM](/interop/windows-and-com/),
+   [Linux and GTK](/interop/linux-and-gtk/), [C++](/interop/cpp/), and
+   [Swift](/interop/swift/)
+7. [Exporting Z through C](/interop/exporting-z-through-c/)

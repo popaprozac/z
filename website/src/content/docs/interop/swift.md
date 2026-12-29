@@ -2,7 +2,7 @@
 title: Swift interop
 description: Consume Swift through generated Objective-C and C++ compatibility interfaces while preserving ownership and async facts.
 sidebar:
-  order: 9
+  order: 11
 ---
 
 Swift interop currently uses interfaces Swift itself knows how to generate. Z

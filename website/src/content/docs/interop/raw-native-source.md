@@ -142,4 +142,4 @@ the native body.
 Runnable example:
 [raw native boundary](https://github.com/popaprozac/z/blob/main/examples/interop/raw/native-boundary.zs).
 
-Next: [Objective-C interop](/interop/objective-c/).
+Next: [Platforms](/interop/platforms/).

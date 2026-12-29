@@ -2,7 +2,7 @@
 title: Objective-C interop
 description: Use AppKit and other Objective-C frameworks directly while making ARC, protocols, target/action, and main-thread rules explicit.
 sidebar:
-  order: 6
+  order: 7
 ---
 
 Ordinary Objective-C starts with an ordinary header import:
