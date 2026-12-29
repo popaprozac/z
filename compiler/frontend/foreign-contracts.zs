@@ -1,4 +1,5 @@
 import {
+  RawForeignCxxMember,
   RawForeignModuleDeclarations,
   RawForeignObjCAvailability,
   RawForeignObjCMethod,
@@ -17,6 +18,7 @@ import {
 import {
   ModuleComCall,
   ModuleComHandler,
+  ModuleLeftOutMethod,
   ModuleComOutput,
   ModuleFunctionSignature,
   ModuleTypeParameterConstraint,
@@ -273,8 +275,12 @@ export struct NativeForeignTypeContract {
   // over `z_value` that asks an object whether it is one, or "" when nothing can.
   parent: String = "";
   test: String = "";
-  // A COM interface's methods.
+  // A COM interface's methods, and those Z cannot call.
   methods: Array<NativeForeignFunctionContract> = Array<NativeForeignFunctionContract>();
+  leftOutMethods: Array<ModuleLeftOutMethod> = Array<ModuleLeftOutMethod>();
+  // The kind (ModuleComHandler) that a line for a handler's Invoke gives each
+  // argument that C can leave out, and "" for the others.
+  handlerArguments: Array<String> = Array<String>();
 }
 
 // One representable constructor, static method, or method overload.
@@ -6724,6 +6730,57 @@ function statusTypeName(in types: Array<NativeForeignTypeContract>): String {
   };
 }
 
+// Why Z leaves out a COM method that takes `parameter`.
+function untypedArgument(in parameter: RawForeignParameter, position: usize): String {
+  const name = match (in parameter.name) {
+    some(written) => `"${written}"`;
+    none => `${position + 1}`;
+  };
+  return `argument ${name} (${parameter.nativeType}) has no type in Z`;
+}
+
+// What the line for a handler's Invoke says of each argument that C can leave
+// out. The caller gives them, so nothing else about them can be written.
+function handlerArgumentKinds(
+  in line: RawForeignFunctionContract,
+  in declarations: RawForeignModuleDeclarations,
+  in interfaces: Map<String, usize>,
+  in invoke: RawForeignCxxMember,
+  inout types: Array<NativeForeignTypeContract>
+): Array<String> throws String {
+  let kinds = Array<String>();
+  let afterStatus = false;
+  let position: usize = 0;
+  while (position < line.parameters.length && position < invoke.parameterCount) {
+    const declared = view line.parameters[position];
+    const parameter = view declarations.cxxMemberParameters[invoke.parameterStart + position];
+    position = position + 1;
+    const resolved = resolvedParameterType(parameter);
+    const object = pointedInterface(types, interfaces, resolved);
+    let pointer = object.byteLength > 0;
+    if (!pointer) {
+      const handle = passedHandleName(parameter.nativeType, resolved, inout types);
+      pointer = handle.byteLength > 0;
+    }
+    if (parameter.nativeType == "HRESULT") afterStatus = true;
+    if (!pointer) {
+      if (declared.nullable || declared.nullOnly) {
+        throw `argument "${declared.name}" of a handler cannot be null in Z; write ${declared.name}: _, and null text comes as an empty one`;
+      }
+      kinds.push("");
+      continue;
+    }
+    if (declared.nullOnly) {
+      throw `argument "${declared.name}" of a handler comes from its caller; write in ${declared.name}: _ | null`;
+    }
+    if (object.byteLength > 0 && afterStatus && !declared.nullable) {
+      throw `argument "${declared.name}" is missing when the status is a failure; write in ${declared.name}: _ | null`;
+    }
+    kinds.push(declared.nullable ? "maybe" : "object");
+  }
+  return kinds;
+}
+
 // The type of the closure that `interfaceName` stands for, when Invoke is the
 // interface's only method, or "". `handler` gets what generated C needs.
 function comHandlerType(
@@ -6747,7 +6804,11 @@ function comHandlerType(
     some(found) => found;
     none => types.length;
   };
-  if (place < types.length) handler.identity = copy types[place].test;
+  let told = Array<String>();
+  if (place < types.length) {
+    handler.identity = copy types[place].test;
+    told = copy types[place].handlerArguments;
+  }
   let modes = Array<String>();
   let parameterTypes = Array<String>();
   // What comes with a failed status is missing.
@@ -6771,11 +6832,20 @@ function comHandlerType(
     } else if (object.byteLength > 0) {
       // An event without details passes null for them, as a bare IUnknown.
       kind = afterStatus || object == "IUnknown" ? "maybe" : "object";
+      if (position < told.length) kind = copy told[position];
       typeName = kind == "maybe" ? `view ${object} | null` : `view ${object}`;
     } else {
       const handle = passedHandleName(parameter.nativeType, resolved, inout types);
-      if (handle.byteLength > 0) typeName = `view ${handle} | null`;
-      else typeName = try foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
+      if (handle.byteLength > 0) {
+        if (position < told.length) kind = copy told[position];
+        typeName = kind == "object" ? `view ${handle}` : `view ${handle} | null`;
+      } else {
+        const value = attempt foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
+        match (value) {
+          success(name) => { typeName = name; }
+          failure(_) => throw `its handler's ${untypedArgument(parameter, position)}`;
+        }
+      }
     }
     handler.parameters.push(`${kind}:${parameter.nativeType}`);
     parameterTypes.push(typeName);
@@ -6832,7 +6902,13 @@ function comParameter(
     else typeName = passedHandleName(parameter.nativeType, resolved, inout types);
     if (typeName.byteLength > 0 && kind != "handler") capability = "in";
     else if (kind == "handler") capability = "move";
-    else typeName = try foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
+    else {
+      const value = attempt foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
+      match (value) {
+        success(mapped) => { typeName = mapped; }
+        failure(_) => throw `its ${untypedArgument(parameter, position)}`;
+      }
+    }
   }
   call.arguments.push(kind);
   return NativeForeignParameterContract({
@@ -7083,7 +7159,11 @@ function comFunction(
     returnType = "boolean";
     call.result = "boolean";
   } else {
-    returnType = try foreignValueTypeName(declarations, types, returned, returnedCanonical);
+    const answer = attempt foreignValueTypeName(declarations, types, returned, returnedCanonical);
+    match (answer) {
+      success(typeName) => { returnType = typeName; }
+      failure(_) => throw `its result (${returned}) has no type in Z`;
+    }
     if (returnType != "void") call.result = "value";
   }
   let mapped = Array<NativeForeignParameterContract>();
@@ -7141,8 +7221,25 @@ function collectInterfaceMethods(
     places.set(copy line.name, named.length);
     named.push(false);
   }
+  // A method that takes a handler needs to know what the handler's line says.
+  for (const declaration of declarations.types) {
+    if (lines.length == 0 || declaration.kind != "interface" || declaration.memberCount != 1) continue;
+    const invoke = view declarations.cxxMembers[declaration.memberStart];
+    if (invoke.name != "Invoke" || invoke.returnNativeType != "HRESULT") continue;
+    const line = comLineFor(lines, places, interfaces, types, declaration.nativeName, "Invoke");
+    if (line == lines.length) continue;
+    place = ContractPlace({ line: lines[line].line, column: lines[line].column });
+    const kinds = try handlerArgumentKinds(lines[line], declarations, interfaces, invoke, inout types);
+    const known = interfaces.get(declaration.nativeName);
+    const handler: usize = match (in known) {
+      some(found) => found;
+      none => types.length;
+    };
+    if (handler < types.length) types[handler].handlerArguments = kinds;
+  }
   for (const declaration of declarations.types) {
     if (declaration.kind != "interface") continue;
+    let leftOut = Array<ModuleLeftOutMethod>();
     let methods = Array<NativeForeignFunctionContract>();
     let index: usize = 0;
     while (index < declaration.memberCount) {
@@ -7158,13 +7255,16 @@ function collectInterfaceMethods(
           member.parameterCount, declarations.cxxMemberParameters, inout types));
         continue;
       }
-      if (member.variadic) continue;
+      if (member.variadic) {
+        leftOut.push(ModuleLeftOutMethod({ name: copy member.name, reason: "it takes any number of C arguments" }));
+        continue;
+      }
       const method = attempt comFunction(declarations, interfaces, member.name, member.nativeName, member.nativeName,
         member.returnNativeType, member.returnCanonicalNativeType, member.parameterStart, member.parameterCount,
         declarations.cxxMemberParameters, inout types);
       match (method) {
         success(contract) => methods.push(contract);
-        failure(_) => {}
+        failure(reason) => leftOut.push(ModuleLeftOutMethod({ name: copy member.name, reason }));
       }
     }
     const known = interfaces.get(declaration.nativeName);
@@ -7172,7 +7272,10 @@ function collectInterfaceMethods(
       some(found) => found;
       none => types.length;
     };
-    if (owner < types.length) types[owner].methods = methods;
+    if (owner < types.length) {
+      types[owner].methods = methods;
+      types[owner].leftOutMethods = leftOut;
+    }
   }
   let unnamed: usize = 0;
   while (unnamed < lines.length) {

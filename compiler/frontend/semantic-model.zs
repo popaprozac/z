@@ -773,6 +773,12 @@ export struct ModuleTypeParameterConstraint {
   traitName: String;
 }
 
+// A method that Z cannot call, and why.
+export struct ModuleLeftOutMethod {
+  name: String;
+  reason: String;
+}
+
 // Resolved signatures are immutable evidence. Imports may share the same
 // signature without sharing module-local names, locations, or visibility.
 // Source-body refinements publish a replacement instead of mutating aliases.
@@ -825,6 +831,8 @@ export readonly class ModuleTypeSignature {
   // Retain rejected ABI declarations for subclass validation without making
   // them available through ordinary method lookup or completion.
   foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>;
+  // The methods of a COM interface that Z cannot call, for the error that says so.
+  foreignLeftOutMethods: Array<ModuleLeftOutMethod>;
   foreignObjCProtocolName: String;
 }
 
@@ -870,6 +878,7 @@ export function moduleTypeSignatureWithMethods(
     foreignObjCThreadShare: signature.foreignObjCThreadShare,
     foreignObjCAvailability: copy signature.foreignObjCAvailability,
     foreignObjCUnrepresentableMethods: copy signature.foreignObjCUnrepresentableMethods,
+    foreignLeftOutMethods: copy signature.foreignLeftOutMethods,
     foreignObjCProtocolName: copy signature.foreignObjCProtocolName,
   });
 }

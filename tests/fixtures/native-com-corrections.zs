@@ -96,11 +96,22 @@ function functions(): void throws com.HRESULT {
   });
 }
 
+// A line for a handler's Invoke says which arguments may be null.
+function handlers(): void throws com.HRESULT {
+  const root = try com.CreateNode("root");
+  try com.PaintNode(root, false, (node, brush, icon, note): void throws com.HRESULT => {
+    const has = com.node_is_icon(icon);
+    if (node == null) console.log(`stopped "${note}" ${has}`);
+    else console.log(`${note} ${try node.get_Name()} ${has}`);
+  });
+}
+
 function main(): i32 {
   match (attempt parents()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt icons()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt codes()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt outputs()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt handlers()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt functions()) { success => {} failure(status) => console.log(`thrown ${status}`); }
   console.log(`left ${com.node_live_objects()} ${com.node_live_texts()}`);
   return 0;

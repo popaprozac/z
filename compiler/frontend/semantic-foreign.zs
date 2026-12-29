@@ -22,6 +22,7 @@ import {
   ModuleForeignUnionVariantSignature,
   ModuleFunctionSignature,
   ModuleFieldSignature,
+  ModuleLeftOutMethod,
   ModuleMethodSignature,
   ModuleObjCAvailabilitySignature,
   ModuleObjCParameterProtocolSignature,
@@ -586,6 +587,7 @@ function objcInterfaceTypeSignature(
     foreignObjCThreadShare: interface_.threadShare,
     foreignObjCAvailability: availability,
     foreignObjCUnrepresentableMethods: unrepresentableMethods,
+    foreignLeftOutMethods: Array<ModuleLeftOutMethod>(),
     deinitThreadAny: false,
     constructorVisibility: "public",
     foreignCanonicalNativeName: "",
@@ -681,6 +683,7 @@ function objcProtocolTypeSignature(
     foreignObjCThreadShare: false,
     foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
     foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
+    foreignLeftOutMethods: Array<ModuleLeftOutMethod>(),
   });
 }
 
@@ -1451,6 +1454,7 @@ function foreignTypeSignature(
     foreignObjCThreadShare: false,
     foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
     foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
+    foreignLeftOutMethods: copy type.leftOutMethods,
     foreignObjCProtocolName: "",
   });
 }

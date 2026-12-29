@@ -1879,6 +1879,22 @@ function aliasedVariantOwner(in modules: Array<ResolvedModule>, moduleIndex: usi
   };
 }
 
+// Why the COM interface `ownerType` lacks a method its header has, or "".
+function leftOutMethodReason(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in ownerType: String, in methodName: String
+): String {
+  match (inferredTypeSymbolLocation(modules, moduleIndex, ownerType)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => for (const method of signature.foreignLeftOutMethods) {
+        if (method.name == methodName) return copy method.reason;
+      }
+      none => {}
+    }
+    none => {}
+  }
+  return "";
+}
+
 function untypedResultError(
   in module: ParsedModule, in tree: ExpressionTree, index: usize, in variant: String
 ): ModuleResolveError {
@@ -19189,6 +19205,20 @@ function inferExpressionNodeKind(
               || typeIsZTrait(modules, moduleIndex, ownerType)) {
               let methodKind = "";
               if (staticMethod) methodKind = "static ";
+              const leftOut = leftOutMethodReason(modules, moduleIndex, ownerType, methodName);
+              if (leftOut.byteLength > 0) {
+                let missing = resolutionError(
+                  ModuleResolveErrorKind.unknownMember,
+                  module.path,
+                  `type ${ownerType} has no method ${methodName}: Z leaves it out, as ${leftOut}`,
+                  tree.nodes[calleeIndex].line,
+                  tree.nodes[calleeIndex].column
+                );
+                if (stringStartsWith(leftOut, "its argument \"")) {
+                  missing.help = "a line for the method in the header's `.zd` can say that an argument is an output, or is always null";
+                }
+                throw missing;
+              }
               throw resolutionError(
                 ModuleResolveErrorKind.unknownMember,
                 module.path,
