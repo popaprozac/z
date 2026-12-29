@@ -222,16 +222,12 @@ test("checks view results and numeric constant conversions in both compilers", (
     struct Lib { docs: Array<Doc>; METHOD }
   `;
   const viewCases: [string, string, RegExp][] = [
-    ["function title(): view String { return this.docs[0].title; }", "",
-      /the first view tier requires a concrete Z struct target/],
     ["function first(inout this): view Doc { return this.docs[0]; }", "",
       /a view return requires a synchronous, non-throwing borrowed instance method/],
     ["static function first(in lib: Lib): view Doc { return lib.docs[0]; }", "",
       /a view return requires a synchronous, non-throwing borrowed instance method/],
     ["", "async function pick(in lib: Lib): view Doc { return lib.docs[0]; }",
       /a parameter-provenanced view result requires a synchronous, non-throwing Z function/],
-    ["", "function longest(in lib: Lib): view String { return lib.docs[0].title; }",
-      /the first parameter-view tier requires a concrete Z struct or borrowed native handle target/],
   ];
   for (const [method, declaration, message] of viewCases) {
     rejects(`${prelude.replace("METHOD", method)}

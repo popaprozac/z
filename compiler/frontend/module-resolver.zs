@@ -23,6 +23,7 @@ import {
   resolveModuleOrder,
 } from "./module-graph.zs";
 import { isStandardModuleHeader } from "./module-paths.zs";
+import { appendReturnedTextRoots } from "./module-signatures.zs";
 import {
   ParsedModule,
   ParsedModuleBatch,
@@ -180,6 +181,7 @@ import {
   liveViewBindingForOwner,
   liveViewBindingForStoragePath,
   sharedCaptureBindingName,
+  textPartBindingName,
   activeTaskLoanConflict,
   bindTaskLoanHandle,
   openTaskLoanScope,
@@ -228,6 +230,7 @@ import {
   valueBindingViewOwner,
   valueBindingViewPath,
   viewOwnerIsOwnerless,
+  viewOwnerContains,
 } from "./semantic-flow-state.zs";
 import {
   NativeForeignModuleContract,
@@ -1952,6 +1955,101 @@ function buildsBareResult(in tree: ExpressionTree, index: usize): boolean {
   return owner == "Result";
 }
 
+// The storage that `text.viewBytes(start, end)` looks into, under the rules of
+// `view text`: it has a name, and nothing else can replace it unseen.
+function textPartOwner(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  text: usize,
+  in bindings: Array<NativeValueBinding>
+): String throws ModuleResolveError {
+  const viewed = expressionViewOrigin(bindings, tree.nodes[text].offset);
+  if (viewed.byteLength > 0) return viewed;
+  // A literal is never freed.
+  if (tree.nodes[text].kind == ExpressionKind.stringExpression) return ownerlessViewOwner();
+  const root = expressionStorageRootName(tree, text);
+  if (root.byteLength == 0) throw resolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    module.path,
+    "viewBytes looks into a text that has a name; store this one in a const first",
+    tree.nodes[text].line,
+    tree.nodes[text].column
+  );
+  const inherited = valueBindingViewOwner(bindings, root);
+  if (inherited.byteLength > 0) return inherited;
+  if (expressionDirectFieldPath(tree, text) != root) {
+    try requireProjectedCapabilityValuePath(module, modules, moduleIndex, tree, text, bindings, false);
+  }
+  return root;
+}
+
+// Whether a `view String` value is, or may be, part of a text. Its address and
+// length are kept in the block that made it, where a view of a whole text
+// points at that text's own.
+function viewsText(in typeName: String): boolean {
+  return typeName == "view String" || nullableTargetType(typeName) == "view String";
+}
+
+function expressionIsTextPart(in bindings: Array<NativeValueBinding>, in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.identifierExpression) {
+    const name = identifierLookupName(tree.nodes[index].value);
+    const marker = textPartBindingName(name);
+    return valueBindingType(bindings, marker) == "true";
+  }
+  if (kind == ExpressionKind.unaryExpression || kind == ExpressionKind.memberExpression
+    || kind == ExpressionKind.stringExpression) return false;
+  if (kind == ExpressionKind.conditionalExpression || kind == ExpressionKind.binaryExpression) {
+    for (const child of tree.nodes[index].children) {
+      if (expressionIsTextPart(bindings, tree, child)) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+// What outlives a block can't keep part of a text.
+function keptTextPartError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in keeper: String
+): ModuleResolveError {
+  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
+    `${keeper} can't keep part of a text, which lasts only as long as the block that made it; use the whole text, or copy the part`,
+    tree.nodes[index].line, tree.nodes[index].column, 1);
+}
+
+// Whether a value of this type that is tied to `owner` could be read after the
+// owner is replaced: it holds a view, and the owner isn't a literal.
+function keepsForeignStorage(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String,
+  in owner: String
+): boolean {
+  if (owner.byteLength == 0 || viewOwnerIsOwnerless(owner)) return false;
+  let visiting = Array<String>();
+  return typeContainsStoredView(modules, moduleIndex, typeName, visiting);
+}
+
+// Whether a type is a view of a number, a boolean, or a header's name for a
+// number: a closure keeps a copy of one.
+function viewsNumber(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  if (!stringStartsWith(typeName, "view ")) return false;
+  const viewed = typeName.copyBytes(5, typeName.byteLength);
+  if (viewed == "boolean" || isNumericTypeName(viewed)) return true;
+  return match (typeSymbolLocation(modules, moduleIndex, viewed)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "enum" || signature.foreignKind == "scalar";
+      none => false;
+    }
+    none => false;
+  };
+}
+
 // Whether every owner a view is tied to is an immutable input of the
 // enclosing function, its borrowed receiver included: storage that outlives
 // the call.
@@ -1976,6 +2074,48 @@ function viewOwnersAreImmutableInputs(
     start = end + 1;
   }
   return true;
+}
+
+// A returned `view String` looks into storage that outlives the call: a
+// literal, or a text the caller lent, which the `return` has to name.
+function requireReturnedTextOwner(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const root = tree.root;
+  if (tree.nodes[root].kind == ExpressionKind.stringExpression) return;
+  let owners = expressionViewOrigin(bindings, tree.nodes[root].offset);
+  if (viewOwnerIsOwnerless(owners)) return;
+  const place = expressionStorageRootName(tree, root);
+  if (place.byteLength > 0) owners = try textPartOwner(module, modules, moduleIndex, tree, root, bindings);
+  let named = owners.byteLength > 0 && viewOwnersAreImmutableInputs(bindings, owners);
+  if (named) {
+    let roots = Array<String>();
+    appendReturnedTextRoots(tree, root, inout roots);
+    let names = "";
+    for (const name of roots) { names = appendIndependentViewOwner(names, name); }
+    let start: usize = 0;
+    while (start <= owners.byteLength) {
+      let end = start;
+      while (end < owners.byteLength && owners.byteAt(end) != 10) { end = end + 1; }
+      const owner = owners.copyBytes(start, end);
+      if (!viewOwnerContains(names, owner)) named = false;
+      start = end + 1;
+    }
+  }
+  if (named) return;
+  throw codedModuleResolutionError(
+    ModuleResolveErrorKind.typeMismatch,
+    "Z0206",
+    module.path,
+    "a returned view String must look into a text the caller lends, named in the return; copy it to return a String of its own",
+    tree.nodes[root].line,
+    tree.nodes[root].column,
+    1
+  );
 }
 
 // An `Option<view T>` a function returns must point into storage that
@@ -3987,6 +4127,9 @@ function inferContextualObjectExpressionNode(
           concreteFieldType,
           viewVisiting
         )) {
+          if (viewsText(concreteFieldType) && expressionIsTextPart(bindings, tree, children[childIndex])) {
+            throw keptTextPartError(module, tree, children[childIndex], `field "${fieldName}"`);
+          }
           const fieldOwner = storedViewOwnerForExpression(
             bindings,
             tree,
@@ -6648,7 +6791,10 @@ function inferStandardCallType(
         && argument < evidence.callResolutions[resolutionIndex].parameterTypes.length
       ) {
         const parameterType = copy evidence.callResolutions[resolutionIndex].parameterTypes[argument];
-        try requireNativeConsoleFormattable(module, modules, moduleIndex, tree, argumentNodes[argument], parameterType);
+        // A call that gives a view of a text leaves nothing to release.
+        if (!callGivesTextView(tree, argumentNodes[argument], evidence)) {
+          try requireNativeConsoleFormattable(module, modules, moduleIndex, tree, argumentNodes[argument], parameterType);
+        }
         argument = argument + 1;
       }
     }
@@ -7046,6 +7192,21 @@ function inferNativeHandleAddressCall(
   return try inferSignatureCallType(module, modules, moduleIndex, arena, tree, calleeIndex, callIndex,
     checkedArguments, inout bindings, "", "", "usize.addressOf", signature, Array<NativeValueBinding>(), 0, 0,
     "value", inout evidence);
+}
+
+function callGivesTextView(in tree: ExpressionTree, index: usize, in evidence: ModuleSemanticEvidence): boolean {
+  if (tree.nodes[index].kind != ExpressionKind.callExpression) return false;
+  if (evidence.valueCalls.has(tree.nodes[index].offset)) {
+    const callee = tree.nodes[index].children[0];
+    return tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].value == "viewBytes";
+  }
+  const found = evidence.callResolutionIndices.get(tree.nodes[index].offset);
+  const resolution: usize = match (in found) {
+    some(place) => place;
+    none => evidence.callResolutions.length;
+  };
+  return resolution < evidence.callResolutions.length
+    && evidence.callResolutions[resolution].returnType == "view String";
 }
 
 // The values the native compiler formats for console: numbers, booleans,
@@ -7874,7 +8035,7 @@ function inferObjCMenuConnectArguments(
   );
 }
 
-// The `in` arguments of a call through a function value.
+// The `in` arguments of a call through a function value, once they have types.
 function requireStoredBorrowedArguments(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -7882,11 +8043,12 @@ function requireStoredBorrowedArguments(
   in tree: ExpressionTree,
   in argumentNodes: Array<usize>,
   in signature: ModuleFunctionSignature,
-  in functionName: String
+  in functionName: String,
+  in evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
   let index: usize = 0;
   while (index < argumentNodes.length && index < signature.parameterModes.length) {
-    if (signature.parameterModes[index] == "in") {
+    if (signature.parameterModes[index] == "in" && !callGivesTextView(tree, argumentNodes[index], evidence)) {
       try requireStoredBorrowedArgument(module, modules, moduleIndex, tree, argumentNodes[index],
         functionName);
     }
@@ -10418,7 +10580,12 @@ function inferSignatureCallType(
           && targetSymbolIndex < modules[targetModuleIndex].symbols.length
           && modules[targetModuleIndex].symbols[targetSymbolIndex].foreignHeader.byteLength > 0)
       ) {
-        try requireStoredBorrowedArgument(module, modules, moduleIndex, tree, nodeIndex, functionName);
+        // A part of a text lies in storage with a name already.
+        const lentPart = argumentType == "view String" && !suspends
+          && tree.nodes[nodeIndex].kind == ExpressionKind.callExpression;
+        if (!lentPart) {
+          try requireStoredBorrowedArgument(module, modules, moduleIndex, tree, nodeIndex, functionName);
+        }
       }
       if (mode == "in" && stringStartsWith(argumentType, "__z_native_function:borrowed ")) {
         let proven = false;
@@ -10673,7 +10840,7 @@ function inferSignatureCallType(
     if (
       passesToC
       && requiredExpected == "cstring"
-      && argumentTypes[parameterIndex] == "String"
+      && (argumentTypes[parameterIndex] == "String" || argumentTypes[parameterIndex] == "view String")
     ) {
       parameterIndex = parameterIndex + 1;
       continue;
@@ -10778,6 +10945,9 @@ function inferSignatureCallType(
     if (!present) resultViewParameters.push(viewParameter);
   }
   let resultViewOwner = "";
+  // A function whose texts are all literals.
+  if (signature.returnType == "view String" && signature.viewParameters.length == 0
+    && (callKind == "function" || callKind == "staticMethod")) resultViewOwner = ownerlessViewOwner();
   for (const viewParameter of resultViewParameters) {
     if (viewParameter >= argumentNodes.length) {
       throw resolutionError(
@@ -10788,10 +10958,31 @@ function inferSignatureCallType(
         tree.nodes[callIndex].column
       );
     }
-    const owner = expressionStorageRootName(
+    if (viewParameter < argumentTypes.length && viewsText(argumentTypes[viewParameter])
+      && !stringStartsWith(signature.returnType, "view ")
+      && expressionIsTextPart(bindings, tree, argumentNodes[viewParameter])) {
+      throw keptTextPartError(module, tree, argumentNodes[viewParameter], `the result of ${functionName}`);
+    }
+    // A literal is never freed, so a text found in it needs no owner.
+    if (signature.returnType == "view String"
+      && tree.nodes[argumentNodes[viewParameter]].kind == ExpressionKind.stringExpression) {
+      if (resultViewOwner.byteLength == 0) resultViewOwner = ownerlessViewOwner();
+      continue;
+    }
+    let owner = expressionStorageRootName(
       tree,
       argumentNodes[viewParameter]
     );
+    if (signature.viewParameters.length > 0) {
+      // A view lent on lends what it looks into: its own name may be done
+      // with while the result is still read.
+      const lentOwner = expressionViewOrigin(bindings, tree.nodes[argumentNodes[viewParameter]].offset);
+      if (lentOwner.byteLength > 0) owner = copy lentOwner;
+      else if (owner.byteLength > 0) {
+        const inheritedOwner = valueBindingViewOwner(bindings, owner);
+        if (inheritedOwner.byteLength > 0) owner = copy inheritedOwner;
+      }
+    }
     if (owner.byteLength == 0) {
       throw resolutionError(
         ModuleResolveErrorKind.typeMismatch,
@@ -10801,10 +10992,9 @@ function inferSignatureCallType(
         tree.nodes[argumentNodes[viewParameter]].column
       );
     }
-    resultViewOwner = appendIndependentViewOwner(
-      resultViewOwner,
-      owner
-    );
+    resultViewOwner = viewOwnerIsOwnerless(resultViewOwner)
+      ? copy owner
+      : appendIndependentViewOwner(resultViewOwner, owner);
   }
   if (resultViewOwner.byteLength > 0) {
     setExpressionViewOrigin(
@@ -11099,6 +11289,26 @@ function callableSymbolTypeName(
   return Option<String>.none;
 }
 
+function functionTypeReturnsText(in typeName: String): boolean {
+  return match (nativeFunctionSignature(typeName)) {
+    some(signature) => signature.returnType == "view String";
+    none => false;
+  };
+}
+
+// A caller ties the text it gets to the inputs that the function's `return`
+// names. A function type has no `return` to read.
+function returnedTextValueError(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in spelled: String
+): ModuleResolveError {
+  return codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0206", module.path,
+    `${spelled} returns a view String, so it can't be used as a function value: its type wouldn't say which text the view looks into`,
+    tree.nodes[index].line, tree.nodes[index].column, 1);
+}
+
 // A function named by `index` read as a value, bare or through a namespace
 // (`util.plain`): its function type, with an overload set's member chosen by
 // the expected type. None when the name is not a function.
@@ -11122,6 +11332,7 @@ function inferFunctionValueType(
       }
       match (callableSymbolTypeName(modules, moduleIndex, location)) {
         some(callableType) => {
+          if (functionTypeReturnsText(callableType)) throw returnedTextValueError(module, tree, index, spelled);
           try requireFunctionValueContext(module, tree, index, bindings, spelled, callableType, inout evidence);
           evidence.functionValueReads.add(offset);
           return Option.some(move callableType);
@@ -14504,6 +14715,9 @@ function inferExpressionNodeKind(
         false,
         inout elseBindings
       );
+      // The result may be either side's view, so both owners are its owners.
+      const thenOwner = storedViewOwnerForExpression(thenBindings, tree, children[1]);
+      const elseOwner = storedViewOwnerForExpression(elseBindings, tree, children[2]);
       mergeBindingFlowStates(inout bindings, thenBindings, elseBindings);
       try requireSettledRegionProvenance(
         module,
@@ -14511,6 +14725,14 @@ function inferExpressionNodeKind(
         tree.nodes[index].line,
         tree.nodes[index].column
       );
+      if (stringStartsWith(thenType, "view ") && thenOwner.byteLength > 0 && elseOwner.byteLength > 0) {
+        const eitherOwner = appendIndependentViewOwner(thenOwner, elseOwner);
+        setExpressionViewOrigin(inout bindings, tree.nodes[index].offset, eitherOwner);
+      } else if (thenType == "view String") {
+        throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+          "both sides of a conditional view must look into a text that has a name",
+          tree.nodes[index].line, tree.nodes[index].column);
+      }
       return copiedString(thenType);
     }
     throw resolutionError(
@@ -14915,6 +15137,18 @@ function inferExpressionNodeKind(
           inout bindings
         );
       }
+      const captureOwner = valueBindingViewOwner(bindings, capture);
+      if (value == "move" && captureType != "view cstring" && !viewsNumber(modules, moduleIndex, captureType)
+        && (stringStartsWith(captureType, "view ")
+          || keepsForeignStorage(modules, moduleIndex, captureType, captureOwner))) {
+        throw resolutionError(
+          ModuleResolveErrorKind.typeMismatch,
+          module.path,
+          `a move closure cannot keep "${capture}", which looks into another value; copy what it needs into a const and use that`,
+          node.line,
+          node.column
+        );
+      }
       if (value == "move") {
         if (
           !stringStartsWith(captureType, "Mutex<")
@@ -15003,6 +15237,8 @@ function inferExpressionNodeKind(
     const noSelectTarget = closedSelectTarget();
     addValueBinding(inout closureBindings, closureSelectBinding, noSelectTarget);
     addValueBinding(inout closureBindings, "__z_native_return_type", returnType);
+    // Before the body, where the same mistake would read as another.
+    if (returnType == "view String") throw returnedTextValueError(module, tree, index, "this closure");
     if (closureSignature.errorType.byteLength > 0) {
       addValueBinding(
         inout closureBindings,
@@ -15126,6 +15362,7 @@ function inferExpressionNodeKind(
         addValueBinding(inout bindings, evidenceName, mode);
       }
     }
+    if (returnType == "view String") throw returnedTextValueError(module, tree, index, "this closure");
     finishClosureEffects(node.offset, outerEffects, outerChanges, value == "move", bindings, inout evidence);
     try applyWrittenClosure(module, tree, index, inout bindings, evidence);
     if (objectiveCCallbackExecutor.byteLength > 0) {
@@ -15420,6 +15657,12 @@ function inferExpressionNodeKind(
             false,
             inout bindings
           );
+        }
+        // A struct that holds a view stays tied to what it looks into.
+        const storedPayloadOwner = storedViewOwnerForExpression(bindings, tree, payloadIndex);
+        if (!stringStartsWith(expectedPayload, "view ")
+          && keepsForeignStorage(modules, moduleIndex, expectedPayload, storedPayloadOwner)) {
+          setExpressionViewOrigin(inout bindings, tree.nodes[index].offset, storedPayloadOwner);
         }
         if (optionType.byteLength > 0) return optionType;
         let optionArguments = Array<String>();
@@ -15801,11 +16044,13 @@ function inferExpressionNodeKind(
           recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableElementType, inout evidence);
           const substitutions = Array<NativeValueBinding>();
           const arguments = callArgumentNodes(children);
-          try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, arguments, signature, "element");
-          return try inferSignatureCallType(
+          const callType = try inferSignatureCallType(
             module, modules, moduleIndex, arena, tree, calleeIndex, index, arguments, inout bindings,
             "", "", "element", signature, substitutions, 0, 0, "value", inout evidence
           );
+          try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, arguments, signature, "element",
+            evidence);
+          return callType;
         }
         none => {}
       }
@@ -15829,8 +16074,7 @@ function inferExpressionNodeKind(
           recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableLocalType, inout evidence);
           const substitutions = Array<NativeValueBinding>();
           const arguments = callArgumentNodes(children);
-          try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, arguments, signature, lookup);
-          return try inferSignatureCallType(
+          const callType = try inferSignatureCallType(
             module,
             modules,
             moduleIndex,
@@ -15850,6 +16094,8 @@ function inferExpressionNodeKind(
             "value",
             inout evidence
           );
+          try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, arguments, signature, lookup, evidence);
+          return callType;
         }
         none => {}
       }
@@ -18355,6 +18601,13 @@ function inferExpressionNodeKind(
                 false, inout bindings);
               markExpressionRootMoved(inout bindings, receiverRoot, tree, receiverIndex);
             }
+            if (ownerType == "String" && methodName == "viewBytes") {
+              if (optionalMethodCall) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+                "viewBytes needs a text that is there; use match to look inside the Option first",
+                tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column);
+              const partOwner = try textPartOwner(module, modules, moduleIndex, tree, receiverIndex, bindings);
+              setExpressionViewOrigin(inout bindings, tree.nodes[index].offset, partOwner);
+            }
             if (methodName == "pop") {
               match (genericTypeShape(ownerType)) {
                 some(array) => {
@@ -18828,8 +19081,6 @@ function inferExpressionNodeKind(
                   recordExpressionResolution(modules, moduleIndex, tree, calleeIndex, callableFieldType, inout evidence);
                   const substitutions = Array<NativeValueBinding>();
                   const argumentNodes = callArgumentNodes(children);
-                  try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, argumentNodes, signature,
-                    field.name);
                   const callType = try inferSignatureCallType(
                     module,
                     modules,
@@ -18850,6 +19101,8 @@ function inferExpressionNodeKind(
                     "value",
                     inout evidence
                   );
+                  try requireStoredBorrowedArguments(module, modules, moduleIndex, tree, argumentNodes, signature,
+                    field.name, evidence);
                   if (optionalMethodCall) {
                     return try optionalCallType(
                       module,
@@ -19132,6 +19385,9 @@ function inferExpressionNodeKind(
                 blockArgument = blockArgument + 1;
               }
             }
+            // The call starts where its receiver does, and sets what its own
+            // result looks into at that place.
+            const receiverViewOwner = expressionViewOrigin(bindings, tree.nodes[receiverIndex].offset);
             const callType = try inferSignatureCallType(
               module,
               modules,
@@ -19221,6 +19477,13 @@ function inferExpressionNodeKind(
                   borrowedReceiver.byteLength
                 );
               }
+              if (callableSignature.viewParameters.length > 0) {
+                // It may keep what the call was lent instead.
+                const lentOwner = expressionViewOrigin(bindings, tree.nodes[index].offset);
+                if (lentOwner.byteLength > 0 && !viewOwnerIsOwnerless(lentOwner)) {
+                  resultOwner = appendIndependentViewOwner(resultOwner, lentOwner);
+                }
+              }
               setExpressionViewOrigin(
                 inout bindings,
                 tree.nodes[index].offset,
@@ -19235,7 +19498,7 @@ function inferExpressionNodeKind(
               && modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex].kind
                 == ModuleSymbolKind.structSymbol
             ) {
-              let resultOwner = expressionViewOrigin(bindings, tree.nodes[receiverIndex].offset);
+              let resultOwner = copy receiverViewOwner;
               if (resultOwner.byteLength == 0) {
                 const viewedReceiver = expressionStorageRootName(tree, receiverIndex);
                 // `?.` names its own missing owner (requireOptionalCallViewOwner).
@@ -19248,6 +19511,11 @@ function inferExpressionNodeKind(
                 );
                 resultOwner = valueBindingViewOwner(bindings, viewedReceiver);
                 if (resultOwner.byteLength == 0) resultOwner = copy viewedReceiver;
+              }
+              if (callableSignature.viewParameters.length > 0) {
+                // It may look into what the call was lent instead.
+                const lentOwner = expressionViewOrigin(bindings, tree.nodes[index].offset);
+                if (!viewOwnerIsOwnerless(lentOwner)) resultOwner = appendIndependentViewOwner(resultOwner, lentOwner);
               }
               if (resultOwner.byteLength > 0) setExpressionViewOrigin(
                 inout bindings,
@@ -20187,6 +20455,18 @@ function checkStatement(
       if (!stringStartsWith(stored, "view ") && !borrowedForeignResource) {
         bindings[bindings.length - 1].ownedViewBearing = true;
       }
+      if (viewsText(stored)) {
+        const marker = textPartBindingName(arena.nodes[index].name);
+        let part = "true";
+        match (in arena.nodes[index].expression) {
+          some(expression) => match (in expression.tree) {
+            some(tree) => if (!expressionIsTextPart(bindings, tree, tree.root)) part = "false";
+            none => {}
+          }
+          none => {}
+        }
+        addValueBinding(inout bindings, marker, part);
+      }
     } else if (borrowedForeignResource) {
       addBorrowedValueBinding(
         inout bindings,
@@ -20895,6 +21175,24 @@ function checkStatement(
         if (consumedType.byteLength == 0) {
           consumedType = actual.copyBytes(0, actual.byteLength);
         }
+        match (in value.tree) {
+          some(tree) => {
+            const assignedOwner = storedViewOwnerForExpression(bindings, tree, tree.root);
+            const assignmentRoot = assignmentBinding.byteLength > 0 ? copy assignmentBinding : copy assignmentFieldOwner;
+            const heldOwner = valueBindingViewOwner(bindings, assignmentRoot);
+            if (keepsForeignStorage(modules, moduleIndex, consumedType, assignedOwner)
+              && !viewOwnerContains(heldOwner, assignedOwner)) {
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                "a value that looks into another can't be assigned; bind it to a const of its own",
+                tree.nodes[tree.root].line,
+                tree.nodes[tree.root].column
+              );
+            }
+          }
+          none => {}
+        }
         if (
           assignmentBinding.byteLength == 0
           && typeIsClassReference(
@@ -21285,7 +21583,14 @@ function checkStatement(
             if (stringStartsWith(actualTarget, "view ")) {
               actualTarget = actualTarget.copyBytes(5, actualTarget.byteLength);
             }
-            if (equivalentTypes(modules, moduleIndex, target, actualTarget)) {
+            if (target == "String" && actualTarget == "String") {
+              match (in expression.tree) {
+                some(tree) => try requireReturnedTextOwner(module, modules, moduleIndex, tree, bindings);
+                none => {}
+              }
+              returningView = true;
+              acceptsBorrowedView = true;
+            } else if (equivalentTypes(modules, moduleIndex, target, actualTarget)) {
               returningView = true;
               match (in expression.tree) {
                 some(tree) => {

@@ -327,6 +327,12 @@ export enum LoweredExpressionKind {
   integerValue,
   stringValue,
   cstringProjection,
+  // A text for C code that reads up to a zero byte. A whole String ends in
+  // one; part of a longer text may not, and is then copied. labels: "view"
+  // when the child is a view's pointer; "kept" when the C call gives back a
+  // pointer, which may be into the text, so that a copy lasts as long as the
+  // block and not just the statement.
+  zeroEndedText,
   booleanValue,
   nullValue,
   checkedAddInteger,
@@ -470,6 +476,16 @@ export enum LoweredExpressionKind {
   stringIsEmpty,
   stringByteAt,
   stringCopyBytes,
+  // `text.viewBytes(start, end)`: a view of bytes that stay where they are.
+  // The address and length go into a slot of the statement, and the value is
+  // that slot's address, as for any other view.
+  stringViewBytes,
+  // A call that returns a `view String` gives its address and length by value.
+  // They go into a slot of the statement, as for `viewBytes`.
+  returnedTextView,
+  // What a view looks at, as a value: a text's address and length to return
+  // them, or the key a Map looks for.
+  textViewValue,
   stringSearch,
   templateValue,
   arrayEmpty,
@@ -12846,6 +12862,17 @@ function viewedTypeName(in name: String): String {
   return copy name;
 }
 
+// Whether a value looks into a text, so that there is nothing to release. A
+// conditional does when its arms do: both have one type.
+function valueIsTextView(in output: Array<LoweredExpression>, value: usize): boolean {
+  let read = value;
+  while (output[read].kind == LoweredExpressionKind.conditionalValue && output[read].children.length == 3) {
+    read = output[read].children[1];
+  }
+  return output[read].kind == LoweredExpressionKind.stringViewBytes
+    || output[read].kind == LoweredExpressionKind.returnedTextView;
+}
+
 // A String made for a call, passed where C text is expected: the caller owns
 // it, lends its bytes to the C call, and destroys it after the call.
 function lendReturnedText(
@@ -12857,6 +12884,7 @@ function lendReturnedText(
   if (heldByPreludeLocal(output, value)) return value;
   if (output[value].kind == LoweredExpressionKind.borrowedTemporary
     || output[value].kind == LoweredExpressionKind.cstringProjection) return value;
+  if (valueIsTextView(output, value)) return value;
   if (tree.nodes[argumentInput].kind != ExpressionKind.callExpression) {
     if (!makesUnownedText(tree, argumentInput)
       || !unownedTextIsFresh(tree, argumentInput, value, output)) return value;
@@ -12885,6 +12913,52 @@ function expressionIsText(
     some(typeName) => typeName == "String";
     none => false;
   };
+}
+
+function expressionIsTextView(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize
+): boolean {
+  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
+    some(typeName) => typeName == "view String";
+    none => false;
+  };
+}
+
+// The standard calls that give their text to the system as C text: every path,
+// the program to run, and a variable's name. What `fs.writeText` writes goes by
+// its length.
+function standardTextEndsInZero(in target: String, argument: usize): boolean {
+  if (target == "process.run" || target == "process.environment") return argument == 1;
+  if (target == "fs.writeText" || target == "fs.writeBytes") return argument == 1;
+  return stringStartsWith(target, "fs.");
+}
+
+// Whether a C call's result could be a pointer into one of its texts.
+function callMayGiveTextBack(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, call: usize): boolean {
+  return match (resolvedCallReturnTypeName(evidence, tree, call)) {
+    some(typeName) => typeName != "void" && typeName != "boolean" && typeName != "String"
+      && typeName != "f32" && typeName != "f64" && !isIntegerTypeName(typeName);
+    none => true;
+  };
+}
+
+function endTextInZero(
+  value: usize,
+  viewed: boolean,
+  kept: boolean,
+  inout output: Array<LoweredExpression>
+): usize {
+  const kind = output[value].kind;
+  if (kind == LoweredExpressionKind.stringValue || kind == LoweredExpressionKind.borrowedTemporary
+    || kind == LoweredExpressionKind.templateValue || kind == LoweredExpressionKind.cstringProjection) return value;
+  let labels = Array<String>();
+  if (viewed) labels.push("view");
+  if (kept) labels.push("kept");
+  return pushExpression(inout output, LoweredExpressionKind.zeroEndedText, "", Array<usize>(value), labels);
 }
 
 // A literal has no storage to borrow (in C++ a compound literal is a
@@ -14173,6 +14247,8 @@ function lowerObjectiveCMessageCall(
         == LoweredExpressionKind.stringValue
         || tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
         || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression;
+      let viewed = valueIsTextView(output, value);
+      if (viewed) requiresProjection = true;
       match (evidenceResolvedExpressionTypeName(
         program,
         importedTypes,
@@ -14181,11 +14257,13 @@ function lowerObjectiveCMessageCall(
         argumentInput
       )) {
         some(argumentType) => {
-          if (argumentType == "String") requiresProjection = true;
+          if (argumentType == "view String") viewed = true;
+          if (argumentType == "String" || viewed) requiresProjection = true;
         }
         none => {}
       }
       if (requiresProjection) {
+        value = endTextInZero(value, viewed, callMayGiveTextBack(evidence, tree, index), inout output);
         let projectionChildren = Array<usize>();
         projectionChildren.push(value);
         value = pushExpression(
@@ -18648,6 +18726,46 @@ function isPointerViewTypeName(in typeName: String): boolean {
     && !stringStartsWith(typeName, "view cstring");
 }
 
+// Whether an argument is a view, which already is the address that an `in`
+// parameter takes. An explicit `in path` lends what the path names.
+function valueIsLentView(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  in output: Array<LoweredExpression>
+): boolean {
+  if (output[value].resultView) return true;
+  // A template can begin with a view, whose type is recorded where it starts.
+  if (tree.nodes[input].kind == ExpressionKind.templateExpression) return false;
+  const lent = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
+    && tree.nodes[input].children.length == 1 ? tree.nodes[input].children[0] : input;
+  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, lent)) {
+    some(typeName) => isPointerViewTypeName(typeName) && !viewReadsAsValue(program, importedTypes, typeName);
+    none => output[value].labels.length > 0 && isPointerViewTypeName(output[value].labels[0])
+      && !viewReadsAsValue(program, importedTypes, output[value].labels[0]);
+  };
+}
+
+// What a view looks at, for the built-in methods that take a value: the key a
+// Map or a Set looks for, or what a TextBuffer or a Hasher adds.
+function readViewedValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (!valueIsLentView(program, importedTypes, evidence, tree, input, value, output)) return value;
+  return pushExpression(
+    inout output, LoweredExpressionKind.textViewValue, "", Array<usize>(value), Array<String>()
+  );
+}
+
 // A view of a C handle holds the handle itself, so an `in` parameter is lent
 // the address of that storage; a view of a Z value is already a pointer.
 function viewStoresHandle(
@@ -18659,6 +18777,21 @@ function viewStoresHandle(
   const viewed = viewedTypeName(typeName);
   return match (attempt lowerModuleTypeName(program, importedTypes, viewed)) {
     success(type) => type.kind == LoweredTypeKind.foreignHandleType;
+    failure(_) => false;
+  };
+}
+
+// Whether reading a view gives what it looks at: a C handle, or a number that
+// was read where it was lowered.
+function viewReadsAsValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in typeName: String
+): boolean {
+  if (viewStoresHandle(program, importedTypes, typeName)) return true;
+  const viewed = viewedTypeName(typeName);
+  return match (attempt lowerModuleTypeName(program, importedTypes, viewed)) {
+    success(type) => viewPayloadLoadsAsValue(type);
     failure(_) => false;
   };
 }
@@ -18703,6 +18836,15 @@ function lowerExpressionContextual(
         if (isZStructViewTypeName(program, importedTypes, typeName)) output[value].resultView = true;
       }
       none => {}
+    }
+    const returned = resolvedCallReturnTypeName(evidence, tree, index);
+    const givesText = match (in returned) { some(typeName) => typeName == "view String"; none => false; };
+    if (givesText && output[value].kind != LoweredExpressionKind.stringViewBytes) {
+      const held = pushExpression(
+        inout output, LoweredExpressionKind.returnedTextView, "", Array<usize>(value), Array<String>()
+      );
+      output[held].resultView = true;
+      return held;
     }
   }
   return value;
@@ -19991,10 +20133,9 @@ function lowerExpressionNode(
         value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput,
           parameterModes[argument], value, inout output);
         children.push(value);
-        labels.push(parameterModes[argument].copyBytes(
-          0,
-          parameterModes[argument].byteLength
-        ));
+        const viewed = parameterModes[argument] == "in"
+          && valueIsLentView(program, importedTypes, evidence, tree, argumentInput, value, output);
+        labels.push(viewed ? "view" : copy parameterModes[argument]);
         argument = argument + 1;
       }
       // A member of an overload set is named after its argument modes.
@@ -20662,13 +20803,16 @@ function lowerExpressionNode(
       children.push(child);
       branchIndex = branchIndex + 1;
     }
-    return pushExpression(
+    const chosen = pushExpression(
       inout output,
       LoweredExpressionKind.conditionalValue,
       "",
       children,
       Array<String>()
     );
+    output[chosen].resultView = expectedTypeName == "view String"
+      || expressionIsTextView(program, importedTypes, evidence, tree, tree.nodes[index].children[1]);
+    return chosen;
   }
   if (tree.nodes[index].kind == ExpressionKind.spawnExpression) {
     if (tree.nodes[index].children.length != 1) {
@@ -22295,24 +22439,17 @@ function lowerExpressionNode(
               throw "native Hasher.add lowering could not resolve its argument type";
             }
             let argumentTypeName = copy evidence.expressionResolutions[checked].typeName;
-            const viewed = stringStartsWith(argumentTypeName, "view ");
-            if (viewed) argumentTypeName = argumentTypeName.copyBytes(5, argumentTypeName.byteLength);
+            argumentTypeName = viewedTypeName(argumentTypeName);
             const argumentType = try lowerModuleTypeName(
               program,
               importedTypes,
               argumentTypeName
             );
-            let argument = lowered;
-            if (viewed) {
-              // A view of a number was read where it was lowered.
-              if (!viewPayloadLoadsAsValue(argumentType)) argument = pushExpression(
-                inout output, LoweredExpressionKind.unaryOperation, "*", Array<usize>(lowered), Array<String>()
-              );
-            } else argument = lendReadValue(
+            let argument = lendReadValue(
               program, importedTypes, evidence, tree, argumentType, argumentInput, lowered, inout output
             );
             // A struct is hashed through its address, which a made one needs storage for.
-            if (!viewed && argumentType.kind == LoweredTypeKind.structType
+            if (argument == lowered && argumentType.kind == LoweredTypeKind.structType
               && !moduleTypeNeedsCleanup(program, importedTypes, argumentType)
               && (makesUnownedText(tree, argumentInput)
                 || tree.nodes[argumentInput].kind == ExpressionKind.conditionalExpression)) {
@@ -23096,6 +23233,7 @@ function lowerExpressionNode(
       if (
         tree.nodes[calleeInput].value == "byteAt"
         || tree.nodes[calleeInput].value == "copyBytes"
+        || (tree.nodes[calleeInput].value == "viewBytes" && isTextInput(evidence, tree, receiverInput))
       ) {
         let labels = Array<String>();
         let receiverIsString = false;
@@ -23143,9 +23281,10 @@ function lowerExpressionNode(
           );
         }
         if (
-          tree.nodes[calleeInput].value == "copyBytes"
+          tree.nodes[calleeInput].value != "byteAt"
           && tree.nodes[index].children.length == 3
         ) {
+          const viewed = tree.nodes[calleeInput].value == "viewBytes";
           const startInput = tree.nodes[index].children[1];
           const start = try lowerExpression(
             program,
@@ -23166,13 +23305,15 @@ function lowerExpressionNode(
             inout output
           );
           children.push(end);
-          return pushExpression(
+          const part = pushExpression(
             inout output,
-            LoweredExpressionKind.stringCopyBytes,
+            viewed ? LoweredExpressionKind.stringViewBytes : LoweredExpressionKind.stringCopyBytes,
             "",
             children,
             labels
           );
+          output[part].resultView = viewed;
+          return part;
         }
       }
       // `text.startsWith(prefix)`, `text.split(separator)` and the others that
@@ -25218,31 +25359,8 @@ function lowerExpressionNode(
             argumentMode = "foreignObjCIn";
           }
         }
-        if (
-          argumentMode == "in"
-          && output[value].labels.length > 0
-          && stringStartsWith(output[value].labels[0], "view ")
-          && !viewStoresHandle(program, importedTypes, output[value].labels[0])
-        ) argumentMode = "view";
-        // An explicit `in path` lends what the path names, which may be a view.
-        if (
-          argumentMode == "in"
-          && tree.nodes[argumentInput].kind == ExpressionKind.argumentReferenceExpression
-          && tree.nodes[argumentInput].children.length == 1
-        ) {
-          match (evidenceResolvedExpressionTypeName(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            tree.nodes[argumentInput].children[0]
-          )) {
-            some(argumentType) => {
-              if (stringStartsWith(argumentType, "view ")
-                && !viewStoresHandle(program, importedTypes, argumentType)) argumentMode = "view";
-            }
-            none => {}
-          }
+        if (argumentMode == "in" && valueIsLentView(program, importedTypes, evidence, tree, argumentInput, value, output)) {
+          argumentMode = "view";
         }
         labels.push(move argumentMode);
         argument = argument + 1;
@@ -25684,17 +25802,26 @@ function lowerExpressionNode(
           )
         ) callLabels[argument - 1] = "view";
       }
+      if (standardTextEndsInZero(standardTarget, argument) && parameterTypes.length >= argument
+        && parameterTypes[argument - 1] == "String") {
+        value = endTextInZero(value, callLabels[argument - 1] == "view", false, inout output);
+        callLabels[argument - 1] = "in";
+      }
       if (
         foreignTarget.byteLength > 0
         && parameterTypes.length >= argument
         && parameterTypes[argument - 1] == "cstring"
       ) {
+        const viewed = valueIsTextView(output, value)
+          || expressionIsTextView(program, importedTypes, evidence, tree, borrowedInput);
         if (output[value].kind == LoweredExpressionKind.stringValue
           || tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
           || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
-          || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)) {
+          || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)
+          || viewed) {
           value = lendReturnedText(tree, argumentInput, value, inout output);
           value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput, "in", value, inout output);
+          value = endTextInZero(value, viewed, callMayGiveTextBack(evidence, tree, index), inout output);
           let projectionChildren = Array<usize>();
           projectionChildren.push(value);
           let projectionLabels = Array<String>();
@@ -25715,11 +25842,15 @@ function lowerExpressionNode(
       if (foreignTarget.byteLength > 0 && argument > parameterTypes.length) {
         // A C variadic argument is passed by value; a String is lent to the
         // call as a cstring, and a template's String is destroyed after it.
+        const viewed = valueIsTextView(output, value)
+          || expressionIsTextView(program, importedTypes, evidence, tree, borrowedInput);
         if (tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
           || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
-          || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)) {
+          || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)
+          || viewed) {
           value = try lendTemporaryArgument(program, importedTypes, tree, argumentInput, value, inout output);
           value = lendReturnedText(tree, argumentInput, value, inout output);
+          value = endTextInZero(value, viewed, callMayGiveTextBack(evidence, tree, index), inout output);
           value = pushExpression(
             inout output,
             LoweredExpressionKind.cstringProjection,
@@ -25925,7 +26056,10 @@ function lowerExpressionNode(
           );
           let callableLabels = Array<String>();
           for (const mode of signature.parameterModes) {
-            callableLabels.push(mode.copyBytes(0, mode.byteLength));
+            // A view already is the address the closure takes.
+            const viewed = mode == "in" && callLabels.length > callableLabels.length
+              && callLabels[callableLabels.length] == "view";
+            callableLabels.push(viewed ? "view" : copy mode);
           }
           const storedType = LoweredType({ kind: LoweredTypeKind.functionType, name: copy callableIdentity });
           children[0] = holdReference(importedTypes, storedType, children[0], inout output);
@@ -27344,13 +27478,16 @@ function lowerExpressionExpected(
       children.push(condition);
       children.push(thenValue);
       children.push(elseValue);
-      return pushExpression(
+      const chosen = pushExpression(
         inout output,
         LoweredExpressionKind.conditionalValue,
         "",
         move children,
         Array<String>()
       );
+      output[chosen].resultView = expectedTypeName == "view String"
+        || expressionIsTextView(program, importedTypes, evidence, tree, thenInput);
+      return chosen;
     }
   }
   if (tree.nodes[index].kind == ExpressionKind.numberExpression) {
@@ -30498,6 +30635,15 @@ function ownConditionalTextArms(
   }
 }
 
+// Whether an expression is a String or a view of one, so that a struct may
+// have a method named as one of theirs.
+function isTextInput(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, input: usize): boolean {
+  return match (resolvedExpressionTypeName(evidence, tree, input)) {
+    some(typeName) => typeName == "String" || typeName == "view String";
+    none => false;
+  };
+}
+
 // The runtime helper behind each method that looks for one text in another,
 // or "" for any other name.
 function stringSearchHelper(in methodName: String): String {
@@ -30565,7 +30711,9 @@ function lendReadText(
   value: usize,
   inout output: Array<LoweredExpression>
 ): usize {
-  if (lendsStoredValue(program, importedTypes, evidence, tree, input)) return value;
+  const read = readViewedValue(program, importedTypes, evidence, tree, input, value, inout output);
+  if (read != value || valueIsTextView(output, value)
+    || lendsStoredValue(program, importedTypes, evidence, tree, input)) return read;
   return lendTestText(tree, input, "String", value, inout output);
 }
 
@@ -30604,6 +30752,8 @@ function lendReadValue(
   if (type.kind == LoweredTypeKind.stringType) {
     return lendReadText(program, importedTypes, evidence, tree, input, value, inout output);
   }
+  const read = readViewedValue(program, importedTypes, evidence, tree, input, value, inout output);
+  if (read != value) return read;
   if (!moduleTypeNeedsCleanup(program, importedTypes, type)
     || !makesUnownedText(tree, input) || !unownedTextIsFresh(tree, input, value, output)
     || lendsStoredValue(program, importedTypes, evidence, tree, input)) return value;
@@ -38828,6 +38978,15 @@ function lowerStatementCore(
                   Array<usize>(loweredValue),
                   Array<String>()
                 );
+              } else if (expectedTypeName == "view String") {
+                // The text's address and length, by value. A String that is
+                // lent, a field of one, or a literal is those already.
+                const pointer = expressions[loweredValue].resultView
+                  || expressions[loweredValue].kind == LoweredExpressionKind.viewProjection
+                  || expressionIsTextView(program, importedTypes, evidence, tree, root);
+                if (pointer) loweredValue = pushExpression(
+                  inout expressions, LoweredExpressionKind.textViewValue, "", Array<usize>(loweredValue), Array<String>()
+                );
               } else if (expectedTypeName.byteLength > 0) {
                 let storageTypeName = expectedTypeName.copyBytes(
                   0,
@@ -38862,6 +39021,7 @@ function lowerStatementCore(
               }
               if (
                 !isZStructViewTypeName(program, importedTypes, expectedTypeName)
+                && expectedTypeName != "view String"
                 && tree.nodes[root].kind == ExpressionKind.memberExpression
                 && sourceExpressionRootsInThis(tree, root)
                 && expressions[loweredValue].kind
