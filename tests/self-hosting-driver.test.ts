@@ -8710,6 +8710,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     // C++-payload enums elide a staged replacement move Stage 0 performs.
     ["examples/interop/cpp/cpp-move-only-enum.zs", /^enum answer=42, moves=[1-9][0-9]*, live=0\n$/],
     ["tests/fixtures/native-cpp-array-values.zs", /^len=1 copies=3 drops=5 live=1\n$/],
+    ["tests/fixtures/native-cpp-throws.zs", /^2 is fine\n2 is even\n3 is too much\n3 is odd\n$/],
     ["tests/fixtures/native-cpp-argument-order.zs", /^1\n2\n3\n4\n5\n6\n7\nlive=0 0\n$/],
     // C++ runs the overload Z chose, for each kind of call and integer width.
     ["tests/fixtures/native-cpp-exact-integers/main.zs", /^1 2\n3 4\n5 6\n7 8\n9 11\n20 21\n22 23\n24 25\n30 31\n$/],
