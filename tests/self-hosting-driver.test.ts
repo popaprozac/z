@@ -7023,6 +7023,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(otherSystemBuild.status, 0, otherSystemBuild.stderr);
   const otherSystemRun = spawnSync(otherSystem, [], { encoding: "utf8", timeout: 60_000 });
   assert.equal(otherSystemRun.stdout, readFileSync(`${integerTypes}.txt`, "utf8"));
+  // Math in every integer type, next to its limits and past them.
+  const arithmetic = resolve(projectRoot, "tests/fixtures/native-integer-arithmetic");
+  const arithmeticProgram = resolve(directory, "integer-arithmetic");
+  const arithmeticBuild = spawnSync(driver, ["build", `${arithmetic}.zs`, arithmeticProgram], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(arithmeticBuild.status, 0, arithmeticBuild.stderr);
+  const arithmeticRun = spawnSync(arithmeticProgram, [], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(arithmeticRun.status, 0, arithmeticRun.stderr);
+  assert.equal(arithmeticRun.stdout, readFileSync(`${arithmetic}.txt`, "utf8"));
+  for (const type of ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]) {
+    const operations = ["add", "subtract", "multiply", "divide", "remainder"];
+    if (type.startsWith("i")) operations.push("negate");
+    for (const operation of operations) {
+      const past = spawnSync(arithmeticProgram, [`${type}-${operation}`], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(past.signal, "SIGABRT", `${type}-${operation} printed ${past.stdout}`);
+      assert.equal(past.stdout, "");
+    }
+  }
   // Handles that are all `void *` to C, whose release may take fixed numbers,
   // and UTF-16 text, with and without a declaration.
   const untypedHandles = resolve(projectRoot, "tests/fixtures/native-untyped-handles");

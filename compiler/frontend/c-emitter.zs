@@ -6972,7 +6972,7 @@ function appendExpression(
           && declaration.expressions[operand].value == "2147483648"
         )
         || (
-          declaration.expressions[index].value == "i64"
+          (declaration.expressions[index].value == "i64" || declaration.expressions[index].value == "isize")
           && declaration.expressions[operand].value == "9223372036854775808"
         )
       )
@@ -32984,6 +32984,46 @@ function appendCheckedUnsignedIntegerRuntime(
   output.append(") abort();\n  return left >> right;\n}\n\n");
 }
 
+function appendCheckedSignedIntegerRuntime(
+  inout output: TextBuffer, in name: String, in nativeType: String, in minimum: String
+): void {
+  output.append(`static inline __attribute__((unused)) ${nativeType} z_stage1_checked_add_${name}(${nativeType} left, ${nativeType} right) {
+  ${nativeType} result;
+  if (__builtin_add_overflow(left, right, &result)) abort();
+  return result;
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_subtract_${name}(${nativeType} left, ${nativeType} right) {
+  ${nativeType} result;
+  if (__builtin_sub_overflow(left, right, &result)) abort();
+  return result;
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_multiply_${name}(${nativeType} left, ${nativeType} right) {
+  ${nativeType} result;
+  if (__builtin_mul_overflow(left, right, &result)) abort();
+  return result;
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_divide_${name}(${nativeType} left, ${nativeType} right) {
+  if (right == 0 || (left == ${minimum} && right == -1)) abort();
+  return (${nativeType})(left / right);
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_remainder_${name}(${nativeType} left, ${nativeType} right) {
+  if (right == 0 || (left == ${minimum} && right == -1)) abort();
+  return (${nativeType})(left % right);
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_negate_${name}(${nativeType} value) {
+  ${nativeType} result;
+  if (__builtin_sub_overflow((${nativeType})0, value, &result)) abort();
+  return result;
+}
+
+`);
+}
+
 function appendCheckedSignedShiftRuntime(
   inout output: TextBuffer, in name: String, in nativeType: String
 ): void {
@@ -34406,6 +34446,9 @@ function emitLoweredC(
   output.append("  if (right >= sizeof(size_t) * 8) abort();\n");
   output.append("  return left >> right;\n");
   output.append("}\n\n");
+  appendCheckedSignedIntegerRuntime(inout output, "i8", "int8_t", "INT8_MIN");
+  appendCheckedSignedIntegerRuntime(inout output, "i16", "int16_t", "INT16_MIN");
+  appendCheckedSignedIntegerRuntime(inout output, "isize", "intptr_t", "INTPTR_MIN");
   appendCheckedSignedShiftRuntime(inout output, "i8", "int8_t");
   appendCheckedSignedShiftRuntime(inout output, "i16", "int16_t");
   appendCheckedSignedShiftRuntime(inout output, "i32", "int32_t");
