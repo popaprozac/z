@@ -7003,6 +7003,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(byteBuffersRun.status, 0, byteBuffersRun.stderr);
   assert.equal(byteBuffersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${byteBuffers}.txt`, "utf8"));
+  // Maps and Sets that grow, lose entries, and reuse their places.
+  const collections = resolve(projectRoot, "tests/fixtures/native-hash-collections");
+  const collectionsRun = spawnSync(driver, ["run", `${collections}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(collectionsRun.status, 0, collectionsRun.stderr);
+  assert.equal(
+    collectionsRun.stdout.split("\n").filter((line) => !/^(compiled|cache hit)/.test(line)).join("\n"),
+    readFileSync(`${collections}.txt`, "utf8"),
+  );
   // C's `long` types, named or behind a pointer: as a status, a number C reads
   // or fills, and beside a handle filled through a named pointer type.
   const integerTypes = resolve(projectRoot, "tests/fixtures/native-integer-types");
