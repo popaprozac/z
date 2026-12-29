@@ -35047,13 +35047,13 @@ function emitLoweredC(
   appendEmbeddedBytesDefinitions(inout output, program);
   try appendModuleConstants(inout output, program);
   if (comCallsUseText(program.foreignFunctions)) appendComText(inout output);
-  if (comCallsPassText(program.foreignFunctions, "hstring")) appendComHString(inout output);
-  if (comCallsPassText(program.foreignFunctions, "bstr")) appendComBstr(inout output);
   else if (programUsesWindowsText(program)) {
     output.append("#if defined(_WIN32)\n");
     appendComText(inout output);
     output.append("#endif\n\n");
   }
+  if (comCallsPassText(program.foreignFunctions, "hstring")) appendComHString(inout output);
+  if (comCallsPassText(program.foreignFunctions, "bstr")) appendComBstr(inout output);
   let comHandlers = Array<String>();
   for (const foreign of program.foreignFunctions) {
     if (followsComRules(foreign.comCall)) {

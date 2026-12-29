@@ -1,6 +1,7 @@
 // Every method of a COM interface, from its C header alone: text, outputs as
 // results, failures thrown, and reference counts kept by Z.
 import console from "std/console";
+import fs from "std/fs";
 import com from "./native-com-objects.h";
 
 struct Tab {
@@ -92,5 +93,7 @@ function main(): i32 {
     failure(status) => console.log(`no page ${status}`);
   }
   console.log(`left ${com.page_live_objects()} ${com.page_live_texts()}`);
+  // On Windows a file's name is converted as a COM call's text is.
+  console.log(`folder ${fs.exists(".")}`);
   return 0;
 }
