@@ -803,9 +803,10 @@ ends with the call, the same proof a Z callee's body gives for a non-escaping
 callback parameter. C may invoke the callback as often as the contract's
 cardinality allows, and the callback may call back into C through the same
 borrow. Cost: no allocation and no reference counting; C receives the address
-of the function value in the caller's frame. The fixed-point compiler runs this
-for a closure written at the call without `move`; a named function, a stored
-function value, or a `move` closure in this position is Stage 0 only for now.
+of the function value in the caller's frame. The native compiler runs this for a
+closure written at the call without `move` and for a stored function value. For a
+named function, store it in a `const` first. A `move` closure written at the call
+is Stage 0 only for now.
 
 The first escaping tier requires the C API to accept a destroy callback and
 declares the full ownership relationship in the same block:
@@ -1467,11 +1468,9 @@ function decidePolicyForNavigationAction(
 ```
 
 The block parameter must use `in`. The generated adapter invokes it through a
-typed callable and owns one ARC block box. Stage 0 can deliberately copy the
-callable into owned storage; its existing function-value retain/release path
-then keeps that box and the copied native block alive. The fixed-point backend
-executes synchronous invocation and rejects explicit callable copy until that
-lowering tier lands, so the borrowed block cannot escape unsafely.
+typed callable and owns one ARC block box. The native compiler runs a call made
+before the method returns, and rejects an explicit copy of the callable, so the
+borrowed block cannot escape. Stage 0 can copy it into owned storage.
 
 The same bridge works in the other direction for imported completion-handler
 parameters. A captured Z closure is boxed once under ARC, passed as the exact
@@ -1487,7 +1486,6 @@ webView.evaluateJavaScript(
 );
 ```
 
-Both directions execute through Stage 0 and the fixed-point native compiler.
 Nullable Objective-C callback values remain nullable imported references, so
 ordinary narrowing applies inside the Z closure without an untyped bridge.
 

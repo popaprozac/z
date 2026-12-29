@@ -14,7 +14,7 @@ adds host-created pthread entry and deterministic busy-shutdown pressure.
 From the repository root, build the manifest-selected static-library target:
 
 ```sh
-bun run z build examples/interop/c/z-export
+z build examples/interop/c/z-export
 
 clang -std=c11 -Wall -Wextra -Werror \
   -I examples/interop/c/z-export/build \

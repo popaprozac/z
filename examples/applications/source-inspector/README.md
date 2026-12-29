@@ -9,7 +9,7 @@ string literals, and typed lexer errors.
 Run it against its own lexer:
 
 ```sh
-bun run z run examples/applications/source-inspector/main.zs -- \
+z run examples/applications/source-inspector/main.zs -- \
   compiler/frontend/lexer.zs
 ```
 
@@ -30,7 +30,7 @@ errors, and unknown bytes are rejected rather than accepted as generic symbols.
 Run its focused grammar checks with:
 
 ```sh
-bun run z run examples/applications/source-inspector/lexer-smoke.zs
+z run examples/applications/source-inspector/lexer-smoke.zs
 ```
 
 [`arena-smoke.zs`](arena-smoke.zs) runs that production lexer over its own
@@ -42,7 +42,7 @@ cleanup-free, so the generated runtime does not allocate per-record destructor
 metadata. Run it from the repository root:
 
 ```sh
-bun run z run examples/applications/source-inspector/arena-smoke.zs
+z run examples/applications/source-inspector/arena-smoke.zs
 ```
 
 [`shape-stability-smoke.zs`](shape-stability-smoke.zs) uses a recursive
@@ -54,7 +54,7 @@ formatted directly by `console`, then its proven final use permits replacing
 the name and moving the complete recursive node into an `Array<SyntaxNode>`:
 
 ```sh
-bun run z run examples/applications/source-inspector/shape-stability-smoke.zs
+z run examples/applications/source-inspector/shape-stability-smoke.zs
 ```
 
 [`token-stream.zs`](token-stream.zs) is the first stage-1 bridge. It emits a stable

@@ -20,7 +20,7 @@ The consumer follows the same generated lifecycle contract:
 Build it from the repository root:
 
 ```sh
-bun run z build examples/interop/c/z-shared-export --release
+z build examples/interop/c/z-shared-export --release
 ```
 
 On macOS, compile and run the handwritten consumer with:

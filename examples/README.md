@@ -4,17 +4,18 @@ Examples are grouped by the concept or native boundary they exercise. Run an
 executable example from the repository root:
 
 ```sh
-bun run z run examples/language/basics/first.zs
+z run examples/language/basics/first.zs
 ```
 
-Use `bun run z check <path>` for type checking and `bun run z emit <path>` to
+Use `z check <path>` for type checking and `z emit <path>` to
 inspect the generated C-family source. The broader guided index lives in
 [`docs/examples.md`](../docs/examples.md).
 
-Directories containing `z.json` are complete projects. The repository wrapper
-accepts that directory, as in the Z Notes README; a native `z` on `PATH`
-supports `z check .`, `z run .`, and `z build .` from inside it. Both forms
-select the named `target.entry`. Passing a `.zs` path explicitly overrides the
+[Getting started](../docs/getting-started.md) shows how to build `z`. A few
+examples still need Stage 0, the first compiler; the guided index lists them.
+
+Directories containing `z.json` are complete projects. Pass the directory, or use
+`z check .`, `z run .`, and `z build .` from inside it. Both forms select the named `target.entry`. Passing a `.zs` path explicitly overrides the
 entry for focused smoke programs while retaining the project configuration.
 [`interop/c/z-export`](interop/c/z-export) and
 [`interop/c/z-shared-export`](interop/c/z-shared-export) demonstrate the same

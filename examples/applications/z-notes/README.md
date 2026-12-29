@@ -59,36 +59,34 @@ object plus selector instead of a typed block or ordinary method call.
 Run the non-GUI model/link smoke test with:
 
 ```sh
-bun run z run examples/applications/z-notes/smoke.zs
+z run examples/applications/z-notes/smoke.zs
 ```
 
 Run the headless create/insert/reload persistence path with:
 
 ```sh
-bun run z run examples/applications/z-notes/persistence-smoke.zs
+z run examples/applications/z-notes/persistence-smoke.zs
 ```
 
 Run the headless async worker/SQLite/owned-result path with:
 
 ```sh
-bun run z run examples/applications/z-notes/background-load-smoke.zs
+z run examples/applications/z-notes/background-load-smoke.zs
 ```
 
 Open the native application with:
 
 ```sh
-bun run z run examples/applications/z-notes
+z run examples/applications/z-notes
 ```
 
 The directory form selects `target.entry` from `z.json`. Passing a smoke
 `.zs` file explicitly overrides only the entry while retaining the same macOS
 deployment and SQLite link configuration.
 
-Today `bun` launches the Stage-0 TypeScript driver. The driver resolves Z
-modules and native headers, emits Objective-C ARC into the project's
-`.z-cache/run` cache, asks Clang to build the cached native executable, and then
-executes it. Bun is not the application runtime and is not involved after the
-executable starts.
+`z` resolves the Z modules and native headers, emits Objective-C ARC into the
+project's `.z-cache/run` cache, asks Clang to build the native executable, and
+then runs it.
 
 The project targets macOS 14 because `NSApplication.activate()` was introduced
 there. Setting a lower `target.minimumVersion` produces a diagnostic at the Z

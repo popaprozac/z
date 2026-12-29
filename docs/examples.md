@@ -1,14 +1,23 @@
 # Examples
 
-The examples are executable specifications for Z's implemented surface. Stage
-0 accepts the complete currently implemented language; the fixed-point native
-compiler accepts the documented self-hosting subset. Run examples from the
-repository root with `bun run z run <path>`; use `check` for compile-only probes
-and `emit` to inspect generated native code.
+The examples are executable specifications for Z's implemented surface. Build
+`z` as [Getting started](getting-started.md) shows, then run an example from the
+repository root with `z run <path>`. Use `z check` for compile-only probes and
+`z emit` to inspect the generated native code.
 
-Applications and interop probes with `z.json` are also runnable as projects.
-The repository wrapper accepts the directory, while a native `z` on `PATH`
-supports `z check .`, `z run .`, and `z build .` from inside it. The manifest's
+These need Stage 0 for now, so run them with `bun run z run <path>`:
+
+| Area | Examples |
+| --- | --- |
+| Swift | The four projects in `examples/interop/swift` |
+| Applications | `z-curl`, `z-sdl3`, `zapp-appkit` |
+| C, C++, and `unsafe` | `c/foreign-handle.zs`, `cpp/cpp-interop.zs`, `unsafe/native-boundary.zs`, `async/thread-native.zs`, `async/thread-native-errors.zs` |
+| Objective-C | `objc/protocol-conformance.zs`, `objc/desktop-ownership/ownership-boundaries.zs` |
+| Async | `async/async-callable-tasks.zs`, `language/control-flow/async-for-await-destructuring.zs` |
+
+Applications and interop probes with `z.json` are also runnable as projects: pass
+the directory, or use `z check .`, `z run .`, and `z build .` from inside it. The
+manifest's
 required `target.name` and `target.entry` select the artifact and entry module.
 An explicit `.zs` path remains the entry override for a project's alternate
 smoke programs.
@@ -60,9 +69,9 @@ smoke programs.
 | Frontend client | [`source-inspector`](../examples/applications/source-inspector) | Readable scanner, recursive shape-stability pressure, natural yielding `for...of`, fallible generator token stream with terminal summary, smoke tests, and standalone protocol clients |
 
 ```sh
-bun run z run examples/language/basics/first.zs
-bun run z run examples/language/basics/construction.zs
-bun run z run examples/language/control-flow/result.zs
+z run examples/language/basics/first.zs
+z run examples/language/basics/construction.zs
+z run examples/language/control-flow/result.zs
 ```
 
 ## Ownership and values
@@ -161,11 +170,11 @@ Read [`async-model.md`](async-model.md) alongside these examples:
 | Async methods | [`async-methods.zs`](../examples/async/async-methods.zs) |
 
 ```sh
-bun run z run examples/async/async-sequential.zs
-bun run z run examples/async/async-tasks.zs
-bun run z run examples/async/async-scopes.zs
-bun run z run examples/async/async-cancellation.zs
-bun run z run examples/async/async-delay.zs
+z run examples/async/async-sequential.zs
+z run examples/async/async-tasks.zs
+z run examples/async/async-scopes.zs
+z run examples/async/async-cancellation.zs
+z run examples/async/async-delay.zs
 ```
 
 ## Application-shaped probes
@@ -228,7 +237,7 @@ Lookup returns an independently retained
 `Option<Handler>`; borrowed matching invokes it without consuming the Option;
 typed routing failure remains available through `attempt`; and final Map
 cleanup destroys the captured ARC state exactly once. The same source executes
-in Stage 0 and the fixed-point native compiler's strict-C differential corpus.
+in Stage 0 and the native compiler's strict-C differential corpus.
 Its `native-callback.zs` entry then moves the router into a callback governed by
 an adjacent `.zd` contract. C retains the generated closure environment, the
 closure retains the Z router, and clearing the native registration releases the

@@ -1,10 +1,12 @@
 # Z language reference
 
 This document summarizes the accepted source-language semantics of Z. It is
-about what Z code means, independent of which bootstrap compiler tiers currently
-execute every shape. For rationale and unresolved design questions, see
+about what Z code means. For rationale and unresolved design questions, see
 [`DESIGN.md`](../DESIGN.md). For implementation coverage and temporary limits,
 see [`bootstrap-status.md`](bootstrap-status.md).
+
+“The native compiler” below is `z`. Remarks about Stage 0 say what the frozen
+TypeScript compiler, which only starts the build of `z`, does differently.
 
 ## Declarations and modules
 
@@ -80,8 +82,8 @@ This makes `import { Application } from "zapp";` an ordinary checked source
 import in the compiler and editor. The library entry implicitly owns the root
 specifier; `"./window"` becomes `"zapp/window"`. Resolution is exact and
 fail-closed, package paths are relative to the manifest that declares them,
-and transitive path dependencies are resolved in both Stage 0 and the native
-driver. A library may also carry native include and link requirements through
+and transitive path dependencies are resolved. A library may also carry native
+include and link requirements through
 `library.native`; those requirements compose transitively so consumers do not
 repeat a package's implementation details. Registry installation and lockfiles
 remain future work.
@@ -140,10 +142,7 @@ make the member public, authorize authored calls, expose it through metadata or
 completion, or bypass `private`. An adapter module without that package identity
 remains an external caller and cannot select the internal method. Stale evidence,
 a missing export, and an incompatible or unauthorized adapter or replacement
-all fail closed at the authored call. The optional Stage-0 `--native-frontend` hybrid validation
-mode still reports an explicit boundary because its in-process source-batch
-protocol does not carry invocation overlays; the standalone fixed-point `z`
-does execute the overlay itself. Generated overlays are build products, not
+all fail closed at the authored call. Generated overlays are build products, not
 portable package configuration, and should normally live under a tool cache
 such as `.zapp/`.
 
@@ -823,12 +822,12 @@ unselected owned fields are destroyed. A pattern names each field once, and
 private fields are accessible only from the declaring type. The current tier
 rejects custom-`deinit` or foreign RAII struct storage, and nested, object-rest,
 default, and parameter patterns.
-The fixed-point native compiler implements the same rule for recursively
+The native compiler implements the same rule for recursively
 copyable Z-owned fields, including `String`, `Array<T>`, structs, and enums. It
 evaluates the source once, clears every transferred slot, and destroys the
 remaining temporary, so early returns cannot double-destroy or leak fields.
 
-The fixed-point native compiler also destructures a class. A class is shared,
+The native compiler also destructures a class. A class is shared,
 so each binding reads its field as `holder.field` does and the source stays
 usable: a shared field (a class, an `Option` of one, a `Weak<T>`, a function
 value, or a sending endpoint) is retained, and a cleanup-free one is copied. An
@@ -917,7 +916,7 @@ Extra elements are ignored unless captured by rest. Assignment, parameter,
 match, nested, default, and owned `copy`/`move` collection patterns remain later
 tiers.
 
-The fixed-point native compiler executes fixed arrays, including recursively
+The native compiler executes fixed arrays, including recursively
 nested and cleanup-bearing shapes, plus `Array<T>` and existing `Slice<T>`
 sources, including rest. It evaluates the collection once, performs one dynamic
 length check where needed, then projects every requested position under that
@@ -1504,7 +1503,7 @@ A class a call or `new` made lives until the end of its statement, so its
 members read as a named binding's members do: a cleanup-free or shared field is
 read directly (`make().count`, `make().box.n`), and an owned field may be
 borrowed for the statement (`console.log(make().title)`) or copied out
-(`copy make().title`) but not moved out. The fixed-point native compiler
+(`copy make().title`) but not moved out. The native compiler
 implements this; Stage 0 requires a named binding first. A struct a call made
 still has to be bound before one of its cleanup-bearing members is borrowed.
 
@@ -2077,8 +2076,8 @@ async destination. Capturing async closures own their environment through ARC,
 and `@thread(any)` applies the same recursive shareability proof used by
 synchronous callables.
 
-The executable Stage 0 stored-async tier accepts contextually typed async
-closures through direct `await` invocation or a hot structured task:
+A contextually typed async closure runs through a direct `await` or as a hot
+structured task:
 
 ```z
 async scope {
@@ -2107,7 +2106,7 @@ expression and block callbacks mutate their retained environment directly;
 invocation does not reset their captures to temporary snapshots. Borrowed
 cleanup-free environments remain stack-backed and nonescaping.
 
-The fixed-point native compiler executes completed expression closures and the
+The native compiler executes completed expression closures and the
 first honest suspension shape: a void closure consisting of one direct
 `await scheduler.yield()`. That closure owns a heap frame, yields to a local
 FIFO executor on its first poll, resumes on its second poll, and then completes.
@@ -4373,8 +4372,7 @@ The options object is optional. `initialCapacity` reserves the first page size
 and remains a performance hint: the arena is still growable and uses the same
 safety and cleanup rules after it adds more pages.
 
-Stage 0 and the fixed-point native frontend implement the same first-tier
-contract. Native lowering uses aligned stable pages plus type-specific create
+Native lowering uses aligned stable pages plus type-specific create
 helpers; cleanup-bearing values register one reverse-order cleanup record while
 cleanup-free values register none. Selective aliases such as
 `import { Arena as Region } from "std/memory";` preserve the same ownership and
@@ -5358,7 +5356,7 @@ errors. Successful encoding builds no field-path strings or intermediate tree.
 `json.stringify(in value)` stays nonthrowing because `JsonValue` already
 contains validated numbers.
 `json.parse` / `json.stringify` remain the implemented dynamic route for those
-shapes. Stage 0 and the fixed-point native compiler materialize the same direct
+shapes. Stage 0 and the native compiler materialize the same direct
 streaming codecs without an intermediate dynamic JSON tree.
 
 ## Files, processes, and program arguments
@@ -5541,11 +5539,9 @@ stream switches it to binary mode, so bytes pass unchanged. The streams are not
 values: `io.stdin` and `io.stdout` appear only as the receivers of these calls.
 
 `z run file.zs -- one two` forwards `one` and `two` to the native program.
-Stage 0 and the fixed-point native compiler lower their supported portions of
-these APIs to a small cross-platform C runtime. The portable standard-library
-layers are intended to become ordinary Z modules; OS/ABI calls remain a thin
-platform substrate. The exact native-compiler subset is tracked in
-[`bootstrap-status.md`](bootstrap-status.md).
+The compiler lowers these APIs to a small cross-platform C runtime. The portable
+standard-library layers are intended to become ordinary Z modules; OS/ABI calls
+remain a thin platform substrate.
 
 ## Async and structured concurrency
 
@@ -5930,46 +5926,16 @@ match (Delivery.publish(ownedText("ready"))) {
 }
 ```
 
-The fixed-point native compiler currently implements an honest, bounded
-suspending-callee state machine. A main-isolated callee may contain multiple
-top-level literal `await delay(...)` statements with synchronous expression
-statements before and between them, one top-level braced `if`/`else`, or one
-top-level statement `match` over a consuming enum-valued expression with
-braced arms. It may instead contain one top-level braced `while` with direct
-literal delays. The loop condition is reevaluated on main for every iteration;
-synchronous body segments execute on main, while repetition and cancellable
-waits remain on the worker. `break` exits and `continue` begins the next
-condition check, including deterministic cleanup of live iteration-local
-owners. `return` and `throw` complete the enclosing callee from any supported
-synchronous loop segment, transfer its success or typed failure to the worker,
-and run ordinary ownership cleanup first. Direct synchronous `try` bindings,
-assignments, and expression statements propagate through that same typed
-completion path. Successful cleanup-bearing values can cross the next wait in
-the existing frame without cloning. Scalar, plain-struct, and cleanup-bearing
-payload bindings are supported. A cleanup-bearing match must consume its
-subject with `match (value)`. A stable
-named owner transfers into the frame, while a computed call or constructor
-result is adopted there directly. Its active payload moves between the
-invocation frame and selected arm binding without cloning. The
-structured branches contain direct literal delays. The direct placed call must
-be the worker closure's tail return. A condition or match subject executes once
-on main and only the selected branch or arm waits. Main executes each
-synchronous segment; every delay waits cancellably on the worker, never on
-main. Success, owned results,
-typed failure, cancellation, and main-thread cleanup of transferred arguments
-are executable in that tier. Initialized top-level locals and direct local
-assignments live in one heap-owned invocation frame. Cleanup-bearing locals
-carry explicit liveness, can move into later locals or the final result without
-duplication, and are destroyed on main when cancellation wins. Branch-local
-owned values use the same frame liveness and deterministic cleanup. Parameter
-writes or unrelated ownership transfers, borrowed cleanup-bearing match
-subjects, suspending `for` loops, nested loop/match, `try await`, or nested
-try-value normalization across a suspending `while`, nested suspending control
-flow, combining an outer
-delay sequence with
-a structured suspension, a computed delay duration, or code after the placed
-call fails closed in native lowering for now. Stage 0 retains the broader async
-surface described above.
+An `await` may appear inside `if`, `match`, `while`, and `for...of`, also when
+they are nested, and as `try await` within a loop. This holds for a function
+isolated to the main thread too. When a worker calls one, its synchronous code
+runs on main, and its waits don't block main. A value that needs cleanup lives in the function's one heap-allocated
+frame across a wait. It is destroyed exactly once, on the thread that owns the
+frame, also when the call is cancelled.
+
+The native compiler doesn't yet lower a value-producing loop inside an async
+function. It reports `Z0700`; assign to a variable declared before the loop
+instead.
 
 Executor-isolated declarations carry the `@thread(main)` attribute on the line
 above them. Its argument names a built-in thread, so it needs no `std/thread`

@@ -8,7 +8,7 @@ are preserved without scanning or copying the input.
 From the repository root:
 
 ```sh
-bun run z build examples/interop/c/z-bytes-export --release
+z build examples/interop/c/z-bytes-export --release
 clang -std=c11 -Wall -Wextra -Werror \
   -I examples/interop/c/z-bytes-export/build \
   examples/interop/c/z-bytes-export/consumer.c \

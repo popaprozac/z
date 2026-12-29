@@ -8,7 +8,7 @@ window itself, not a wrapper or a handwritten native implementation.
 Requires macOS 14+ and a logged-in graphical session. From the Z repository:
 
 ```sh
-bun run z run examples/interop/objc/smooth-window
+z run examples/interop/objc/smooth-window
 ```
 
 Or use the self-hosted compiler:

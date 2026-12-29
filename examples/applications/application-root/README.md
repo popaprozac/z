@@ -7,7 +7,7 @@ to publish one long-lived main-affine ARC identity.
 Run it from the repository root:
 
 ```sh
-bun run z run examples/applications/application-root/main.zs
+z run examples/applications/application-root/main.zs
 ```
 
 Expected output:

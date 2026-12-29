@@ -3,11 +3,11 @@
 This project selects macOS 13 in `z.json` so header import, availability
 checking, and native compilation use the same minimum deployment target.
 
-Run the manifest-selected executable through the repository Stage-0 wrapper:
+Run the manifest-selected executable with `z`:
 
 ```sh
-bun run z check examples/interop/c/deployment-target
-bun run z run examples/interop/c/deployment-target
+z check examples/interop/c/deployment-target
+z run examples/interop/c/deployment-target
 ```
 
 With the native `z` executable on `PATH`, the same project can be selected from

@@ -320,11 +320,9 @@ Cold library preparation also asks the compiled self-emitted frontend to emit
 the same frontend graph again and requires byte-identical C before caching the
 library. This consecutive-generation fixed-point gate catches seed/native
 lowering drift before any parse, resolve, or emit command can use the artifact.
-Stage 0 remains the trusted seed and still owns the complete language surface,
-the production Bun CLI, Clang/Swift metadata production, and every semantic or
-foreign shape not yet represented by the native graph. The native compiler now
-owns a substantial executable subset—including runtime and interop slices—but
-does not yet replace Stage 0 for arbitrary Z programs.
+Stage 0 remains the trusted seed. It is frozen: new language behavior lands only
+here. [Bootstrap status](../../docs/bootstrap-status.md#what-still-needs-stage-0)
+lists the programs that still need it.
 
 ## Semantic authority gate
 
