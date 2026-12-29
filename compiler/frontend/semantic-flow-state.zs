@@ -113,9 +113,10 @@ export struct NativeValueBinding {
   viewOwner: String = "";
   viewPath: String = "";
   viewLive: boolean = false;
-  // A view entering a loop can be used again on a backedge or after the loop.
-  // This is lexical context, not ownership; loop-local views are not pinned.
-  viewLoopLive: boolean = false;
+  // How far past the statement being checked a view is used: 0 not at all, 1 in
+  // a later statement, 2 in another pass of a loop or after it, and 3 outside
+  // of the body that the statement is in, a closure's or a value's.
+  viewUsedPast: usize = 0;
   suspensionBorrowRoot: String;
   initialization: NativeInitializationState;
   ownership: NativeOwnershipState;
@@ -190,7 +191,7 @@ export function copyValueBindings(
       viewOwner: binding.viewOwner.copyBytes(0, binding.viewOwner.byteLength),
       viewPath: binding.viewPath.copyBytes(0, binding.viewPath.byteLength),
       viewLive: binding.viewLive,
-      viewLoopLive: binding.viewLoopLive,
+      viewUsedPast: binding.viewUsedPast,
       suspensionBorrowRoot: binding.suspensionBorrowRoot.copyBytes(
         0,
         binding.suspensionBorrowRoot.byteLength
@@ -666,7 +667,7 @@ export function setValueBindingClassAlias(
         bindings[index].viewPath.byteLength
       ),
       viewLive: bindings[index].viewLive,
-      viewLoopLive: bindings[index].viewLoopLive,
+      viewUsedPast: bindings[index].viewUsedPast,
       suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
         0,
         bindings[index].suspensionBorrowRoot.byteLength
@@ -706,7 +707,7 @@ function replaceBindingClassAliasContained(
     viewOwner: bindings[index].viewOwner.copyBytes(0, bindings[index].viewOwner.byteLength),
     viewPath: bindings[index].viewPath.copyBytes(0, bindings[index].viewPath.byteLength),
     viewLive: bindings[index].viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -908,7 +909,7 @@ function replaceBindingInitialization(
       bindings[index].viewPath.byteLength
     ),
     viewLive: bindings[index].viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -961,7 +962,7 @@ function replaceBindingType(
       bindings[index].viewPath.byteLength
     ),
     viewLive: bindings[index].viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -1002,7 +1003,7 @@ function replaceBindingViewOwner(
       bindings[index].viewPath.byteLength
     ),
     viewLive: bindings[index].viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -1043,7 +1044,7 @@ function replaceBindingViewPath(
     ),
     viewPath: viewPath.copyBytes(0, viewPath.byteLength),
     viewLive: bindings[index].viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -1087,7 +1088,7 @@ function replaceBindingViewLive(
       bindings[index].viewPath.byteLength
     ),
     viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -1334,7 +1335,7 @@ function replaceBindingOwnership(
       bindings[index].viewPath.byteLength
     ),
     viewLive: bindings[index].viewLive,
-    viewLoopLive: bindings[index].viewLoopLive,
+    viewUsedPast: bindings[index].viewUsedPast,
     suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
       0,
       bindings[index].suspensionBorrowRoot.byteLength
@@ -1446,7 +1447,7 @@ export function borrowValueBindingInPlace(
           bindings[index].viewPath.byteLength
         ),
         viewLive: bindings[index].viewLive,
-        viewLoopLive: bindings[index].viewLoopLive,
+        viewUsedPast: bindings[index].viewUsedPast,
         suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
           0,
           bindings[index].suspensionBorrowRoot.byteLength
@@ -1494,7 +1495,7 @@ export function borrowMatchValueBindingInPlace(
           bindings[index].viewPath.byteLength
         ),
         viewLive: bindings[index].viewLive,
-        viewLoopLive: bindings[index].viewLoopLive,
+        viewUsedPast: bindings[index].viewUsedPast,
         suspensionBorrowRoot: name.copyBytes(0, name.byteLength),
         initialization: bindings[index].initialization,
         ownership: bindings[index].ownership,
@@ -1539,7 +1540,7 @@ export function borrowClosureBindingInPlace(
           bindings[index].viewPath.byteLength
         ),
         viewLive: bindings[index].viewLive,
-        viewLoopLive: bindings[index].viewLoopLive,
+        viewUsedPast: bindings[index].viewUsedPast,
         suspensionBorrowRoot: bindings[index].suspensionBorrowRoot.copyBytes(
           0,
           bindings[index].suspensionBorrowRoot.byteLength
@@ -1613,7 +1614,7 @@ export function copyBindingFlowStates(
         source[index].viewPath.byteLength
       ),
       viewLive: source[index].viewLive,
-      viewLoopLive: target[index].viewLoopLive,
+      viewUsedPast: target[index].viewUsedPast,
       suspensionBorrowRoot: target[index].suspensionBorrowRoot.copyBytes(
         0,
         target[index].suspensionBorrowRoot.byteLength

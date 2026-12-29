@@ -6077,8 +6077,27 @@ function appendKeptObject(
   output.append(`); Z_${type}_release(${name}); ${name} = z_kept; z_kept; })`);
 }
 
-// The place itself, after its change was allowed, and its reads noted.
+// A value that the last use of a read is in: the read is over with it.
 function appendMarkedPlace(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize
+): void throws String {
+  const mark = view declaration.expressions[index].placeMarks[0];
+  if (mark.ends.length == 0) {
+    try appendPlaceWithMarks(inout output, declaration, index);
+    return;
+  }
+  output.append("({ Z_PLACE z_value = ");
+  if (mark.name.byteLength > 0) try appendPlaceWithMarks(inout output, declaration, index);
+  else try appendReadingExpression(inout output, declaration, index);
+  output.append("; ");
+  for (const read of mark.ends) {
+    output.append(`z_read_end(&${read}); `);
+  }
+  output.append("Z_GIVE(z_value); })");
+}
+
+// The place itself, after its change was allowed, and its reads noted.
+function appendPlaceWithMarks(
   inout output: TextBuffer, in declaration: LoweredFunction, index: usize
 ): void throws String {
   const mark = view declaration.expressions[index].placeMarks[0];
@@ -6089,6 +6108,9 @@ function appendMarkedPlace(
   try appendReadingExpression(inout output, declaration, index);
   output.append(made ? "; " : "); ");
   if (mark.breaksContents || mark.breaksAddress) {
+    for (const read of mark.overBefore) {
+      output.append(`${read}.over = true; `);
+    }
     output.append("z_change(");
     appendStorage(inout output, mark.slice);
     output.append(`, ${mark.breaksContents ? "true" : "false"}, ${mark.breaksAddress ? "true" : "false"}, `);
@@ -6096,6 +6118,9 @@ function appendMarkedPlace(
     output.append(", ");
     appendCStringLiteral(inout output, line);
     output.append("); ");
+    for (const read of mark.overBefore) {
+      output.append(`${read}.over = false; `);
+    }
   }
   for (const read of declaration.expressions[index].placeMarks) {
     if (read.reads.byteLength == 0) continue;
@@ -10597,12 +10622,12 @@ function appendReadMarkHelpers(inout output: TextBuffer, in program: LoweredProg
   if (!marked) return;
   output.append("typedef struct z_read_mark {\n  struct z_read_mark *next;\n  struct z_read_mark **link;\n");
   output.append("  const char *start;\n  const char *end;\n  const char *item;\n  const char *item_end;\n");
-  output.append("  const char *at;\n  const char *by;\n  bool needs_contents;\n  bool needs_address;\n} z_read_mark;\n\n");
-  output.append("#ifdef __cplusplus\n#define Z_PLACE auto\nstatic thread_local z_read_mark *z_reads;\n#else\n#define Z_PLACE __auto_type\nstatic _Thread_local z_read_mark *z_reads;\n#endif\n\n");
+  output.append("  const char *at;\n  const char *by;\n  bool needs_contents;\n  bool needs_address;\n  bool over;\n} z_read_mark;\n\n");
+  output.append("#ifdef __cplusplus\n#define Z_PLACE auto\n#define Z_GIVE(value) static_cast<decltype(value) &&>(value)\nstatic thread_local z_read_mark *z_reads;\n#else\n#define Z_PLACE __auto_type\n#define Z_GIVE(value) value\nstatic _Thread_local z_read_mark *z_reads;\n#endif\n\n");
   output.append("static inline void z_read_begin(z_read_mark *read, const void *place, size_t size, const char *at, const char *by, bool needs_contents, bool needs_address) {\n");
   output.append("  read->next = z_reads;\n  read->link = &z_reads;\n  read->start = (const char *)place;\n  read->end = read->start + size;\n");
   output.append("  read->item = NULL;\n  read->item_end = NULL;\n  read->at = at;\n  read->by = by;\n");
-  output.append("  read->needs_contents = needs_contents;\n  read->needs_address = needs_address;\n");
+  output.append("  read->needs_contents = needs_contents;\n  read->needs_address = needs_address;\n  read->over = false;\n");
   output.append("  if (read->next != NULL) read->next->link = &read->next;\n  z_reads = read;\n}\n\n");
   output.append("// The item of the list that `read` marks, for a call that can change it.\n");
   output.append("static inline __attribute__((unused)) void z_read_item(z_read_mark *read, const void *item, size_t size) {\n");
@@ -10613,6 +10638,7 @@ function appendReadMarkHelpers(inout output: TextBuffer, in program: LoweredProg
   output.append("// A change in an item that a call was lent is one of what its list owns.\n");
   output.append("static __attribute__((noinline, cold)) void z_check_reads(const char *start, const char *end, bool contents, bool address, const char *name, const char *at) {\n");
   output.append("  for (const z_read_mark *read = z_reads; read != NULL; read = read->next) {\n");
+  output.append("    if (read->over) continue;\n");
   output.append("    if (start < read->item_end && read->item < end && !(start <= read->start && read->end <= end)) {\n");
   output.append("      z_check_reads(read->start, read->end, true, false, name, at);\n    }\n");
   output.append("    if (!(contents && read->needs_contents) && !(address && read->needs_address)) continue;\n");

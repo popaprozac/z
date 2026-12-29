@@ -1,0 +1,14 @@
+text 1, long enough to be on the heap+
+2 text 3, long enough to be on the heap
+nothing
+0 text 2, long enough to be on the heap!
+text 1, long enough to be on the heap 1
+nothing
+text 1, long enough to be on the heap, replaced
+1 text 3, long enough to be on the heap
+text 1, long enough to be on the heap, replaced, again
+1 text 3, long enough to be on the heap
+text 1, long enough to be on the heap, replaced, again
+3
+nothing
+0 text 3, long enough to be on the heap

@@ -1822,7 +1822,12 @@ two statements in the other order:
 - a loop reads its item until the item's last use in each pass
 - a `match` reads its payload until the payload's last use in the arm
 - a `view` local and a map lookup read the place they came from until the
-  local's last use, and keep the object it is in until then
+  local's last use, and keep the object it is in until then. So does a `match`
+  written directly on a lookup, for the value it found
+- a call that gets the last use by value is done with the read once its
+  arguments are ready, so `log.replace(copy line)` may change `lines`
+- a branch that ends in `return`, `throw`, `break` or `continue` doesn't count
+  the uses that come after it
 - an expression reads the items, fields and `view`s it has already reached until
   it is done with them, so `show(log.lines[0], shrink(log))` stops when `shrink`
   removes the line
@@ -2219,6 +2224,26 @@ projection uses the same readable ownership vocabulary as `copy` and `move`:
 const node = view tree.nodes[index];
 inspect(node);
 tree.append(next); // valid after node's last use
+```
+
+A call that gets the last use by value may change the owner itself. Its
+arguments are ready before the change, and it holds nothing of the view:
+
+```z
+const node = view tree.nodes[index];
+tree.append(copy node); // node's last use
+```
+
+A branch that leaves doesn't count what it never reaches, so a guard may change
+the owner before it returns:
+
+```z
+const node = view tree.nodes[index];
+if (node.stale) {
+  tree.clear();
+  return;
+}
+inspect(node);
 ```
 
 For a direct fixed-layout field, both semantic frontends record the selected
@@ -3718,8 +3743,19 @@ const id = match (in found) {
 `set` transfers unique cleanup-bearing keys and value types into the map.
 Replacing an entry destroys its previous value. For value types, `get` returns
 `Option<view V>`, so lookup does not copy or transfer the stored value;
-structural mutation is rejected until that view's last use. `remove` returns
-owned `Option<V>`. `delete`
+structural mutation is rejected until that view's last use, also in a `match`
+written directly on the lookup:
+
+```zs
+match (users.get("ada")) {
+  some(user) => {
+    users.set("grace", User({ id: user.id + 1 })); // user's last use
+  }
+  none => {}
+}
+```
+
+`remove` returns owned `Option<V>`. `delete`
 destroys the matching key and value and reports whether they existed, while
 `clear` destroys every entry. `has` and `.length` do not mutate storage.
 
