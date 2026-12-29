@@ -5201,6 +5201,18 @@ Static and shared libraries receive a source diagnostic; their host should pass
 required arguments through an explicit `@abi(c)` function until an embedding
 argument contract is designed.
 
+`process.environment(name)` returns the value of an environment variable as an
+`Option<String>`: `none` when it isn't set, and an empty string when it is set to
+nothing (native compiler only). It throws a `String` when the value isn't valid
+UTF-8. It works in libraries too.
+
+```z
+const address = (try process.environment("APP_DEV_URL")) ?? "app://index.html";
+```
+
+Z has no way to change a variable: C allows that only while no other thread reads
+one.
+
 `std/io` reads standard input and writes standard output as bytes, for
 programs that speak a byte protocol over pipes (native compiler only):
 

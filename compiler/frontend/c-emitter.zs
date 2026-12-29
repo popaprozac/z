@@ -8109,6 +8109,11 @@ function appendExpression(
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "process.environment"
+    ) output.append("z_stage1_process_environment");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "process.run"
     ) output.append("z_stage1_process_run");
     else if (
@@ -32223,8 +32228,8 @@ function programTestCount(in program: LoweredProgram): usize {
   return count;
 }
 
-// Whether a program names files or programs, or reads its arguments, which
-// Windows takes and gives as UTF-16. `fs.list` and its deletes convert their own.
+// Whether a program names files or programs, or reads its arguments or its
+// environment, which Windows takes and gives as UTF-16. `fs.list` and its deletes convert their own.
 function programUsesWindowsText(in program: LoweredProgram): boolean {
   return programUsesStandardCall(program, "fs.lock")
     || programUsesStandardCall(program, "fs.readBytes")
@@ -32237,6 +32242,7 @@ function programUsesWindowsText(in program: LoweredProgram): boolean {
     || programUsesStandardCall(program, "fs.createDirectories")
     || programUsesStandardCall(program, "fs.realPath")
     || programUsesStandardCall(program, "process.args")
+    || programUsesStandardCall(program, "process.environment")
     || programUsesStandardCall(program, "process.run");
 }
 
@@ -32254,6 +32260,9 @@ __declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const wchar_t *
 __declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
 __declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *line, int *count);
 __declspec(dllimport) void *__stdcall LocalFree(void *memory);
+__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const wchar_t *name, wchar_t *value, unsigned long size);
+__declspec(dllimport) unsigned long __stdcall GetLastError(void);
+__declspec(dllimport) void __stdcall SetLastError(unsigned long code);
 #if defined(__cplusplus)
 }
 #endif
@@ -33090,6 +33099,51 @@ static __attribute__((unused)) Z___z_Result_boolean_String z_stage1_fs_delete_tr
     output.append("  free(resolved);\n");
     output.append("  return (Z___z_Result_String_String){ .tag = Z___z_Result_String_StringTag_success, .payload = { .success = result } };\n");
     output.append("}\n\n");
+  }
+  if (programUsesStandardCall(program, "process.environment")) {
+    output.append(`static __attribute__((unused)) Z___z_Result___z_Option_String_String z_stage1_process_environment(const Z_String *name) {
+  Z___z_Result___z_Option_String_String result = {};
+  result.tag = Z___z_Result___z_Option_String_StringTag_success;
+  result.payload.success.tag = Z___z_Option_StringTag_none;
+  // No variable has such a name, and C would stop reading it at the zero.
+  if (name->length == 0 || memchr(name->data, '\\0', name->length) != NULL || memchr(name->data, '=', name->length) != NULL) return result;
+#if defined(_WIN32)
+  wchar_t *wide_name = z_com_wide(name->data);
+  wchar_t *value = NULL;
+  // The first call gives the size. Another thread may set a longer value before the next.
+  unsigned long size = 1;
+  unsigned long length = 0;
+  do {
+    size = length > 0 ? length : 1;
+    free(value);
+    value = (__typeof__(value))calloc(size, sizeof(wchar_t));
+    if (value == NULL) abort();
+    // An empty variable has no characters either, and is no error.
+    SetLastError(0);
+    length = GetEnvironmentVariableW(wide_name, value, size);
+  } while (length >= size);
+  const bool unset = length == 0 && GetLastError() != 0;
+  free(wide_name);
+  if (unset) { free(value); return result; }
+  Z_String text = z_com_string(value);
+  wchar_t *again = z_com_wide(text.data != NULL ? text.data : "");
+  const bool exact = wcscmp(value, again) == 0;
+  free(again);
+  free(value);
+  if (!exact) Z_String_deinit(&text);
+#else
+  const char *value = getenv(name->data);
+  if (value == NULL) return result;
+  const bool exact = z_stage1_string_is_valid_utf8(value, strlen(value));
+  Z_String text = {};
+  if (exact) text = z_stage1_string_from_cstring(value);
+#endif
+  if (!exact) return (Z___z_Result___z_Option_String_String){ .tag = Z___z_Result___z_Option_String_StringTag_failure, .payload = { .failure = z_stage1_string_from_cstring("the environment variable is not valid UTF-8") } };
+  result.payload.success = (Z___z_Option_String){ .tag = Z___z_Option_StringTag_some, .payload = { .some = text } };
+  return result;
+}
+
+`);
   }
   if (usesProcessRun) {
     output.append("#if defined(_WIN32)\n");
@@ -34489,6 +34543,7 @@ function emitLoweredC(
     || usesRealPath
     || usesProcessArguments
     || usesProcessRun
+    || programUsesStandardCall(program, "process.environment")
     || programUsesStandardCall(program, "String.from")
     || programUsesStandardCall(program, "String.fromBytes");
   for (const declaration of program.functions) {
