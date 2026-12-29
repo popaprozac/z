@@ -2204,7 +2204,8 @@ Read-only operations preserve that representation for intrinsic containers.
 A local `view Array<T>` supports checked indexing, `length`, and `for...of`
 iteration without copying the growable buffer. A `view String` supports
 comparison, interpolation and typed console formatting, `byteLength`,
-`isEmpty`, `byteAt`, `startsWith` and `endsWith` (native compiler only), and
+`isEmpty`, `byteAt`, `startsWith`, `endsWith`, `contains`, `byteIndexOf`,
+`lastByteIndexOf` and `split` (native compiler only), and
 the explicit owned `copyBytes` operation. These
 operations do not create a second lifetime:
 the container or string view remains tied to the original named owner until its
@@ -4898,6 +4899,24 @@ eventual grapheme-aware `length` may require a text scan.
 ends with another string's exact UTF-8 bytes (native compiler only). The
 argument is borrowed and nothing is allocated. An empty prefix or suffix always
 matches, and one longer than the string never does.
+
+Four more methods look for one string's bytes in another (native compiler only):
+
+```z
+if (path.contains("..")) return none;
+const dot = path.lastByteIndexOf(".");   // Option<usize>
+const parts = header.split(", ");        // Array<String>
+```
+
+`contains(needle)` reports whether the needle occurs. `byteIndexOf(needle)` and
+`lastByteIndexOf(needle)` give the byte offset where its first or last match
+starts, or `none`. An offset always falls between characters, so it can be
+passed to `copyBytes`. An empty needle matches at the start, and last at the end.
+
+`split(separator)` gives the text between the separators as independently owned
+strings, so `"a,,b".split(",")` is `a`, an empty string and `b`. A string without
+the separator gives one part, and so does an empty string. An empty separator
+stops the program.
 
 Public source locations deliberately use one-based lines and columns plus
 zero-based UTF-16 code-unit offsets. UTF-16 is a protocol coordinate—not Z's

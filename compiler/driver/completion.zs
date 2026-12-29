@@ -542,7 +542,8 @@ function builtInMethodNames(): Array<String> {
   return Array<String>(
     "uncheckedAt", "uncheckedSet", "slice", "push", "clear", "pop", "reserveCapacity", "append", "appendRepeated",
     "copyWithin", "appendBytes", "appendAscii", "appendCodePoint", "finish", "byteAt", "copyBytes", "startsWith",
-    "endsWith", "has", "get", "set", "add", "remove", "delete", "initialize", "state", "reset", "upgrade", "next", "unlock",
+    "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split", "has", "get", "set", "add", "remove", "delete",
+    "initialize", "state", "reset", "upgrade", "next", "unlock",
     "wrappingAdd", "wrappingSubtract", "wrappingMultiply", "wrappingShiftLeft", "saturatingAdd", "saturatingSubtract",
     "saturatingMultiply", "toBits", "freeze"
   );

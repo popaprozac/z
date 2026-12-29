@@ -4498,13 +4498,100 @@ function programUsesArena(in program: LoweredProgram): boolean {
   return false;
 }
 
-function programUsesStringAffix(in program: LoweredProgram): boolean {
+function programUsesStringSearch(in program: LoweredProgram, in helper: String): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
-      if (expression.kind == LoweredExpressionKind.stringAffix) return true;
+      if (expression.kind == LoweredExpressionKind.stringSearch && expression.value == helper) return true;
     }
   }
   return false;
+}
+
+// Only what a program uses, so one that searches no text emits the same C as
+// before.
+function appendStringSearchRuntime(inout output: TextBuffer, in program: LoweredProgram): void {
+  const usesContains = programUsesStringSearch(program, "contains");
+  const usesFirst = programUsesStringSearch(program, "byte_index_of");
+  const usesLast = programUsesStringSearch(program, "last_byte_index_of");
+  const usesSplit = programUsesStringSearch(program, "split");
+  if (usesContains || usesFirst || usesSplit) {
+    // shortcut: text and needle of n and m bytes that nearly match everywhere
+    // take n * m steps; use a two-way search if a program ever feels it.
+    output.append(`// Where the needle first starts at or after start, or SIZE_MAX.
+static size_t z_string_find(Z_String value, Z_String needle, size_t start) {
+  if (needle.length == 0) return start;
+  while (needle.length <= value.length - start) {
+    const char *found = (const char *)memchr(value.data + start, needle.data[0], value.length - start - needle.length + 1);
+    if (found == NULL) return SIZE_MAX;
+    if (memcmp(found, needle.data, needle.length) == 0) return (size_t)(found - value.data);
+    start = (size_t)(found - value.data) + 1;
+  }
+  return SIZE_MAX;
+}
+
+`);
+  }
+  if (usesContains) {
+    output.append(`static inline __attribute__((unused)) bool z_string_contains(Z_String value, Z_String needle) {
+  return z_string_find(value, needle, 0) != SIZE_MAX;
+}
+
+`);
+  }
+  if (usesFirst) {
+    output.append(`static __attribute__((unused)) Z___z_Option_usize z_string_byte_index_of(Z_String value, Z_String needle) {
+  const size_t found = z_string_find(value, needle, 0);
+  Z___z_Option_usize result = {};
+  result.tag = found == SIZE_MAX ? Z___z_Option_usizeTag_none : Z___z_Option_usizeTag_some;
+  if (found != SIZE_MAX) result.payload.some = found;
+  return result;
+}
+
+`);
+  }
+  if (usesLast) {
+    output.append(`static __attribute__((unused)) Z___z_Option_usize z_string_last_byte_index_of(Z_String value, Z_String needle) {
+  Z___z_Option_usize result = {};
+  result.tag = Z___z_Option_usizeTag_none;
+  if (needle.length > value.length) return result;
+  size_t start = value.length - needle.length;
+  while (needle.length > 0 && memcmp(value.data + start, needle.data, needle.length) != 0) {
+    if (start == 0) return result;
+    start -= 1;
+  }
+  result.tag = Z___z_Option_usizeTag_some;
+  result.payload.some = start;
+  return result;
+}
+
+`);
+  }
+  if (usesSplit) {
+    output.append(`static __attribute__((unused)) Z___z_Array_String z_string_split(Z_String value, Z_String separator) {
+  if (separator.length == 0) {
+    fputs("Z runtime error: split needs a separator that is not empty\\n", stderr);
+    abort();
+  }
+  size_t count = 1;
+  for (size_t at = z_string_find(value, separator, 0); at != SIZE_MAX; at = z_string_find(value, separator, at + separator.length)) count += 1;
+  Z___z_Array_String result = { NULL, 0, 0 };
+  result.length = count;
+  result.capacity = count;
+  result.data = (__typeof__(result.data))calloc(count, sizeof(Z_String));
+  if (result.data == NULL) abort();
+  Z_String *parts = (Z_String *)result.data;
+  size_t start = 0;
+  for (size_t index = 0; index < count; index += 1) {
+    const size_t found = z_string_find(value, separator, start);
+    const size_t end = found == SIZE_MAX ? value.length : found;
+    parts[index] = z_string_copy_bytes(value, start, end);
+    start = end + separator.length;
+  }
+  return result;
+}
+
+`);
+  }
 }
 
 function mutexValueType(
@@ -7534,13 +7621,13 @@ function appendExpression(
   }
   if (
     declaration.expressions[index].kind == LoweredExpressionKind.stringEqual
-    || declaration.expressions[index].kind == LoweredExpressionKind.stringAffix
+    || declaration.expressions[index].kind == LoweredExpressionKind.stringSearch
   ) {
     if (declaration.expressions[index].children.length != 2) {
       throw "native C emission received a malformed String comparison";
     }
-    if (declaration.expressions[index].kind == LoweredExpressionKind.stringAffix) {
-      // `starts_with` or `ends_with`, with the same two operands.
+    if (declaration.expressions[index].kind == LoweredExpressionKind.stringSearch) {
+      // `starts_with`, `split` or another helper, with the same two operands.
       output.append(`z_string_${declaration.expressions[index].value}(`);
     } else {
       if (declaration.expressions[index].value == "!=") output.append("!");
@@ -34919,7 +35006,7 @@ function emitLoweredC(
   output.append("  return memcmp(left.data, right.data, left.length) == 0;\n");
   output.append("}\n\n");
   // Only where used, so a program without them emits the same C as before.
-  if (programUsesStringAffix(program)) {
+  if (programUsesStringSearch(program, "starts_with") || programUsesStringSearch(program, "ends_with")) {
     output.append("static inline __attribute__((unused)) bool z_string_starts_with(Z_String value, Z_String prefix) {\n");
     output.append("  if (prefix.length > value.length) return false;\n");
     output.append("  if (prefix.length == 0) return true;\n");
@@ -35495,6 +35582,7 @@ function emitLoweredC(
     output.append("Tag_failure, .payload = { .failure = status } };\n}\n\n");
   }
   appendSystemStandardRuntime(inout output, program);
+  appendStringSearchRuntime(inout output, program);
   // Custom class constructors execute before ordinary function definitions
   // in the generated translation unit. Make every Z callable visible first
   // so constructor bodies can use the same direct calls as ordinary code.
