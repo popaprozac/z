@@ -10637,6 +10637,286 @@ function typeClosureParameters(inout functions: Array<LoweredFunction>, owner: u
   }
 }
 
+// Drops the overflow check of a counter that can't overflow. `n = n + 1` can't
+// when it runs at most once in each pass of one loop, `n` starts at 0 ahead of
+// that loop, and the passes are counted by a number that fits: `n` never gets
+// ahead of it. The check would keep the C compiler from working on several
+// items at once.
+// shortcut: one place that counts and one loop, follow two of them when a
+// program that needs the speed counts in nested loops.
+function dropCounterChecks(inout functions: Array<LoweredFunction>): void {
+  let index: usize = 0;
+  while (index < functions.length) {
+    const additions = safeCounterAdditions(functions[index]);
+    for (const addition of additions) {
+      functions[index].expressions[addition].kind = LoweredExpressionKind.wrappingAddInteger;
+    }
+    index = index + 1;
+  }
+}
+
+function safeCounterAdditions(in declaration: LoweredFunction): Array<usize> {
+  let additions = Array<usize>();
+  let owners = Array<usize>();
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    const addition = additionToItself(declaration, index);
+    if (addition < declaration.expressions.length && addsOne(declaration, addition)) {
+      if (owners.length == 0) owners = statementOwners(declaration);
+      if (counterStaysBehind(declaration, owners, index, addition)) additions.push(addition);
+    }
+    index = index + 1;
+  }
+  return additions;
+}
+
+// The checked `+` of `name = name + amount`, or the number of expressions.
+function additionToItself(in declaration: LoweredFunction, index: usize): usize {
+  const missing = declaration.expressions.length;
+  if (declaration.statements[index].kind != LoweredStatementKind.assignmentStatement) return missing;
+  const target = match (declaration.statements[index].expression) {
+    some(place) => place;
+    none => missing;
+  };
+  const value = match (declaration.statements[index].secondExpression) {
+    some(given) => given;
+    none => missing;
+  };
+  if (target == missing || value == missing) return missing;
+  if (declaration.expressions[target].kind != LoweredExpressionKind.localValue) return missing;
+  if (declaration.expressions[value].kind != LoweredExpressionKind.checkedAddInteger) return missing;
+  const left = declaration.expressions[value].children[0];
+  if (declaration.expressions[left].kind != LoweredExpressionKind.localValue) return missing;
+  return declaration.expressions[left].value == declaration.expressions[target].value ? value : missing;
+}
+
+function addsOne(in declaration: LoweredFunction, addition: usize): boolean {
+  const amount = declaration.expressions[addition].children[1];
+  const type = view declaration.expressions[addition].value;
+  return (type == "usize" || type == "u64")
+    && declaration.expressions[amount].kind == LoweredExpressionKind.integerValue
+    && declaration.expressions[amount].value == "1";
+}
+
+// What each statement is in: 1 for the function's body, then a number for each
+// statement, then one for each expression with a body. 0 when it is in none, or
+// in two.
+function statementOwners(in declaration: LoweredFunction): Array<usize> {
+  let owners = Array<usize>();
+  let found = Array<boolean>();
+  for (const _ of declaration.statements) {
+    owners.push(0);
+    found.push(false);
+  }
+  ownStatements(declaration.roots, 1, inout owners, inout found);
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    ownStatements(declaration.statements[index].children, index + 2, inout owners, inout found);
+    index = index + 1;
+  }
+  index = 0;
+  while (index < declaration.expressions.length) {
+    const owner = declaration.statements.length + index + 2;
+    ownStatements(declaration.expressions[index].statements, owner, inout owners, inout found);
+    index = index + 1;
+  }
+  return owners;
+}
+
+function ownStatements(
+  in statements: Array<usize>, owner: usize, inout owners: Array<usize>, inout found: Array<boolean>
+): void {
+  for (const statement of statements) {
+    owners[statement] = found[statement] ? 0 : owner;
+    found[statement] = true;
+  }
+}
+
+function isLoopStatement(in statement: LoweredStatement): boolean {
+  return statement.kind == LoweredStatementKind.whileStatement || statement.kind == LoweredStatementKind.forStatement;
+}
+
+// Whether the counter that `statement` adds one to never gets ahead of what
+// counts the passes of the loop around it.
+function counterStaysBehind(
+  in declaration: LoweredFunction, in owners: Array<usize>, statement: usize, addition: usize
+): boolean {
+  const left = declaration.expressions[addition].children[0];
+  const name = view declaration.expressions[left].value;
+  const start = onlyDeclaration(declaration, name);
+  if (start == declaration.statements.length || owners[start] == 0) return false;
+  const startsAt = match (declaration.statements[start].expression) {
+    some(value) => value;
+    none => declaration.expressions.length;
+  };
+  if (startsAt == declaration.expressions.length
+    || declaration.expressions[startsAt].kind != LoweredExpressionKind.integerValue
+    || declaration.expressions[startsAt].value != "0") return false;
+  // The one loop between the counter and where it starts.
+  let loop = declaration.statements.length;
+  let at = statement;
+  while (owners[at] != owners[start]) {
+    // Not in a statement: the body of a closure can run any number of times.
+    if (owners[at] < 2 || owners[at] >= declaration.statements.length + 2) return false;
+    at = owners[at] - 2;
+    if (!isLoopStatement(declaration.statements[at])) continue;
+    if (loop < declaration.statements.length) return false;
+    loop = at;
+  }
+  if (loop == declaration.statements.length) return false;
+  if (!changesOnlyAt(declaration, name, statement)) return false;
+  if (declaration.statements[loop].kind == LoweredStatementKind.forStatement) {
+    // C counts these passes in a `size_t`. The steps of an iterator have no end.
+    return !labelsHave(declaration.statements[loop].labels, "generator")
+      && !labelsHave(declaration.statements[loop].labels, "iterator")
+      && !labelsHave(declaration.statements[loop].labels, "await");
+  }
+  const condition = match (declaration.statements[loop].expression) {
+    some(value) => value;
+    none => declaration.expressions.length;
+  };
+  if (condition == declaration.expressions.length) return false;
+  return conditionCountsPasses(declaration, owners, loop, condition, name, declaration.expressions[addition].value);
+}
+
+function labelsHave(in labels: Array<String>, in wanted: String): boolean {
+  for (const label of labels) {
+    if (label == wanted) return true;
+  }
+  return false;
+}
+
+// The statement that declares the local, when nothing else has its name.
+function onlyDeclaration(in declaration: LoweredFunction, in name: String): usize {
+  const missing = declaration.statements.length;
+  let found = missing;
+  for (const parameter of declaration.parameters) {
+    if (parameter.name == name) return missing;
+  }
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    if (declaration.statements[index].name == name) {
+      if (found < missing || declaration.statements[index].kind != LoweredStatementKind.localStatement) return missing;
+      found = index;
+    }
+    index = index + 1;
+  }
+  return found;
+}
+
+// Whether `i < end` has to hold for a pass to begin, for an unsigned `i` that
+// each pass raises, with a check, and that nothing in the loop lowers.
+function conditionCountsPasses(
+  in declaration: LoweredFunction, in owners: Array<usize>, loop: usize, condition: usize, in counter: String,
+  in type: String
+): boolean {
+  if (declaration.expressions[condition].kind != LoweredExpressionKind.binaryOperation) return false;
+  const left = declaration.expressions[condition].children[0];
+  const right = declaration.expressions[condition].children[1];
+  if (declaration.expressions[condition].value == "&&") {
+    return conditionCountsPasses(declaration, owners, loop, left, counter, type)
+      || conditionCountsPasses(declaration, owners, loop, right, counter, type);
+  }
+  if (declaration.expressions[condition].value != "<"
+    || declaration.expressions[left].kind != LoweredExpressionKind.localValue) return false;
+  const name = view declaration.expressions[left].value;
+  return name != counter && onlyDeclaration(declaration, name) < declaration.statements.length
+    && changesOnlyAt(declaration, name, declaration.statements.length)
+    && passesRaise(declaration, owners, loop, name, type);
+}
+
+function passesRaise(
+  in declaration: LoweredFunction, in owners: Array<usize>, loop: usize, in name: String, in counterType: String
+): boolean {
+  let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
+  collectOneStatement(declaration, loop, inout parts);
+  const body = declaration.statements[loop].children[0];
+  let raises = false;
+  for (const part of parts.statements) {
+    // It could go on to the next pass ahead of the line that raises it.
+    if (declaration.statements[part].kind == LoweredStatementKind.continueStatement) return false;
+    if (!assignsLocal(declaration, part, name)) continue;
+    const addition = additionToItself(declaration, part);
+    if (addition == declaration.expressions.length) return false;
+    // On a 32-bit system a `u64` can count further than a `usize`.
+    const type = view declaration.expressions[addition].value;
+    if (type != "usize" && type != "u32" && type != "u16" && type != "u8"
+      && (type != "u64" || counterType != "u64")) return false;
+    const amount = declaration.expressions[addition].children[1];
+    if (owners[part] == body + 2 && declaration.expressions[amount].kind == LoweredExpressionKind.integerValue
+      && startsAboveZero(declaration.expressions[amount].value)) raises = true;
+  }
+  return raises;
+}
+
+function startsAboveZero(in literal: String): boolean {
+  if (literal.byteLength == 0) return false;
+  const first = literal.byteAt(0);
+  return first > 48 && first <= 57;
+}
+
+function assignsLocal(in declaration: LoweredFunction, index: usize, in name: String): boolean {
+  if (declaration.statements[index].kind != LoweredStatementKind.assignmentStatement) return false;
+  return match (declaration.statements[index].expression) {
+    some(target) => readsLocal(declaration, target, name);
+    none => false;
+  };
+}
+
+function readsLocal(in declaration: LoweredFunction, index: usize, in name: String): boolean {
+  return declaration.expressions[index].kind == LoweredExpressionKind.localValue
+    && declaration.expressions[index].value == name;
+}
+
+// Whether nothing but assignments can change the number in the local, and, for
+// a `statement` of the function, whether that is the only one.
+function changesOnlyAt(in declaration: LoweredFunction, in name: String, statement: usize): boolean {
+  let index: usize = 0;
+  while (index < declaration.statements.length) {
+    if (statement < declaration.statements.length && index != statement
+      && assignsLocal(declaration, index, name)) return false;
+    index = index + 1;
+  }
+  index = 0;
+  while (index < declaration.expressions.length) {
+    // A closure that has the local may change it whenever it runs.
+    if (declaration.expressions[index].kind == LoweredExpressionKind.closureCaptureValue
+      && declaration.expressions[index].value == name) return false;
+    if (declaration.expressions[index].statements.length > 0
+      && (labelsHave(declaration.expressions[index].labels, name)
+        || labelsHave(declaration.expressions[index].placedMutableCaptures, name))) return false;
+    let child: usize = 0;
+    while (child < declaration.expressions[index].children.length) {
+      const operand = declaration.expressions[index].children[child];
+      if (readsLocal(declaration, operand, name) && !copiesNumber(declaration.expressions[index], child)) return false;
+      child = child + 1;
+    }
+    index = index + 1;
+  }
+  return true;
+}
+
+// Whether an expression only reads the number that one operand is. Any other
+// may be lent the local itself.
+function copiesNumber(in expression: LoweredExpression, child: usize): boolean {
+  const kind = expression.kind;
+  if (kind == LoweredExpressionKind.directCall || kind == LoweredExpressionKind.methodCall) {
+    if (child == 0) return false;
+    const label = kind == LoweredExpressionKind.methodCall ? child + 1 : child - 1;
+    return label < expression.labels.length && expression.labels[label] == "value";
+  }
+  if (kind == LoweredExpressionKind.arrayIndex || kind == LoweredExpressionKind.arrayMutableIndex
+    || kind == LoweredExpressionKind.stringByteAt || kind == LoweredExpressionKind.stringCopyBytes
+    || kind == LoweredExpressionKind.arraySlice || kind == LoweredExpressionKind.arrayPush) return child > 0;
+  return kind == LoweredExpressionKind.checkedAddInteger || kind == LoweredExpressionKind.checkedSubtractInteger
+    || kind == LoweredExpressionKind.checkedMultiplyInteger || kind == LoweredExpressionKind.checkedDivideInteger
+    || kind == LoweredExpressionKind.checkedRemainderInteger || kind == LoweredExpressionKind.wrappingAddInteger
+    || kind == LoweredExpressionKind.wrappingSubtractInteger || kind == LoweredExpressionKind.wrappingMultiplyInteger
+    || kind == LoweredExpressionKind.integerConversion || kind == LoweredExpressionKind.binaryOperation
+    || kind == LoweredExpressionKind.conditionalValue || kind == LoweredExpressionKind.templateValue
+    || kind == LoweredExpressionKind.structValue || kind == LoweredExpressionKind.enumValue;
+}
+
 // Keeps the marks of the reads that something can break before they end, and
 // makes the changes that could break one ask first. Runs once every function
 // is lowered, so that a read nothing can break costs nothing.
@@ -50982,6 +51262,7 @@ function lowerModulesIncludingTests(
   const placeTypes = placeTypesOf(structs, enums, fixedArrays, arrays, slices, maps, sets);
   try placeReadMarks(move placeTypes, inout functions);
   placeComQueries(foreignResources, inout functions);
+  dropCounterChecks(inout functions);
   try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
   appendClassBodyCopies(structs, inout functions);
   return LoweredProgram({

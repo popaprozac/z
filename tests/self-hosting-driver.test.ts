@@ -5211,6 +5211,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "true false true false", "true true true false", "false false true true", "true true false false",
     "2 false true true true false", "true false false true true", "true true false", "7 0 true", "chained true", "",
   ].join("\n"));
+  // A counter that can't get ahead of what counts the passes of its loop has no
+  // overflow check. Every other one keeps it.
+  const counterLoops = resolve(projectRoot, "tests/fixtures/native-counter-loops.zs");
+  const counterLoopsRun = spawnSync(driver, ["run", counterLoops], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(counterLoopsRun.status, 0, counterLoopsRun.stderr);
+  assert.equal(counterLoopsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "2 3 8\n3 0\n5 7\n3 35 35\n10 8 8\n4 4 4 4\n");
+  const counterLoopsC = spawnSync(driver, ["emit", counterLoops], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(counterLoopsC.status, 0, counterLoopsC.stderr);
+  const unchecked = [...counterLoopsC.stdout.matchAll(/^static [^\n]* _z_function_0_(\w+)\([^;{]*\) \{\n([\s\S]*?)\n\}\n/gm)]
+    .filter(([, , body]) => body!.includes("z_stage1_wrapping_add_")).map(([, name]) => name);
+  assert.deepEqual(unchecked, ["countItems", "countBytes", "countWords", "countLater"]);
   // The searches and `split` work on bytes, as startsWith does, and an empty
   // separator stops the program: Stage 0 has none of them.
   const stringSearchFixture = resolve(projectRoot, "tests/fixtures/native-string-search");
