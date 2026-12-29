@@ -12,9 +12,7 @@ import {
   Statement,
   StatementArena,
   StatementKind,
-  TypeNameReference,
   TypeParameter,
-  TypeReference,
 } from "./parser.zs";
 import { checkInterrupted } from "./check-interrupt.zs";
 import { ParsedModule } from "./module-symbols.zs";
@@ -263,40 +261,6 @@ function expressionIsStructSpreadCapability(
   return false;
 }
 
-function validateNativeCollectionTypeName(
-  in path: String,
-  in name: String,
-  line: usize,
-  column: usize,
-  length: usize
-): void throws ModuleResolveError {
-  match (genericTypeShape(name)) {
-    some(generic) => {
-      if (
-        generic.base == "Map"
-        && generic.arguments.length == 2
-      ) {
-        if (
-          generic.arguments[1] == "String"
-          || typeUsesGeneric(generic.arguments[1], "Array")
-          || typeUsesGeneric(generic.arguments[1], "Map")
-          || typeUsesGeneric(generic.arguments[1], "Set")
-        ) {
-          throw loweringBoundary(
-            path,
-            "Z1000",
-            `Map value type "${generic.arguments[1]}" is not executable in the native compiler yet; only cleanup-free scalar values are supported`,
-            line,
-            column,
-            length
-          );
-        }
-      }
-    }
-    none => {}
-  }
-}
-
 // The C++ value tier executes copyable values held directly, in fields, and
 // in calls. Move-only values (`std::move` at Z move points) and C++ values
 // inside unions (Option, Result, enum payloads) or containers are later tiers.
@@ -469,37 +433,6 @@ function validateNativeCxxValueTypeName(
   const limit = cxxValueTierLimit(graph, moduleIndex, typeName, false, 0);
   if (limit.byteLength == 0) return;
   throw loweringBoundary(path, "Z1000", limit, line, column, length);
-}
-
-function validateNativeType(
-  in path: String,
-  in type: TypeReference
-): void throws ModuleResolveError {
-  const typeLength = type.name.byteLength;
-  const typeLine = type.line;
-  const typeColumn = type.column;
-  try validateNativeCollectionTypeName(
-    path,
-    type.name,
-    typeLine,
-    typeColumn,
-    typeLength
-  );
-  match (fixedArrayShape(type.name)) {
-    some(shape) => {
-      const elementType = TypeReference({
-        name: shape.elementType.copyBytes(0, shape.elementType.byteLength),
-        references: Array<TypeNameReference>(),
-        offset: type.offset,
-        line: type.line,
-        column: type.column,
-      });
-      try validateNativeType(path, elementType);
-      return;
-    }
-    none => {}
-  }
-
 }
 
 // Whether `index` awaits in its own expression, outside any closure.
@@ -2604,9 +2537,6 @@ function validateNativeExpressionTree(
   let index: usize = 0;
   while (index < tree.nodes.length) {
     const node = view tree.nodes[index];
-    for (const type of node.typeReferences) {
-      try validateNativeType(path, type);
-    }
     try validateNativeObjCCall(path, modules[moduleIndex].program, tree, index);
     if (node.kind == ExpressionKind.arrayExpression && moduleUsesCxxValues(graph, moduleIndex)) {
       const literalType = resolvedExpressionType(graph, moduleIndex, tree, index);
@@ -3734,10 +3664,6 @@ function validateNativeBody(
   let statementIndex: usize = 0;
   while (statementIndex < body.nodes.length) {
     const statement = view body.nodes[statementIndex];
-    match (in statement.typeAnnotation) {
-      some(type) => try validateNativeType(path, type);
-      none => {}
-    }
     if (moduleIndex < graph.modules.length) {
       match (in statement.expression) {
         some(syntax) => match (in syntax.tree) {
@@ -5138,14 +5064,6 @@ function validateNativeFunction(
       5
     );
   }
-  for (const parameter of declaration.parameters) {
-    try validateNativeType(path, parameter.type);
-  }
-  try validateNativeType(path, declaration.returnType);
-  match (in declaration.errorType) {
-    some(error) => try validateNativeType(path, error);
-    none => {}
-  }
   const asynchronous = declaration.asynchronous;
   const allowNonTailPlacedAsyncCall =
     functionUsesFirstTierPlacedAsyncLinearAwait(
@@ -5265,7 +5183,6 @@ function validateNativeAggregate(
     );
   }
   for (const field of aggregate.fields) {
-    try validateNativeType(path, field.type);
     try validateNativeBody(
       path,
       moduleIndex,
@@ -5343,13 +5260,6 @@ export function validateNativeLowerability(
       const bindingLength = binding.name.byteLength;
       const bindingLine = binding.line;
       const bindingColumn = binding.column;
-      try validateNativeCollectionTypeName(
-        module.path,
-        binding.typeName,
-        bindingLine,
-        bindingColumn,
-        bindingLength
-      );
       if (cxxValues) try validateNativeCxxValueTypeName(
         module.path, graph, graphModuleIndex, binding.typeName,
         bindingLine, bindingColumn, bindingLength
@@ -5359,13 +5269,6 @@ export function validateNativeLowerability(
       .semanticEvidence.expressionResolutions) {
       const expressionLine = expression.line;
       const expressionColumn = expression.column;
-      try validateNativeCollectionTypeName(
-        module.path,
-        expression.typeName,
-        expressionLine,
-        expressionColumn,
-        1
-      );
       if (cxxValues) try validateNativeCxxValueTypeName(
         module.path, graph, graphModuleIndex, expression.typeName,
         expressionLine, expressionColumn, 1
@@ -5381,13 +5284,6 @@ export function validateNativeLowerability(
       );
     }
     for (const declaration of module.program.constants) {
-      match (in declaration.typeAnnotation) {
-        some(type) => try validateNativeType(
-          module.path,
-          type
-        );
-        none => {}
-      }
       try validateNativeExpression(
         module.path,
         graphModuleIndex,
@@ -5398,33 +5294,6 @@ export function validateNativeLowerability(
         false,
         Array<String>()
       );
-    }
-    for (const declaration of module.program.enums) {
-      for (const variant of declaration.variants) {
-        match (in variant.payload) {
-          some(payload) => try validateNativeType(
-            module.path,
-            payload
-          );
-          none => {}
-        }
-      }
-    }
-    // A trait's vtable names its requirements' signature types, implemented
-    // or not, so they meet the same type boundary as fields and payloads.
-    for (const declaration of module.program.traits) {
-      if (declaration.typeParameters.length > 0) continue;
-      for (const method of declaration.methods) {
-        if (method.staticMethod || method.typeParameters.length > 0) continue;
-        for (const parameter of method.parameters) {
-          try validateNativeType(module.path, parameter.type);
-        }
-        try validateNativeType(module.path, method.returnType);
-        match (in method.errorType) {
-          some(errorType) => try validateNativeType(module.path, errorType);
-          none => {}
-        }
-      }
     }
     for (const declaration of module.program.functions) {
       try validateNormalizedNativeFunction(module.path, graphModuleIndex, modules, graph, module.program,

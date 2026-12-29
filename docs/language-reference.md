@@ -1835,6 +1835,8 @@ two statements in the other order:
   it, or until it returns when the compiler doesn't know that function
 - an awaited call and a task read what they are lent until they are done or
   cancelled
+- a map's `update` needs the map to keep its entries where they are until its
+  closure returns
 
 A generator keeps a read while it waits in `yield`: the code that asks for the
 next value must not change what the generator uses after the wait. An item whose
@@ -3729,7 +3731,8 @@ const handlers: readonly Map<String, Handler> = routes.freeze();
 corresponding type-position `readonly` value. The buffer or hash buckets are
 transferred unchanged: there is no element copy, allocation, or retain pass at
 the freeze boundary. Read operations and iteration remain available; `push`,
-`pop`, `set`, `add`, `remove`, `delete`, `clear`, and a second `freeze` are absent.
+`pop`, `set`, `update`, `add`, `remove`, `delete`, `clear`, and a second `freeze`
+are absent.
 There is no implicit thaw. Construct mutable storage, finish initialization,
 then freeze at the publication boundary.
 
@@ -3771,6 +3774,31 @@ Z classes and Objective-C objects instead preserve their shared reference
 identity. `set` retains the identity while the caller remains free to use its
 own reference, and `get` returns `Option<V>` with an independently retained
 reference. `remove` transfers the map's retained reference into `Option<V>`.
+
+`update` changes an entry in one lookup (native compiler only). It takes the
+key, a value to start from when the key isn't there, and an inline closure that
+is lent the value:
+
+```z
+counts.update(word, 0, (inout n): void => { n = n + 1; });
+
+groups.update(kind, Array<String>(), (inout lines): void => { lines.push(copy line); });
+
+const id = ids.update(name, ids.length, (in id): usize => id);
+```
+
+As with `Mutex.withLock`, the closure runs once, before `update` returns, and
+the value it is lent cannot leave it. `update` returns what the closure returns,
+and `try` inside a closure that `throws` works as it does there.
+
+- `update` borrows the key. It copies the key only when it adds an entry, so a
+  key that is already there costs no allocation.
+- The starting value is made on every call, also when the key is there.
+- A closure that throws on a new key adds nothing. What it changed in an entry
+  that was already there stays changed.
+- The closure cannot use the map it is updating. The compiler refuses the map's
+  name there. If something that the closure calls changes the same map through
+  another name, the program stops and names both lines.
 
 Move-only native C++ values use the value contract again: `set` transfers the
 owner, `get` returns `Option<view V>`, `remove` move-constructs an owned

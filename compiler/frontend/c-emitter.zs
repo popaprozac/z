@@ -4,7 +4,7 @@ import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
 import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   heldItemCleanup, heldPlaceCleanup, heldPlaceName, heldPlaceType, heldStepCleanup, loopStepsStoredIterator, callWaits,
-  readMarkCleanup, ReadMark,
+  readMarkCleanup, ReadMark, lendsValueToClosure, lentValueOperands, updatedMapMark,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
@@ -658,12 +658,13 @@ function lendsConstClassReceiver(in declaration: LoweredFunction, value: usize):
   }
 }
 
-function appendMutexWithLockHelperName(
+function appendLentValueHelperName(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   expressionIndex: usize
 ): void {
-  output.append("z_stage1_mutex_with_lock_");
+  const updates = declaration.expressions[expressionIndex].kind == LoweredExpressionKind.mapUpdate;
+  output.append(updates ? "z_stage1_map_update_" : "z_stage1_mutex_with_lock_");
   appendCSymbolName(inout output, declaration.name);
   output.append("_");
   output.append(`${expressionIndex}`);
@@ -4806,7 +4807,7 @@ function appendModuleConstants(
     output.append(" ");
     appendCSymbolName(inout output, declaration.name);
     output.append(" = ");
-    const literalType = try loweredIntrinsicIdentity(declaration.type);
+    const literalType = loweredTypeIdentity(declaration.type);
     appendNumericLiteral(inout output, declaration.value, literalType);
     output.append(";\n");
   }
@@ -8853,25 +8854,35 @@ function appendExpressionItself(
     output.append(")");
     return;
   }
-  if (
-    declaration.expressions[index].kind
-      == LoweredExpressionKind.mutexWithLock
-  ) {
-    if (declaration.expressions[index].children.length == 0) {
-      throw "native C emission received malformed Mutex.withLock";
+  if (lendsValueToClosure(declaration.expressions[index].kind)) {
+    const operands = lentValueOperands(declaration.expressions[index].kind);
+    if (declaration.expressions[index].children.length < operands) {
+      throw "native C emission received a malformed call that lends a value";
     }
-    appendMutexWithLockHelperName(inout output, declaration, index);
-    output.append("(");
+    appendLentValueHelperName(inout output, declaration, index);
+    output.append(operands == 1 ? "(" : "(&(");
     const receiver = declaration.expressions[index].children[0];
     try appendExpression(
       inout output,
       declaration,
       receiver
     );
+    if (operands > 1) output.append(")");
+    let operand: usize = 1;
+    while (operand < operands) {
+      output.append(", ");
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[operand]);
+      operand = operand + 1;
+    }
+    if (marksUpdatedMap(declaration, index)) {
+      output.append(`, &${updatedMapMark(index)}, `);
+      const line = readSourceLine(declaration, index);
+      appendCStringLiteral(inout output, line);
+    }
     const blockBody = declaration.expressions[index].labels.length >= 4
       && declaration.expressions[index].labels[3] == "lowered-block";
-    let captureChild: usize = 2;
-    if (blockBody) captureChild = 1;
+    let captureChild = operands + 1;
+    if (blockBody) captureChild = operands;
     const ownedCaptures = declaration.expressions[index].labels.length >= 7
       && declaration.expressions[index].labels[6] == "move";
     while (
@@ -9314,14 +9325,16 @@ function appendBorrowedEnvironmentStorage(
   output.append(`_environment _z_stage1_environment_${index} = {};\n`);
 }
 
-// Which child is the arrow body of a worker or a `withLock`. It is written as a
+// Which child is the arrow body of a worker, a `withLock` or an `update`. It is written as a
 // C function of its own, which makes and destroys what the body needs.
 // `children.length` for any other expression.
 function separateBodyChild(in expression: LoweredExpression): usize {
   if (expression.kind == LoweredExpressionKind.threadSpawn && expression.labels.length > 0
     && expression.labels[0] == "expression") return 0;
-  if (expression.kind == LoweredExpressionKind.mutexWithLock && expression.labels.length > 3
-    && (expression.labels[3] == "expression" || expression.labels[3] == "expression-void-success")) return 1;
+  if (lendsValueToClosure(expression.kind) && expression.labels.length > 3
+    && (expression.labels[3] == "expression" || expression.labels[3] == "expression-void-success")) {
+    return lentValueOperands(expression.kind);
+  }
   return expression.children.length;
 }
 
@@ -28393,7 +28406,69 @@ function appendOwnerThreadSpawnHelpers(
     }
 }
 
-function appendMutexWithLockHelpers(
+// Whether something can change the map of an `update` while its closure runs.
+function marksUpdatedMap(in declaration: LoweredFunction, index: usize): boolean {
+  const mark = updatedMapMark(index);
+  return declaration.expressions[index].kind == LoweredExpressionKind.mapUpdate
+    && labelsContain(declaration.expressions[index].lentReads, mark);
+}
+
+function loweredMapIndex(in program: LoweredProgram, in name: String): usize throws String {
+  let index: usize = 0;
+  while (index < program.maps.length) {
+    if (program.maps[index].name == name) return index;
+    index = index + 1;
+  }
+  throw `native C emission lost Map type ${name}`;
+}
+
+// Finds the entry of an `update`. A key that isn't there yet is copied before
+// the closure runs, which can change what the key was read from, and the
+// closure changes the starting value: a closure that throws adds nothing.
+function appendMapUpdateStart(
+  inout output: TextBuffer, in program: LoweredProgram, map: usize, marks: boolean
+): void throws String {
+  const declaration = view program.maps[map];
+  const valueType = try cType(declaration.valueType);
+  output.append(`  ${valueType}${parameterSlotPointer(declaration.valueType)}entry = Z_${declaration.name}_at(map, key);\n`);
+  output.append("  const bool _z_added = entry == NULL;\n");
+  if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
+    output.append(`  ${try cType(declaration.keyType)} _z_kept = _z_added ? `);
+    try appendCopiedValue(inout output, program, declaration.keyType, "key");
+    output.append(" : key;\n");
+  }
+  output.append("  if (_z_added) entry = &_z_start;\n");
+  if (!marks) return;
+  output.append("  z_read_begin(read, map, sizeof(*map), at, \"update\", false, true);\n");
+  output.append("  z_read_item(read, entry, sizeof(*entry));\n");
+}
+
+function appendMapUpdateEnd(
+  inout output: TextBuffer, in program: LoweredProgram, map: usize, in resultType: LoweredType, throwsError: boolean
+): void throws String {
+  const declaration = view program.maps[map];
+  const ownsKey = loweredTypeNeedsDeinit(program, declaration.keyType);
+  const ownsValue = loweredTypeNeedsDeinit(program, declaration.valueType);
+  output.append("  if (_z_added");
+  if (throwsError) output.append(` && result.tag != Z_${resultType.name}Tag_failure`);
+  output.append(`) Z_${declaration.name}_set(map, ${ownsKey ? "_z_kept" : "key"}, `);
+  output.append(declaration.cxxValues ? "std::move_if_noexcept(_z_start)" : "_z_start");
+  output.append(");\n");
+  if (!ownsValue && !(ownsKey && throwsError)) return;
+  output.append("  else {\n");
+  if (ownsKey && throwsError) {
+    const key = LoweredCleanup({ name: "_z_kept", type: copy declaration.keyType, guard: "_z_added" });
+    appendCleanup(inout output, in key, 2);
+  }
+  if (ownsValue) {
+    const start = LoweredCleanup({ name: "_z_start", type: copy declaration.valueType, guard: "" });
+    appendCleanup(inout output, in start, 2);
+  }
+  output.append("  }\n");
+}
+
+// The C function of each `withLock` and `update`, which runs the closure.
+function appendLentValueHelpers(
   inout output: TextBuffer,
   in program: LoweredProgram,
   prototypes: boolean
@@ -28402,37 +28477,49 @@ function appendMutexWithLockHelpers(
     let expressionIndex: usize = 0;
     while (expressionIndex < declaration.expressions.length) {
       const expression = view declaration.expressions[expressionIndex];
-      if (expression.kind != LoweredExpressionKind.mutexWithLock) {
+      if (!lendsValueToClosure(expression.kind)) {
         expressionIndex = expressionIndex + 1;
         continue;
       }
+      const updates = expression.kind == LoweredExpressionKind.mapUpdate;
+      const bodyChild = lentValueOperands(expression.kind);
       if (
-        expression.children.length == 0
+        expression.children.length < bodyChild
         || expression.labels.length < 7
         || (expression.labels.length - 7) % 2 != 0
-      ) throw "native C emission received malformed Mutex.withLock evidence";
+      ) throw "native C emission received malformed evidence for a call that lends a value";
+      let map = program.maps.length;
+      if (updates) map = try loweredMapIndex(program, expression.value);
+      const marks = marksUpdatedMap(declaration, expressionIndex);
       const resultType = try loweredTypeForIdentity(
         program,
         expression.labels[2]
       );
       const nativeResultType = try cType(resultType);
-      const valueType = try mutexValueType(program, expression.value);
-      const nativeValueType = try cType(valueType);
+      let nativeValueType = "";
+      if (updates) nativeValueType = try cType(program.maps[map].valueType);
+      else {
+        const valueType = try mutexValueType(program, expression.value);
+        nativeValueType = try cType(valueType);
+      }
+      const readOnly = expression.labels[1] == "in";
+      let lentPointer = `${readOnly ? "const " : ""}${nativeValueType} *`;
+      if (updates && program.maps[map].valueType.kind == LoweredTypeKind.foreignObjCType) {
+        lentPointer = `${nativeValueType}${readOnly ? " const" : ""} __strong *`;
+      }
       const blockBody = expression.labels[3] == "lowered-block";
       const ownedCaptures = expression.labels[6] == "move";
       if (blockBody && !prototypes) {
         output.append("static __attribute__((unused)) ");
         output.append(nativeResultType);
         output.append(" ");
-        appendMutexWithLockHelperName(
+        appendLentValueHelperName(
           inout output,
           declaration,
           expressionIndex
         );
         output.append("_body(");
-        if (expression.labels[1] == "in") output.append("const ");
-        output.append(nativeValueType);
-        output.append(" *");
+        output.append(lentPointer);
         appendCBindingName(inout output, expression.labels[0]);
         let captureLabel: usize = 7;
         while (captureLabel + 1 < expression.labels.length) {
@@ -28477,14 +28564,16 @@ function appendMutexWithLockHelpers(
       output.append("static __attribute__((unused)) ");
       output.append(nativeResultType);
       output.append(" ");
-      appendMutexWithLockHelperName(
+      appendLentValueHelperName(
         inout output,
         declaration,
         expressionIndex
       );
-      output.append("(Z_");
-      output.append(expression.value);
-      output.append(" mutex");
+      if (updates) {
+        const keyType = try cType(program.maps[map].keyType);
+        output.append(`(Z_${expression.value} *map, ${keyType} key, ${nativeValueType} _z_start`);
+        if (marks) output.append(", z_read_mark *read, const char *at");
+      } else output.append(`(Z_${expression.value} mutex`);
       let captureLabel: usize = 7;
       while (captureLabel + 1 < expression.labels.length) {
         const captureType = try loweredTypeForIdentity(
@@ -28527,24 +28616,25 @@ function appendMutexWithLockHelpers(
           captureLabel = captureLabel + 2;
         }
       }
-      output.append("  if (mutex.storage == NULL) abort();\n");
-      output.append("#if defined(_WIN32)\n  AcquireSRWLockExclusive(&mutex.storage->native);\n#else\n");
-      output.append("  if (pthread_mutex_lock(&mutex.storage->native) != 0) abort();\n#endif\n");
+      if (updates) try appendMapUpdateStart(inout output, program, map, marks);
+      else {
+        output.append("  if (mutex.storage == NULL) abort();\n");
+        output.append("#if defined(_WIN32)\n  AcquireSRWLockExclusive(&mutex.storage->native);\n#else\n");
+        output.append("  if (pthread_mutex_lock(&mutex.storage->native) != 0) abort();\n#endif\n");
+      }
       if (!blockBody) {
         output.append("  ");
-        if (expression.labels[1] == "in") output.append("const ");
-        output.append(nativeValueType);
-        output.append(" *");
+        output.append(lentPointer);
         appendCBindingName(inout output, expression.labels[0]);
-        output.append(" = &mutex.storage->value;\n");
+        output.append(updates ? " = entry;\n" : " = &mutex.storage->value;\n");
         output.append("  (void)");
         appendCBindingName(inout output, expression.labels[0]);
         output.append(";\n");
       }
-      if (!blockBody) try appendBorrowedTemporaryInitializers(inout output, declaration, expression.children[1], 1);
+      if (!blockBody) try appendBorrowedTemporaryInitializers(inout output, declaration, expression.children[bodyChild], 1);
       if (expression.labels[3] == "expression-void-success") {
         output.append("  ");
-        try appendExpression(inout output, declaration, expression.children[1]);
+        try appendExpression(inout output, declaration, expression.children[bodyChild]);
         output.append(";\n");
       }
       if (resultType.kind != LoweredTypeKind.voidType) {
@@ -28553,12 +28643,12 @@ function appendMutexWithLockHelpers(
         output.append(" result = ");
       } else output.append("  ");
       if (blockBody) {
-        appendMutexWithLockHelperName(
+        appendLentValueHelperName(
           inout output,
           declaration,
           expressionIndex
         );
-        output.append("_body(&mutex.storage->value");
+        output.append(updates ? "_body(entry" : "_body(&mutex.storage->value");
         captureLabel = 7;
         while (captureLabel + 1 < expression.labels.length) {
           output.append(", ");
@@ -28584,11 +28674,12 @@ function appendMutexWithLockHelpers(
         try appendExpression(
           inout output,
           declaration,
-          expression.children[1]
+          expression.children[bodyChild]
         );
       }
       output.append(";\n");
-      if (!blockBody) appendBorrowedTemporaryCleanups(inout output, declaration, expression.children[1], 1);
+      if (!blockBody) appendBorrowedTemporaryCleanups(inout output, declaration, expression.children[bodyChild], 1);
+      if (marks) output.append("  z_read_end(read);\n");
       if (ownedCaptures) {
         let remaining = expression.labels.length;
         while (remaining > 7) {
@@ -28605,8 +28696,13 @@ function appendMutexWithLockHelpers(
           }
         }
       }
-      output.append("#if defined(_WIN32)\n  ReleaseSRWLockExclusive(&mutex.storage->native);\n#else\n");
-      output.append("  if (pthread_mutex_unlock(&mutex.storage->native) != 0) abort();\n#endif\n");
+      if (updates) {
+        const throwsError = expression.labels[5].byteLength > 0;
+        try appendMapUpdateEnd(inout output, program, map, resultType, throwsError);
+      } else {
+        output.append("#if defined(_WIN32)\n  ReleaseSRWLockExclusive(&mutex.storage->native);\n#else\n");
+        output.append("  if (pthread_mutex_unlock(&mutex.storage->native) != 0) abort();\n#endif\n");
+      }
       if (resultType.kind != LoweredTypeKind.voidType) {
         output.append("  return result;\n");
       }
@@ -29712,6 +29808,11 @@ function programCopyHelperTypes(
   let types = Array<LoweredType>();
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
+      // An update copies the key that it adds.
+      if (expression.kind == LoweredExpressionKind.mapUpdate) {
+        const map = try loweredMapIndex(program, expression.value);
+        try collectCopyHelperType(program, program.maps[map].keyType, inout types);
+      }
       if (
         expression.kind != LoweredExpressionKind.copyValue
         || expression.value.byteLength == 0
@@ -31565,40 +31666,16 @@ function appendTypeDefinitions(
   try appendTraitVtableTypes(inout output, program);
 }
 
-function loweredIntrinsicIdentity(in type: LoweredType): String throws String {
-  if (type.kind == LoweredTypeKind.booleanType) return "boolean";
-  if (type.kind == LoweredTypeKind.i8Type) return "i8";
-  if (type.kind == LoweredTypeKind.i16Type) return "i16";
-  if (type.kind == LoweredTypeKind.i32Type) return "i32";
-  if (type.kind == LoweredTypeKind.i64Type) return "i64";
-  if (type.kind == LoweredTypeKind.u8Type) return "u8";
-  if (type.kind == LoweredTypeKind.u16Type) return "u16";
-  if (type.kind == LoweredTypeKind.u32Type) return "u32";
-  if (type.kind == LoweredTypeKind.u64Type) return "u64";
-  if (type.kind == LoweredTypeKind.isizeType) return "isize";
-  if (type.kind == LoweredTypeKind.usizeType) return "usize";
-  if (type.kind == LoweredTypeKind.f32Type) return "f32";
-  if (type.kind == LoweredTypeKind.f64Type) return "f64";
-  if (type.kind == LoweredTypeKind.stringType) return "String";
-  if (type.kind == LoweredTypeKind.functionType) {
-    return type.name.copyBytes(0, type.name.byteLength);
-  }
-  if (
-    type.kind == LoweredTypeKind.structType
-    || type.kind == LoweredTypeKind.classType
-    || type.kind == LoweredTypeKind.enumType
-    || type.kind == LoweredTypeKind.traitType
-  ) return type.name.copyBytes(0, type.name.byteLength);
-  // A foreign record or C++ value: lowering's escaped identity, so the names
-  // of its Option types agree with lowering.
-  if (type.kind == LoweredTypeKind.foreignStructType) return loweredTypeIdentity(type);
-  throw "native C emission cannot form an intrinsic identity for this type";
-}
-
 function appendMapRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
 ): void throws String {
+  let updated = Array<String>();
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind == LoweredExpressionKind.mapUpdate) updated.push(copy expression.value);
+    }
+  }
   for (const declaration of program.maps) {
     // Storage that holds an Objective-C object in a struct starts zeroed and
     // a vacated entry is cleared, as in an Array of such structs.
@@ -31607,12 +31684,13 @@ function appendMapRuntime(
         || typeContainsObjectiveCStrongSlot(program, declaration.valueType));
     const keyType = try cType(declaration.keyType);
     const valueType = try cType(declaration.valueType);
-    const valueIdentity = try loweredIntrinsicIdentity(declaration.valueType);
+    const valueIdentity = loweredTypeIdentity(declaration.valueType);
     const optionName = `__z_NicheViewOption_${valueIdentity}`;
     const ownedOptionName = `__z_Option_${valueIdentity}`;
     const ownedIdentityGet = declaration.valueType.kind
       == LoweredTypeKind.functionType
-      || declaration.valueType.kind == LoweredTypeKind.classType;
+      || declaration.valueType.kind == LoweredTypeKind.classType
+      || declaration.valueType.kind == LoweredTypeKind.foreignObjCType;
     let supportsRemove = false;
     let hasViewOption = false;
     for (const enumeration of program.enums) {
@@ -31759,9 +31837,9 @@ function appendMapRuntime(
       output.append(ownedOptionName);
       output.append("){ .tag = Z_");
       output.append(ownedOptionName);
-      output.append("Tag_some, .payload = { .some = Z_");
-      output.append(declaration.valueType.name);
-      output.append("_retain(self->entries[(uint32_t)stored - 1].value_) } }");
+      const retain = declaration.valueType.kind == LoweredTypeKind.foreignObjCType
+        ? "z_stage1_objc_owned" : `Z_${declaration.valueType.name}_retain`;
+      output.append(`Tag_some, .payload = { .some = ${retain}(self->entries[(uint32_t)stored - 1].value_) } }`);
     } else output.append("&(self->entries[(uint32_t)stored - 1].value_)");
     output.append(";\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
@@ -31772,6 +31850,18 @@ function appendMapRuntime(
       output.append(ownedOptionName);
       output.append("Tag_none };\n}\n\n");
     } else output.append("  }\n  return NULL;\n}\n\n");
+    if (labelsContain(updated, declaration.name)) {
+      output.append(`static inline __attribute__((unused)) ${valueType}${parameterSlotPointer(declaration.valueType)}Z_${declaration.name}_at(const Z_${declaration.name} *self, ${keyType} key) {\n`);
+      output.append("  if (self->bucketCount == 0) return NULL;\n");
+      output.append(`  const uint32_t hash = Z_${declaration.name}_hash(key);\n`);
+      output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
+      output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
+      output.append("    const uint64_t stored = self->buckets[slot];\n");
+      output.append("    if (stored == 0) return NULL;\n");
+      output.append(`    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_${declaration.name}_equal(self->entries[(uint32_t)stored - 1].key_, key)) `);
+      output.append("return &self->entries[(uint32_t)stored - 1].value_;\n");
+      output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n  }\n  return NULL;\n}\n\n");
+    }
     output.append("static __attribute__((unused)) void Z_");
     output.append(declaration.name);
     output.append("_set(Z_");
@@ -31934,7 +32024,8 @@ function appendMapRuntime(
         output.append(ownedOptionName);
         output.append("){ .tag = Z_");
         output.append(ownedOptionName);
-        output.append("Tag_some, .payload = { .some = value } };\n");
+        const owned = declaration.valueType.kind == LoweredTypeKind.foreignObjCType ? "z_stage1_objc_owned(value)" : "value";
+        output.append(`Tag_some, .payload = { .some = ${owned} } };\n`);
       }
       output.append("    }\n");
       output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
@@ -32109,7 +32200,7 @@ function appendSetRuntime(
   for (const declaration of program.sets) {
     const strongSlots = typeContainsObjectiveCStrongSlot(program, declaration.elementType);
     const elementType = try cType(declaration.elementType);
-    const elementIdentity = try loweredIntrinsicIdentity(
+    const elementIdentity = loweredTypeIdentity(
       declaration.elementType
     );
     const optionName = `__z_Option_${elementIdentity}`;
@@ -36288,7 +36379,7 @@ function emitLoweredC(
   try appendCallableValuePrototypes(inout output, program);
   // So may their workers: a class's deinit and constructor spawn them too.
   try appendThreadSpawnPrototypes(inout output, program);
-  try appendMutexWithLockHelpers(inout output, program, true);
+  try appendLentValueHelpers(inout output, program, true);
   try appendObjCBlockArgumentHelpers(inout output, program, true);
   try appendObjCAutoreleasePoolPrototypes(inout output, program);
   try appendChannelRuntime(inout output, program, true);
@@ -36802,7 +36893,7 @@ function emitLoweredC(
   try appendThreadMainCallHelpers(inout output, program);
   try appendThreadSpawnHelpers(inout output, program);
   try appendObjCAutoreleasePoolHelpers(inout output, program);
-  try appendMutexWithLockHelpers(inout output, program, false);
+  try appendLentValueHelpers(inout output, program, false);
   for (const declaration of program.fixedArrays) {
     if (!loweredTypeNeedsDeinit(program, declaration.elementType)) continue;
     output.append("static __attribute__((unused)) void Z_");

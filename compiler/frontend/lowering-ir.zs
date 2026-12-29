@@ -456,6 +456,7 @@ export enum LoweredExpressionKind {
   mutexValue,
   channelOperation,
   mutexWithLock,
+  mapUpdate,
   objectiveCAutoreleasePool,
   arenaNew,
   arenaCreate,
@@ -9858,8 +9859,8 @@ function operandChange(kind: LoweredExpressionKind): String {
     || kind == LoweredExpressionKind.setAdd) return "grows";
   if (kind == LoweredExpressionKind.arrayClear || kind == LoweredExpressionKind.arrayPop
     || kind == LoweredExpressionKind.arrayCopyWithin || kind == LoweredExpressionKind.uncheckedStore
-    || kind == LoweredExpressionKind.mapSet || kind == LoweredExpressionKind.mapRemove
-    || kind == LoweredExpressionKind.mapDelete || kind == LoweredExpressionKind.mapClear
+    || kind == LoweredExpressionKind.mapSet || kind == LoweredExpressionKind.mapUpdate
+    || kind == LoweredExpressionKind.mapRemove || kind == LoweredExpressionKind.mapDelete || kind == LoweredExpressionKind.mapClear
     || kind == LoweredExpressionKind.setRemove || kind == LoweredExpressionKind.setDelete
     || kind == LoweredExpressionKind.setClear || kind == LoweredExpressionKind.memoryReplace
     || kind == LoweredExpressionKind.moveValue || kind == LoweredExpressionKind.classOutputSlot) return "replaces";
@@ -9900,10 +9901,11 @@ function addOperandChange(
   addPlaceChange(place, change == "grows" || setOnlyAdds(types, declaration, index), inout changes);
 }
 
-// Whether setting a key frees nothing that a loop reads: a map keeps the key it
+// Whether setting or updating a key frees nothing that a loop reads: a map keeps the key it
 // has, and a value such as a number needs no release.
 function setOnlyAdds(in types: PlaceTypes, in declaration: LoweredFunction, index: usize): boolean {
-  if (declaration.expressions[index].kind != LoweredExpressionKind.mapSet) return false;
+  if (declaration.expressions[index].kind != LoweredExpressionKind.mapSet
+    && declaration.expressions[index].kind != LoweredExpressionKind.mapUpdate) return false;
   const map = placeType(types, declaration, declaration.expressions[index].children[0]);
   const position = knownType(types, map.name);
   if (position == types.known.length || types.known[position].types.length != 2) return false;
@@ -10618,12 +10620,16 @@ function typeClosureParameters(inout functions: Array<LoweredFunction>, owner: u
     index = index + 1;
     const count = functions[owner].expressions[closure].closureParameterTypes.length;
     if (count == 0) continue;
+    const updates = functions[owner].expressions[closure].kind == LoweredExpressionKind.mapUpdate;
     let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
-    collectExpressionParts(functions[owner], closure, inout parts);
+    if (updates) collectUpdateBody(functions[owner], closure, inout parts);
+    else collectExpressionParts(functions[owner], closure, inout parts);
     let parameter: usize = 0;
     while (parameter < count) {
-      const mode = copy functions[owner].expressions[closure].closureParameterModes[parameter];
-      const name = copy functions[owner].expressions[closure].labels[3 + parameter];
+      const mode = updates ? copy functions[owner].expressions[closure].labels[1]
+        : copy functions[owner].expressions[closure].closureParameterModes[parameter];
+      const name = updates ? copy functions[owner].expressions[closure].labels[0]
+        : copy functions[owner].expressions[closure].labels[3 + parameter];
       let type = copy functions[owner].expressions[closure].closureParameterTypes[parameter];
       if (mode != "inout" && mode != "out") type = unknownType();
       for (const read of parts.expressions) {
@@ -11951,15 +11957,54 @@ function addLaterChanges(
 ): void {
   let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
   collectExpressionParts(functions[index], operand, inout parts);
+  addPartChanges(facts, functions, index, parts, functions[index].expressions.length, inout later);
+}
+
+// The closure that `update` runs.
+function collectUpdateBody(in declaration: LoweredFunction, call: usize, inout parts: BodyParts): void {
+  const body = inPlaceBodyOperand(declaration.expressions[call]);
+  if (body < declaration.expressions[call].children.length) {
+    collectExpressionParts(declaration, declaration.expressions[call].children[body], inout parts);
+  }
+  collectStatementParts(declaration, declaration.expressions[call].statements, inout parts);
+}
+
+// Whether a place lies in the value that the `update` at `call` lends its
+// closure. A change of it leaves the map's entries where they are.
+function liesInUpdatedValue(in declaration: LoweredFunction, call: usize, place: usize): boolean {
+  if (call == declaration.expressions.length || place == declaration.expressions.length) return false;
+  let node = place;
+  while (declaration.expressions[node].children.length > 0) {
+    // The value's reference to another object leads out of it.
+    if (declaration.expressions[node].fieldClass.byteLength > 0) return false;
+    node = declaration.expressions[node].children[0];
+  }
+  return declaration.expressions[node].kind == LoweredExpressionKind.parameterValue
+    && expressionHasLabel(declaration.expressions[node], "closure-parameter")
+    && declaration.expressions[node].value == declaration.expressions[call].labels[0];
+}
+
+// Adds what the parts of an expression change, but for what the `update` at
+// `call` lends them.
+function addPartChanges(
+  in facts: ReadFacts, in functions: Array<LoweredFunction>, index: usize, in parts: BodyParts, call: usize,
+  inout later: LaterChanges
+): void {
   for (const part of parts.statements) {
-    addStatementChange(facts.types, functions[index], part, inout later.changes);
+    if (functions[index].statements[part].kind != LoweredStatementKind.assignmentStatement
+      || !liesInUpdatedValue(functions[index], call, readOf(functions[index], part))) {
+      addStatementChange(facts.types, functions[index], part, inout later.changes);
+    }
     if (loopRunsSteps(functions[index].statements[part])) later.runsUnknown = true;
   }
   for (const part of parts.expressions) {
     const kind = functions[index].expressions[part].kind;
     const change = operandChange(kind);
     if (change.byteLength > 0) later.runs = true;
-    addOperandChange(facts.types, functions[index], part, inout later.changes);
+    if (functions[index].expressions[part].children.length == 0
+      || !liesInUpdatedValue(functions[index], call, functions[index].expressions[part].children[0])) {
+      addOperandChange(facts.types, functions[index], part, inout later.changes);
+    }
     if (!expressionRunsCode(kind)) continue;
     later.runs = true;
     if (addCalledChanges(facts.types, functions, facts.named, facts.all, index, part, inout later.changes)) {
@@ -12003,7 +12048,9 @@ function markOperands(
 ): void throws String {
   const kind = functions[index].expressions[call].kind;
   const operands = callOperands(functions[index].expressions, call);
-  const count = functions[index].expressions[operands].children.length;
+  const updates = kind == LoweredExpressionKind.mapUpdate;
+  // What an update's closure captures is lent like any other capture.
+  const count = updates ? lentValueOperands(kind) : functions[index].expressions[operands].children.length;
   if (count == 0 || choosesOperands(kind)) return;
   const name = calledFunctionName(functions[index].expressions, call);
   // The standard library's functions change no object.
@@ -12026,6 +12073,13 @@ function markOperands(
   let operand = count;
   while (operand > first) {
     operand = operand - 1;
+    // The key and the starting value are read before the closure runs.
+    if (updates && operand == 0) {
+      let body = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
+      collectUpdateBody(functions[index], call, inout body);
+      addPartChanges(facts, functions, index, body, call, inout later);
+      try markUpdatedMap(facts, inout functions, index, call, body, inout marked);
+    }
     if (calls || later.runs) {
       const places = changeablePlaces(facts, functions, index, functions[index].expressions[operands].children[operand]);
       const forChange = operandIsChanged(functions, index, operands, callee, operand);
@@ -12042,6 +12096,40 @@ function markOperands(
       addLaterChanges(facts, functions, index, functions[index].expressions[operands].children[operand], inout later);
     }
   }
+}
+
+// The C variable that marks the map an `update` changes while its closure runs.
+export function updatedMapMark(call: usize): String {
+  return `_z_stage1_updated_${call}`;
+}
+
+function noteUpdatedMap(inout functions: Array<LoweredFunction>, index: usize, call: usize): void {
+  const mark = updatedMapMark(call);
+  for (const noted of functions[index].expressions[call].lentReads) {
+    if (noted == mark) return;
+  }
+  functions[index].expressions[call].lentReads.push(move mark);
+}
+
+// The closure of an `update` has a value that lies in the map, so the map must
+// keep its entries where they are until it returns.
+function markUpdatedMap(
+  in facts: ReadFacts,
+  inout functions: Array<LoweredFunction>,
+  index: usize,
+  call: usize,
+  in body: BodyParts,
+  inout marked: Array<MarkedRead>
+): void throws String {
+  const place = objectPlace(functions[index].expressions, functions[index].expressions[call].children[0]);
+  const path = typedPlace(functions[index], place.path);
+  if (path.byteLength == 0) return;
+  let during = LaterChanges({ changes: Array<PlaceChange>(), runs: false, runsUnknown: false });
+  addPartChanges(facts, functions, index, body, call, inout during);
+  if (!changesMayBreak(facts, functions[index], facts.atRelease, path, true)
+    && !runMayBreak(facts, functions[index], during.changes, during.runsUnknown, path, true)) return;
+  noteUpdatedMap(inout functions, index, call);
+  addMarkedRead(path, false, true, inout marked);
 }
 
 function operandCanBreak(
@@ -12308,6 +12396,14 @@ function askBeforeChanges(
       const grows = change == "grows" || setOnlyAdds(facts.types, functions[index], expression);
       const over = readsOverBefore(functions[index].expressions, expression, ending);
       askBeforeChange(facts, inout functions, index, changed, grows, marked, over);
+      if (functions[index].expressions[expression].kind == LoweredExpressionKind.mapUpdate) {
+        // What the closure does to the value is a change of what the map has.
+        const place = objectPlace(functions[index].expressions, changed);
+        const path = typedPlace(functions[index], place.path);
+        if (path.byteLength > 0 && breaksMarkedRead(facts.types, marked, path, true, false)) {
+          noteUpdatedMap(inout functions, index, expression);
+        }
+      }
     } else if (!awaited[expression]) {
       try askBeforeLending(facts, inout functions, index, expression, marked, ending);
     }
@@ -15328,7 +15424,7 @@ function collectMutexClosureCaptures(
       && moduleTypeNeedsCleanup(program, importedTypes, type)
       && loweredRangeMovesName(expressions, start, captureName)
     ) {
-      throw `native Mutex.withLock cannot consume ownership-bearing capture ${captureName}`;
+      throw `native lowering cannot consume ownership-bearing capture ${captureName} in a closure that is lent a value`;
     }
     const owned = ownsCaptures && moduleTypeNeedsCleanup(program, importedTypes, type);
     const uses = capturedUses(expressions, start, captureName);
@@ -15631,10 +15727,21 @@ function threadClosureCapture(
     });
 }
 
-// `withLock`, `objc.pool` and `thread.spawn` bodies run through a helper that
+// A call that runs an inline closure on a value that it keeps.
+export function lendsValueToClosure(kind: LoweredExpressionKind): boolean {
+  return kind == LoweredExpressionKind.mutexWithLock || kind == LoweredExpressionKind.mapUpdate;
+}
+
+// Where the arrow body or the first capture of such a call is among its
+// children: after the Mutex, or after the map, the key and the starting value.
+export function lentValueOperands(kind: LoweredExpressionKind): usize {
+  return kind == LoweredExpressionKind.mapUpdate ? 3 : 1;
+}
+
+// `withLock`, `update`, `objc.pool` and `thread.spawn` bodies run through a helper that
 // takes what they captured as arguments.
 function runsCallbackInPlace(kind: LoweredExpressionKind): boolean {
-  return kind == LoweredExpressionKind.mutexWithLock
+  return lendsValueToClosure(kind)
     || kind == LoweredExpressionKind.objectiveCAutoreleasePool
     || kind == LoweredExpressionKind.threadSpawn;
 }
@@ -15642,8 +15749,8 @@ function runsCallbackInPlace(kind: LoweredExpressionKind): boolean {
 // The operand of such a call that is its body written as an expression, or the
 // operand count. The other operands give the helper its arguments.
 function inPlaceBodyOperand(in expression: LoweredExpression): usize {
-  if (expression.kind == LoweredExpressionKind.mutexWithLock && expression.labels[3] != "block"
-    && expression.labels[3] != "lowered-block") return 1;
+  if (lendsValueToClosure(expression.kind) && expression.labels[3] != "block"
+    && expression.labels[3] != "lowered-block") return lentValueOperands(expression.kind);
   if (expression.kind == LoweredExpressionKind.threadSpawn && expression.labels[0] == "expression") return 0;
   return expression.children.length;
 }
@@ -18485,6 +18592,192 @@ function lowerAsyncMethodTailCall(
     labels
   );
   output[lowered].frameHolds = move holds;
+  return lowered;
+}
+
+// A call that lends a value it keeps to an inline closure and runs it before it
+// returns: `Mutex.withLock` and `Map.update`. `operands` are what the C helper
+// takes ahead of what the closure captures.
+function lowerLentValueCall(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  closureInput: usize,
+  kind: LoweredExpressionKind,
+  in storage: String,
+  in method: String,
+  operands: Array<usize>,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  let children = move operands;
+  if (
+    tree.nodes[closureInput].kind
+      != ExpressionKind.closureExpression
+  ) throw `${method} expects one inline closure`;
+  if (tree.nodes[closureInput].labels.length < 3) {
+    throw `native ${method} lowering could not resolve the closure body shape`;
+  }
+  const bodyKind = tree.nodes[closureInput].labels[2].copyBytes(
+    0,
+    tree.nodes[closureInput].labels[2].byteLength
+  );
+  let parameterInput: usize = tree.nodes.length;
+  let bodyInput: usize = tree.nodes.length;
+  for (const child of tree.nodes[closureInput].children) {
+    if (
+      tree.nodes[child].kind
+        == ExpressionKind.closureParameterExpression
+    ) parameterInput = child;
+    else bodyInput = child;
+  }
+  if (parameterInput >= tree.nodes.length) {
+    throw `native ${method} lowering requires one closure parameter`;
+  }
+  if (
+    bodyKind == "expression"
+    && bodyInput >= tree.nodes.length
+  ) throw `native ${method} lowering requires an expression body`;
+  const parameterMode = tree.nodes[parameterInput].labels[0].copyBytes(
+    0,
+    tree.nodes[parameterInput].labels[0].byteLength
+  );
+  if (parameterMode != "in" && parameterMode != "inout") {
+    throw `native ${method} closure parameters require \`in\` or \`inout\``;
+  }
+  const callbackTypeName = match (
+    evidenceResolvedExpressionTypeName(
+      program,
+      importedTypes,
+      evidence,
+      tree,
+      closureInput
+    )
+  ) {
+    some(name) => name;
+    none => throw `native ${method} lowering requires a resolved callback signature`;
+  };
+  const callbackSignature = match (nativeFunctionSignature(callbackTypeName)) {
+    some(signature) => signature;
+    none => throw `native ${method} lowering received an invalid callback signature`;
+  };
+  // The call's expression evidence can be the success type under
+  // `try`. The helper itself always returns the callback's complete
+  // ABI value, including Result when the callback throws.
+  const resultTypeName = callbackSignature.errorType.byteLength > 0
+    ? `Result<${callbackSignature.returnType}, ${callbackSignature.errorType}>`
+    : copy callbackSignature.returnType;
+  const resultType = try lowerModuleTypeName(
+    program,
+    importedTypes,
+    resultTypeName
+  );
+  const parameterName = tree.nodes[parameterInput].value.copyBytes(
+    0,
+    tree.nodes[parameterInput].value.byteLength
+  );
+  let captures = Array<LoweredClosureCapture>();
+  const ownsCaptures = tree.nodes[closureInput].value == "move";
+  let expressionVoidSuccess = false;
+  if (bodyKind == "expression") {
+    const bodyStart = output.length;
+    // A tail `try` forwards the complete callback Result. A plain
+    // expression in a throwing callback supplies only its success.
+    const tailTry = tree.nodes[bodyInput].kind == ExpressionKind.tryExpression
+      && tree.nodes[bodyInput].children.length == 1;
+    const input = tailTry ? tree.nodes[bodyInput].children[0] : bodyInput;
+    let body = try lowerExpression(
+      program,
+      importedTypes,
+      evidence,
+      tree,
+      input,
+      inout output
+    );
+    expressionVoidSuccess = callbackSignature.errorType.byteLength > 0
+      && callbackSignature.returnType == "void" && !tailTry;
+    if (
+      callbackSignature.errorType.byteLength > 0
+      && !tailTry && !expressionVoidSuccess
+    ) {
+      body = pushExpression(
+        inout output,
+        LoweredExpressionKind.enumPayloadValue,
+        resultType.name,
+        Array<usize>(body),
+        Array<String>("success")
+      );
+    }
+    captures = try collectMutexClosureCaptures(
+      program,
+      importedTypes,
+      evidence,
+      "",
+      output,
+      bodyStart,
+      parameterName,
+      tree.nodes[closureInput].offset,
+      ownsCaptures
+    );
+    rewriteClosureParameterValues(
+      inout output,
+      bodyStart,
+      parameterName
+    );
+    for (const capture of captures) {
+      rewriteClosureParameterValues(
+        inout output,
+        bodyStart,
+        capture.name
+      );
+    }
+    if (ownsCaptures) {
+      const bodyEnd = output.length;
+      attachThreadCaptureMoveFlags(inout output, bodyStart, bodyEnd, captures, false);
+      markWorkerOwnedMoveRange(inout output, bodyStart, bodyEnd);
+    }
+    children.push(body);
+  }
+  let labels = Array<String>();
+  labels.push(parameterName.copyBytes(
+    0,
+    parameterName.byteLength
+  ));
+  labels.push(parameterMode.copyBytes(
+    0,
+    parameterMode.byteLength
+  ));
+  labels.push(captureTypeIdentity(resultType));
+  labels.push(expressionVoidSuccess
+    ? "expression-void-success"
+    : bodyKind.copyBytes(0, bodyKind.byteLength));
+  labels.push(copy callbackSignature.returnType);
+  labels.push(copy callbackSignature.errorType);
+  labels.push(ownsCaptures ? "move" : "borrow");
+  for (const capture of captures) {
+    labels.push(capture.name.copyBytes(
+      0,
+      capture.name.byteLength
+    ));
+    labels.push(captureTypeIdentity(capture.type));
+    const captureValue = pushThreadCaptureValue(program, importedTypes, inout output, capture);
+    children.push(captureValue);
+  }
+  const lowered = pushExpression(
+    inout output,
+    kind,
+    storage,
+    children,
+    labels
+  );
+  for (const capture of captures) {
+    if (capture.mutableBinding) output[lowered].placedMutableCaptures.push(copy capture.name);
+  }
+  if (bodyKind == "block") {
+    for (const sourceStatement of tree.nodes[closureInput].statements) {
+      output[lowered].statements.push(sourceStatement);
+    }
+  }
   return lowered;
 }
 
@@ -22653,68 +22946,6 @@ function lowerExpressionNode(
             if (tree.nodes[index].children.length != 2) {
               throw "Mutex.withLock expects one inline closure";
             }
-            const closureInput = tree.nodes[index].children[1];
-            if (
-              tree.nodes[closureInput].kind
-                != ExpressionKind.closureExpression
-            ) throw "Mutex.withLock expects one inline closure";
-            if (tree.nodes[closureInput].labels.length < 3) {
-              throw "native Mutex.withLock lowering could not resolve the closure body shape";
-            }
-            const bodyKind = tree.nodes[closureInput].labels[2].copyBytes(
-              0,
-              tree.nodes[closureInput].labels[2].byteLength
-            );
-            let parameterInput: usize = tree.nodes.length;
-            let bodyInput: usize = tree.nodes.length;
-            for (const child of tree.nodes[closureInput].children) {
-              if (
-                tree.nodes[child].kind
-                  == ExpressionKind.closureParameterExpression
-              ) parameterInput = child;
-              else bodyInput = child;
-            }
-            if (parameterInput >= tree.nodes.length) {
-              throw "native Mutex.withLock lowering requires one closure parameter";
-            }
-            if (
-              bodyKind == "expression"
-              && bodyInput >= tree.nodes.length
-            ) throw "native Mutex.withLock lowering requires an expression body";
-            const parameterMode = tree.nodes[parameterInput].labels[0].copyBytes(
-              0,
-              tree.nodes[parameterInput].labels[0].byteLength
-            );
-            if (parameterMode != "in" && parameterMode != "inout") {
-              throw "native Mutex.withLock closure parameters require `in` or `inout`";
-            }
-            const callbackTypeName = match (
-              evidenceResolvedExpressionTypeName(
-                program,
-                importedTypes,
-                evidence,
-                tree,
-                closureInput
-              )
-            ) {
-              some(name) => name;
-              none => throw "native Mutex.withLock lowering requires a resolved callback signature";
-            };
-            const callbackSignature = match (nativeFunctionSignature(callbackTypeName)) {
-              some(signature) => signature;
-              none => throw "native Mutex.withLock lowering received an invalid callback signature";
-            };
-            // The call's expression evidence can be the success type under
-            // `try`. The helper itself always returns the callback's complete
-            // ABI value, including Result when the callback throws.
-            const resultTypeName = callbackSignature.errorType.byteLength > 0
-              ? `Result<${callbackSignature.returnType}, ${callbackSignature.errorType}>`
-              : copy callbackSignature.returnType;
-            const resultType = try lowerModuleTypeName(
-              program,
-              importedTypes,
-              resultTypeName
-            );
             let receiver = try lowerExpression(
               program,
               importedTypes,
@@ -22725,121 +22956,17 @@ function lowerExpressionNode(
             );
             // The closure can replace the field the Mutex was read from.
             receiver = try holdLentPlace(program, importedTypes, evidence, tree, receiverInput, "in", receiver, inout output);
-            const parameterName = tree.nodes[parameterInput].value.copyBytes(
-              0,
-              tree.nodes[parameterInput].value.byteLength
-            );
             const valueType = try lowerModuleTypeName(
               program,
               importedTypes,
               generic.arguments[0]
             );
+            const storage = intrinsicMutexName(valueType);
             let children = Array<usize>();
             children.push(receiver);
-            let captures = Array<LoweredClosureCapture>();
-            const ownsCaptures = tree.nodes[closureInput].value == "move";
-            let expressionVoidSuccess = false;
-            if (bodyKind == "expression") {
-              const bodyStart = output.length;
-              // A tail `try` forwards the complete callback Result. A plain
-              // expression in a throwing callback supplies only its success.
-              const tailTry = tree.nodes[bodyInput].kind == ExpressionKind.tryExpression
-                && tree.nodes[bodyInput].children.length == 1;
-              const input = tailTry ? tree.nodes[bodyInput].children[0] : bodyInput;
-              let body = try lowerExpression(
-                program,
-                importedTypes,
-                evidence,
-                tree,
-                input,
-                inout output
-              );
-              expressionVoidSuccess = callbackSignature.errorType.byteLength > 0
-                && callbackSignature.returnType == "void" && !tailTry;
-              if (
-                callbackSignature.errorType.byteLength > 0
-                && !tailTry && !expressionVoidSuccess
-              ) {
-                body = pushExpression(
-                  inout output,
-                  LoweredExpressionKind.enumPayloadValue,
-                  resultType.name,
-                  Array<usize>(body),
-                  Array<String>("success")
-                );
-              }
-              captures = try collectMutexClosureCaptures(
-                program,
-                importedTypes,
-                evidence,
-                "",
-                output,
-                bodyStart,
-                parameterName,
-                tree.nodes[closureInput].offset,
-                ownsCaptures
-              );
-              rewriteClosureParameterValues(
-                inout output,
-                bodyStart,
-                parameterName
-              );
-              for (const capture of captures) {
-                rewriteClosureParameterValues(
-                  inout output,
-                  bodyStart,
-                  capture.name
-                );
-              }
-              if (ownsCaptures) {
-                const bodyEnd = output.length;
-                attachThreadCaptureMoveFlags(inout output, bodyStart, bodyEnd, captures, false);
-                markWorkerOwnedMoveRange(inout output, bodyStart, bodyEnd);
-              }
-              children.push(body);
-            }
-            let labels = Array<String>();
-            labels.push(parameterName.copyBytes(
-              0,
-              parameterName.byteLength
-            ));
-            labels.push(parameterMode.copyBytes(
-              0,
-              parameterMode.byteLength
-            ));
-            labels.push(loweredTypeIdentity(resultType));
-            labels.push(expressionVoidSuccess
-              ? "expression-void-success"
-              : bodyKind.copyBytes(0, bodyKind.byteLength));
-            labels.push(copy callbackSignature.returnType);
-            labels.push(copy callbackSignature.errorType);
-            labels.push(ownsCaptures ? "move" : "borrow");
-            for (const capture of captures) {
-              labels.push(capture.name.copyBytes(
-                0,
-                capture.name.byteLength
-              ));
-              labels.push(captureTypeIdentity(capture.type));
-              const captureValue = pushThreadCaptureValue(program, importedTypes, inout output, capture);
-              children.push(captureValue);
-            }
-            const mutexName = intrinsicMutexName(valueType);
-            const lowered = pushExpression(
-              inout output,
-              LoweredExpressionKind.mutexWithLock,
-              mutexName,
-              children,
-              labels
-            );
-            for (const capture of captures) {
-              if (capture.mutableBinding) output[lowered].placedMutableCaptures.push(copy capture.name);
-            }
-            if (bodyKind == "block") {
-              for (const sourceStatement of tree.nodes[closureInput].statements) {
-                output[lowered].statements.push(sourceStatement);
-              }
-            }
-            return lowered;
+            return try lowerLentValueCall(program, importedTypes, evidence, tree, tree.nodes[index].children[1],
+              LoweredExpressionKind.mutexWithLock, storage, "Mutex.withLock",
+              move children, inout output);
           }
         }
         none => {}
@@ -23529,6 +23656,7 @@ function lowerExpressionNode(
         tree.nodes[calleeInput].value == "has"
         || tree.nodes[calleeInput].value == "get"
         || tree.nodes[calleeInput].value == "set"
+        || tree.nodes[calleeInput].value == "update"
         || tree.nodes[calleeInput].value == "remove"
         || tree.nodes[calleeInput].value == "delete"
         || tree.nodes[calleeInput].value == "clear"
@@ -23564,7 +23692,8 @@ function lowerExpressionNode(
             receiverValueTypeName
           );
           if (receiverType.kind == LoweredTypeKind.mapType) {
-            const receiver = try lowerExpression(
+            const updates = tree.nodes[calleeInput].value == "update";
+            let receiver = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -23572,14 +23701,22 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            // The closure can replace the object that has the map.
+            if (updates) {
+              receiver = try holdLentPlace(program, importedTypes, evidence, tree, receiverInput, "inout", receiver, inout output);
+            }
             let children = Array<usize>();
             children.push(receiver);
             let argument: usize = 1;
-            while (argument < tree.nodes[index].children.length) {
+            // An update's closure is lowered after its key and starting value.
+            let argumentEnd = tree.nodes[index].children.length;
+            if (updates) argumentEnd = 3;
+            while (argument < argumentEnd) {
+              const stored = tree.nodes[calleeInput].value == "set" || (updates && argument == 2);
               const argumentInput = tree.nodes[index].children[argument];
-              // The value `set` stores takes the map's value type.
+              // The value that is stored takes the map's value type.
               let storedType = "";
-              if (tree.nodes[calleeInput].value == "set" && argument == 2) {
+              if (stored && argument == 2) {
                 match (genericTypeShape(receiverValueTypeName)) {
                   some(generic) => {
                     if (
@@ -23608,7 +23745,7 @@ function lowerExpressionNode(
                   inout output
                 );
               }
-              if (tree.nodes[calleeInput].value == "set") {
+              if (stored) {
                 match (evidenceResolvedExpressionTypeName(
                   program,
                   importedTypes,
@@ -23640,6 +23777,21 @@ function lowerExpressionNode(
               }
               children.push(value);
               argument = argument + 1;
+            }
+            if (updates) {
+              const lowered = try lowerLentValueCall(program, importedTypes, evidence, tree,
+                tree.nodes[index].children[3], LoweredExpressionKind.mapUpdate, receiverType.name, "Map.update",
+                move children, inout output);
+              // The checks of what the closure changes name its line.
+              output[lowered].line = tree.nodes[index].line;
+              match (genericTypeShape(receiverValueTypeName)) {
+                some(generic) => {
+                  const lent = try lowerModuleTypeName(program, importedTypes, generic.arguments[1]);
+                  output[lowered].closureParameterTypes.push(lent);
+                }
+                none => {}
+              }
+              return lowered;
             }
             let kind = LoweredExpressionKind.mapHas;
             if (tree.nodes[calleeInput].value == "get") {
@@ -28923,12 +29075,12 @@ function directThrowingCallResult(
   const intrinsicCallee = tree.nodes[index].children[0];
   if (
     tree.nodes[intrinsicCallee].kind == ExpressionKind.memberExpression
-    && tree.nodes[intrinsicCallee].value == "withLock"
     && tree.nodes[intrinsicCallee].children.length == 1
-    && tree.nodes[index].children.length == 2
+    && ((tree.nodes[intrinsicCallee].value == "withLock" && tree.nodes[index].children.length == 2)
+      || (tree.nodes[intrinsicCallee].value == "update" && tree.nodes[index].children.length == 4))
   ) {
     const receiver = tree.nodes[intrinsicCallee].children[0];
-    const operation = tree.nodes[index].children[1];
+    const operation = tree.nodes[index].children[tree.nodes[index].children.length - 1];
     const receiverType = match (evidenceResolvedExpressionTypeName(
       program, importedTypes, evidence, tree, receiver
     )) {
@@ -28936,7 +29088,8 @@ function directThrowingCallResult(
       none => "";
     };
     match (genericTypeShape(receiverType)) {
-      some(shape) => if (shape.base == "Mutex" && shape.arguments.length == 1) {
+      some(shape) => if ((shape.base == "Mutex" && shape.arguments.length == 1)
+        || (shape.base == "Map" && shape.arguments.length == 2)) {
         const callbackType = match (evidenceResolvedExpressionTypeName(
           program, importedTypes, evidence, tree, operation
         )) {
@@ -33372,8 +33525,7 @@ function completeNativeClosureBlocks(
       continue;
     }
     if (
-      expressions[expressionIndex].kind
-        != LoweredExpressionKind.mutexWithLock
+      !lendsValueToClosure(expressions[expressionIndex].kind)
       || expressions[expressionIndex].labels.length < 7
       || expressions[expressionIndex].labels[3] != "block"
     ) {
@@ -33452,11 +33604,8 @@ function completeNativeClosureBlocks(
         expressions[expressionIndex].placedMutableCaptures.push(copy capture.name);
       }
     }
-    const mutexResultType = try lowerModuleTypeName(
-      program,
-      importedTypes,
-      expressions[expressionIndex].labels[2]
-    );
+    const givenType = callbackErrorType.byteLength > 0 ? copy callbackResult : copy callbackReturnType;
+    const mutexResultType = try lowerModuleTypeName(program, importedTypes, givenType);
     typeClosureReturns(mutexResultType, bodyStatementStart, inout statements);
     let mutexLiveFlags = Array<LoweredLiveFlag>();
     const inherited = Array<LoweredCleanup>();
