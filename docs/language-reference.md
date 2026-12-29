@@ -1729,6 +1729,39 @@ same(items[0], added);
 Cost: none. The check is compile-time only, and an accepted copy is the copy
 the by-value parameter already made.
 
+A call keeps the class objects it uses until it returns, also when the code it
+runs replaces the field or element they came from:
+
+```zs
+class Button {
+  click: () => void;
+
+  function press(): void {
+    this.click();              // may give `this.click` another function
+  }
+}
+```
+
+The function that runs is released only after it has returned. Stored
+functions, trait values, Mutexes, and shared C handles are kept as class objects
+are, wherever a call reads one: what a method runs on, also after `?.`, what is
+passed to an `in` parameter, and the object whose field or element is lent,
+`app.page` in `print(app.page.title)`. A `for` keeps its item for the pass and a `match` its
+payload for the arm, when it is one of these, and both keep the object they read
+from: `app.page` in `for (const row of app.page.rows)`. A `for` over a stored
+iterator or generator keeps it for each step alone, as the next pass steps what
+the place holds then.
+
+Only the object is kept, not what its fields contain. An item or a payload of
+another type, such as a `String` or a struct, is read where it is stored. Code
+that runs meanwhile must not change that collection or field through another
+name for the object; the compiler does not find this yet. Nor does an awaited
+call keep what its `in` parameters are lent yet: keep that in a local first.
+
+Cost: the reference count goes up once and down once for each object read from a
+field or an element. One that a local, a parameter, or `this` names needs
+nothing: that name already keeps it for the call.
+
 For ARC classes, `inout` applies to the shared object identity rather than only
 to one variable spelling. Direct aliases are tracked without a runtime check:
 

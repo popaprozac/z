@@ -578,7 +578,7 @@ export function threadWorkerNeedsFrame(in arena: StatementArena, in statements: 
 
 // A statement suspends somewhere in it: its expressions, the statements its
 // expressions own (value blocks, match arms), or its child statements.
-function statementTreeSuspends(in arena: StatementArena, index: usize): boolean {
+export function statementTreeSuspends(in arena: StatementArena, index: usize): boolean {
   const kind = arena.nodes[index].kind;
   if (kind == StatementKind.yieldStatement || kind == StatementKind.forAwaitStatement
     || kind == StatementKind.forTryAwaitStatement || kind == StatementKind.asyncScopeStatement) return true;
