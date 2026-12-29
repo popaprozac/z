@@ -15983,7 +15983,7 @@ function lowerOptionalAccess(
   const payloadName = `_z_stage1_optional_payload_${innerStart}`;
   const noStatements = Array<LoweredStatement>();
   rewriteLoweredMatchPayloadBinding(
-    inout output, noStatements, innerStart, 0, "__z_optional_payload", payloadName, true
+    inout output, noStatements, innerStart, 0, "__z_optional_payload", payloadName, true, false
   );
   if (call) takeOptionalPayload(importedTypes, payloadType, innerStart, payloadName, inout output);
 
@@ -19265,20 +19265,7 @@ function lowerExpressionNode(
               inout output
             );
             const argumentInput = tree.nodes[index].children[1];
-            const argumentTypeName = match (resolvedExpressionTypeName(
-              evidence,
-              tree,
-              argumentInput
-            )) {
-              some(name) => name;
-              none => throw "native Hasher.add lowering could not resolve its argument type";
-            };
-            const argumentType = try lowerModuleTypeName(
-              program,
-              importedTypes,
-              argumentTypeName
-            );
-            const argument = try lowerExpression(
+            const lowered = try lowerExpression(
               program,
               importedTypes,
               evidence,
@@ -19286,6 +19273,36 @@ function lowerExpressionNode(
               argumentInput,
               inout output
             );
+            const checked = evidenceResolutionAt(
+              evidence, operandTypeKey(tree.nodes[tree.root].offset, argumentInput)
+            );
+            if (checked >= evidence.expressionResolutions.length) {
+              throw "native Hasher.add lowering could not resolve its argument type";
+            }
+            let argumentTypeName = copy evidence.expressionResolutions[checked].typeName;
+            const viewed = stringStartsWith(argumentTypeName, "view ");
+            if (viewed) argumentTypeName = argumentTypeName.copyBytes(5, argumentTypeName.byteLength);
+            const argumentType = try lowerModuleTypeName(
+              program,
+              importedTypes,
+              argumentTypeName
+            );
+            let argument = lowered;
+            if (viewed) {
+              // A view of a number was read where it was lowered.
+              if (!viewPayloadLoadsAsValue(argumentType)) argument = pushExpression(
+                inout output, LoweredExpressionKind.unaryOperation, "*", Array<usize>(lowered), Array<String>()
+              );
+            } else argument = lendReadValue(
+              program, importedTypes, evidence, tree, argumentType, argumentInput, lowered, inout output
+            );
+            // A struct is hashed through its address, which a made one needs storage for.
+            if (!viewed && argumentType.kind == LoweredTypeKind.structType
+              && !moduleTypeNeedsCleanup(program, importedTypes, argumentType)
+              && (makesUnownedText(tree, argumentInput)
+                || tree.nodes[argumentInput].kind == ExpressionKind.conditionalExpression)) {
+              argument = lendCleanupFreeTemporary(argumentType.name, argument, inout output);
+            }
             let children = Array<usize>();
             children.push(receiver);
             children.push(argument);
@@ -19695,7 +19712,7 @@ function lowerExpressionNode(
       )
     ) {
       const argumentInput = tree.nodes[index].children[1];
-      const argument = try lowerExpression(
+      let argument = try lowerExpression(
         program,
         importedTypes,
         evidence,
@@ -19715,6 +19732,11 @@ function lowerExpressionNode(
       }
       if (sourceType.byteLength == 0) {
         throw "native integer conversion could not resolve its source type";
+      }
+      if (stringStartsWith(sourceType, "view ")) {
+        sourceType = sourceType.copyBytes(5, sourceType.byteLength);
+        argument = pushExpression(inout output, LoweredExpressionKind.unaryOperation, "*",
+          Array<usize>(argument), Array<String>("primitive-view-load"));
       }
       const targetType = tree.nodes[calleeInput].value.copyBytes(
         0,
@@ -26887,7 +26909,8 @@ function rewriteLoweredMatchPayloadBinding(
   statementStart: usize,
   in sourceBinding: String,
   in emittedBinding: String,
-  pointerPayload: boolean
+  pointerPayload: boolean,
+  loadedPayload: boolean
 ): void {
   if (
     sourceBinding.byteLength == 0
@@ -26946,21 +26969,58 @@ function rewriteLoweredMatchPayloadBinding(
   // Ordinary borrowed match arms already materialize cleanup-free scalar
   // payloads by value. Their semantic view must not add a second dereference.
   // Only payloads actually emitted as pointers retain the load.
-  if (!pointerPayload) {
-    let useIndex = expressionStart;
-    while (useIndex < expressions.length) {
-      if (expressions[useIndex].kind == LoweredExpressionKind.unaryOperation
-        && expressionHasLabel(expressions[useIndex], "primitive-view-load")
-        && expressions[useIndex].children.length == 1) {
-        const child = expressions[useIndex].children[0];
-        if (expressions[child].kind == LoweredExpressionKind.localValue
-          && expressions[child].value == emittedBinding) {
-          expressions[useIndex].kind = LoweredExpressionKind.moveValue;
-          expressions[useIndex].value = "";
-        }
-      }
-      useIndex = useIndex + 1;
+  if (pointerPayload) return;
+  let uses = Set<usize>();
+  let useIndex = expressionStart;
+  while (useIndex < expressions.length) {
+    if (expressions[useIndex].kind == LoweredExpressionKind.localValue
+      && expressions[useIndex].value == emittedBinding) uses.add(useIndex);
+    useIndex = useIndex + 1;
+  }
+  readHeldNumber(inout expressions, expressionStart, uses, loadedPayload);
+}
+
+// Reads a number seen through a view where the binding holds the number
+// itself: a loaded match payload, or what a `move` closure keeps. The view's
+// type says it is an address, so a load becomes a plain read, and a call or a
+// closure it is lent to (`lent`) takes the address of the binding.
+function readHeldNumber(
+  inout expressions: Array<LoweredExpression>,
+  start: usize,
+  in uses: Set<usize>,
+  lent: boolean
+): void {
+  let index = start;
+  while (index < expressions.length) {
+    const kind = expressions[index].kind;
+    if (kind == LoweredExpressionKind.unaryOperation
+      && expressionHasLabel(expressions[index], "primitive-view-load")
+      && expressions[index].children.length == 1 && uses.has(expressions[index].children[0])) {
+      expressions[index].kind = LoweredExpressionKind.moveValue;
+      expressions[index].value = "";
     }
+    if (lent && (kind == LoweredExpressionKind.methodCall || kind == LoweredExpressionKind.directCall)) {
+      let argument: usize = 1;
+      while (argument < expressions[index].children.length) {
+        // A method's first two labels describe its receiver.
+        const mode = kind == LoweredExpressionKind.methodCall ? argument + 1 : argument - 1;
+        if (mode < expressions[index].labels.length && expressions[index].labels[mode] == "view"
+          && uses.has(expressions[index].children[argument])) expressions[index].labels[mode] = "in";
+        argument = argument + 1;
+      }
+    }
+    if (lent && kind == LoweredExpressionKind.closureValue) {
+      const first: usize = expressions[index].closureBlockBody ? 0 : 1;
+      let capture: usize = 0;
+      while (capture < expressions[index].closureCaptureModes.length) {
+        if (expressions[index].closureCaptureModes[capture] == "view"
+          && uses.has(expressions[index].children[first + capture])) {
+          expressions[index].closureCaptureModes[capture] = "in";
+        }
+        capture = capture + 1;
+      }
+    }
+    index = index + 1;
   }
 }
 
@@ -27134,9 +27194,11 @@ function lowerMatchTree(
       }
     }
     let pointerPayload = nicheViewOption;
+    let loadedPayload = false;
     match (in payloadType) {
       some(type) => {
-        if (viewPayloadLoadsAsValue(type)) pointerPayload = false;
+        loadedPayload = viewPayloadLoadsAsValue(type);
+        if (loadedPayload) pointerPayload = false;
         else if (type.kind == LoweredTypeKind.classType) pointerPayload = true;
       }
       none => {}
@@ -27148,7 +27210,8 @@ function lowerMatchTree(
       armStatementStart,
       sourcePayloadBinding,
       emittedPayloadBinding,
-      pointerPayload
+      pointerPayload,
+      loadedPayload
     );
     let armSuspends = false;
     for (const bodyIndex of tree.nodes[arm].statements) {
@@ -27466,10 +27529,25 @@ function lendLookupKey(
     none => return value;
   };
   const keyType = try lowerModuleTypeName(program, importedTypes, keyTypeName);
-  if (keyType.kind == LoweredTypeKind.stringType) {
+  return lendReadValue(program, importedTypes, evidence, tree, keyType, input, value, inout output);
+}
+
+// A value a built-in method only reads, held for the statement when it was
+// made for the call.
+function lendReadValue(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  in type: LoweredType,
+  input: usize,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize {
+  if (type.kind == LoweredTypeKind.stringType) {
     return lendReadText(program, importedTypes, evidence, tree, input, value, inout output);
   }
-  if (!moduleTypeNeedsCleanup(program, importedTypes, keyType)
+  if (!moduleTypeNeedsCleanup(program, importedTypes, type)
     || !makesUnownedText(tree, input) || !unownedTextIsFresh(tree, input, value, output)
     || lendsStoredValue(program, importedTypes, evidence, tree, input)) return value;
   // shortcut: a conditional that picks a stored key is left alone, as one with
@@ -27477,10 +27555,10 @@ function lendLookupKey(
   if (tree.nodes[input].kind == ExpressionKind.conditionalExpression
     && (!makesUnownedText(tree, tree.nodes[input].children[1])
       || !makesUnownedText(tree, tree.nodes[input].children[2]))) return value;
-  const held = keyType.kind == LoweredTypeKind.classType ? "class" : "discarded";
+  const held = type.kind == LoweredTypeKind.classType ? "class" : "discarded";
   return pushExpression(
     inout output, LoweredExpressionKind.borrowedTemporary,
-    keyType.name, Array<usize>(value), Array<String>(held)
+    type.name, Array<usize>(value), Array<String>(held)
   );
 }
 
@@ -29222,6 +29300,12 @@ function closureReturnArena(in arena: StatementArena, in body: ExpressionTree, r
   return bodyArena;
 }
 
+// Whether a `move` closure keeps a number it sees through a view: it keeps
+// the number, as the view may end before the closure does.
+function keepsViewedNumber(in capture: LoweredClosureCapture, in mode: String): boolean {
+  return mode == "move" && capture.view && viewPayloadLoadsAsValue(capture.type);
+}
+
 // Lowers a block closure's statements, read from `arena`, into the callable
 // body: its parameters, captures, and the cleanups of each invocation.
 function completeClosureBlockBody(
@@ -29370,7 +29454,10 @@ function completeClosureBlockBody(
       Array<String>()
     );
     let stored = local;
-    if (
+    if (keepsViewedNumber(capture, expressions[expressionIndex].labels[1])) {
+      stored = pushExpression(inout expressions, LoweredExpressionKind.unaryOperation, "*",
+        Array<usize>(local), Array<String>("primitive-view-load"));
+    } else if (
       expressions[expressionIndex].labels[1] == "move"
       && (moduleTypeRetainsCapturedIdentity(capture.type)
         || moduleOptionSharesPayload(program, importedTypes, capture.type))
@@ -29487,9 +29574,14 @@ function completeClosureBlockBody(
       if (mode == "value") guard = ownerLiveFlag(capture.name);
       releaseReplacedValue(program, importedTypes, capture.uses, guard, bodyStatementStart, inout statements);
     }
+    let uses = Set<usize>();
     for (const use of capture.uses) {
       expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
       expressions[use].labels = Array<String>(copy mode);
+      uses.add(use);
+    }
+    if (keepsViewedNumber(capture, expressions[expressionIndex].labels[1])) {
+      readHeldNumber(inout expressions, 0, uses, true);
     }
     captureIndex = captureIndex + 1;
   }
@@ -29629,9 +29721,18 @@ function completeNativeClosureBlocks(
         const mode = ownsEnvironment || capture.type.kind == LoweredTypeKind.cstringType
           ? "value" : capture.view ? "view" : capture.mutableBinding ? "inout" : "in";
         modes[position] = copy mode;
+        let captured = Set<usize>();
         for (const use of capture.uses) {
           expressions[use].kind = LoweredExpressionKind.closureCaptureValue;
           expressions[use].labels = Array<String>(copy mode);
+          captured.add(use);
+        }
+        if (keepsViewedNumber(capture, expressions[expressionIndex].labels[1])) {
+          readHeldNumber(inout expressions, 0, captured, true);
+          const viewed = expressions[expressionIndex].children[1 + position];
+          const kept = pushExpression(inout expressions, LoweredExpressionKind.unaryOperation, "*",
+            Array<usize>(viewed), Array<String>("primitive-view-load"));
+          expressions[expressionIndex].children[1 + position] = kept;
         }
       }
       for (const mode of modes) {
@@ -37489,9 +37590,11 @@ function lowerMainDelayMatchTree(
       enumDeclaration.name,
       "__z_NicheViewOption_"
     );
+    let loadedPayload = false;
     match (in payloadType) {
       some(type) => {
-        if (viewPayloadLoadsAsValue(type)) pointerPayload = false;
+        loadedPayload = viewPayloadLoadsAsValue(type);
+        if (loadedPayload) pointerPayload = false;
         else if (type.kind == LoweredTypeKind.classType) pointerPayload = true;
       }
       none => {}
@@ -37503,7 +37606,8 @@ function lowerMainDelayMatchTree(
       armStatementStart,
       sourcePayloadBinding,
       emittedPayloadBinding,
-      pointerPayload
+      pointerPayload,
+      loadedPayload
     );
     delayCount = delayCount + segments.length;
     let armChildren = Array<usize>();

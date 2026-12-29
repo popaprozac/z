@@ -5046,21 +5046,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // A String a call or a template made, compared or read where it stands or
   // written as a template part, is destroyed once (each leaked before):
   // Stage 0 refuses `made(5).byteAt(2)`. So is one, or a key, made for a
-  // TextBuffer or a lookup in a Map or a Set.
+  // TextBuffer, a Hasher or a lookup in a Map or a Set.
   for (const [fixture, output] of [
     ["native-string-temporaries", "hits 11111 ab 3 true true\nab1-<ab2>-ab2 ab4 3 true ab2\n"],
     ["native-lookup-temporaries", "ab2-ab1-aab1ab3litab1b67 101 2 2 true 0\ntrue true false true true true ab1\n"],
+    ["native-hashed-and-found-values",
+      "true false false\n21 42 42 22\n63 84 21\n0.5\ntrue\nnone\n6\n18 18 18000000000\n6\n"],
   ]) {
     const temporariesProgram = resolve(directory, fixture);
     const temporariesBuild = spawnSync(driver, ["build",
       resolve(projectRoot, `tests/fixtures/${fixture}.zs`), temporariesProgram],
     { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(temporariesBuild.status, 0, temporariesBuild.stderr);
-    // Every temporary the statements hold is released.
+    // Every temporary the statements hold is released, but a struct of one
+    // number, which owns nothing.
     const generated = readFileSync(`${temporariesProgram}.c`, "utf8");
-    const held = new Set(generated.match(/(?<=\(\*\()_z_stage1_borrow_\d+(?= = )/g));
+    const held = new Set(generated.match(/(?<=\(\*\()_z_stage1_borrow_\d+(?= = (?!\(Z_Corner\)))/g));
     const released = new Set(generated.match(/(?<=_deinit\(&)_z_stage1_borrow_\d+(?=\))/g));
-    assert.ok(held.size > 10, `${fixture} holds ${held.size}`);
+    assert.ok(held.size > 5, `${fixture} holds ${held.size}`);
     assert.deepEqual(released, held);
     const sanitizedTemporaries = resolve(directory, `${fixture}-sanitized`);
     const sanitizedTemporariesBuild = spawnSync("clang", [
@@ -5385,6 +5388,49 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     });
     expect(refused.status, body).toBe(1);
     expect(refused.stderr, body).toContain(message);
+  }
+  // What can't be hashed is refused where it is written.
+  const hashRefusal = resolve(directory, "hash-refusal.zs");
+  for (const [added, message] of [
+    ["this.loose", "Hasher.add cannot hash Loose"],
+    ["[1, 2]", "Hasher.add cannot hash i32[2]"],
+    ["Size.big(3)", "Hasher.add cannot hash Size"],
+    ["Option.none", "Hasher.add cannot hash Option.none"],
+    ["1, 2", "Hasher.add expects exactly one value"],
+  ]) {
+    writeFileSync(hashRefusal, [
+      'import { Hashable, Hasher } from "std/hash";',
+      "readonly struct Loose { x: i32; }",
+      "enum Size { small, big i32 }",
+      "readonly struct Key implements Hashable {",
+      "  loose: Loose;",
+      "  function equals(in other: Key): boolean { return this.loose.x == other.loose.x; }",
+      `  function hash(inout hasher: Hasher): void { hasher.add(${added}); }`,
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", hashRefusal],
+      { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    expect(refused.status, added).toBe(1);
+    expect(refused.stderr, added).toContain(message);
+  }
+  // A bare `Option.none` has no type to refuse, and once reached the C compiler.
+  const optionRefusal = resolve(directory, "option-compare.zs");
+  for (const comparison of ["found != Option.none", "Option.none == found"]) {
+    writeFileSync(optionRefusal, [
+      'import console from "std/console";',
+      "function main(): i32 {",
+      "  const found: Option<i32> = Option.some(3);",
+      `  console.log(${comparison});`,
+      "  return 0;",
+      "}",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", optionRefusal], {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.notEqual(refused.status, 0, comparison);
+    assert.match(refused.stderr, /cannot compare an Option; use match to see whether it has a value/);
   }
   // What a call, an operator, or a template was lent stays as it is until all of
   // it is done: most of these read freed memory.

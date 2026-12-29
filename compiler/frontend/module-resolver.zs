@@ -305,6 +305,7 @@ import {
   binaryOperatorType,
   operatorOperandType,
   scalarViewValueType,
+  typeIsHashed,
   unaryOperatorType,
 } from "./semantic-operators.zs";
 import {
@@ -13775,7 +13776,16 @@ function inferExpressionNodeKind(
       ? try inferExpressionNodeTypeExpected(module, modules, moduleIndex, arena, tree, children[1], operandContext, inout bindings, inout evidence)
       : try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, children[1], inout bindings, inout evidence);
     try requireSettledExpressionType(module, tree, children[1], right);
-    if (left.byteLength == 0 || right.byteLength == 0) return "";
+    if (left.byteLength == 0 || right.byteLength == 0) {
+      // A bare `Option.none` has no type here, so nothing below would refuse it.
+      if ((value == "==" || value == "!=")
+        && (buildsOptionNone(tree, children[0]) || buildsOptionNone(tree, children[1]))) {
+        throw resolutionError(ModuleResolveErrorKind.invalidOperator, module.path,
+          `operator ${value} cannot compare an Option; use match to see whether it has a value`,
+          node.line, node.column);
+      }
+      return "";
+    }
     try contextualizeNumericOperands(module, modules, moduleIndex, tree, children[0], children[1],
       bindings, inout left, inout right, inout evidence);
     if (
@@ -15898,7 +15908,9 @@ function inferExpressionNodeKind(
           return copiedString(base);
         }
         try requireSettledExpressionType(module, tree, argument, actual);
-        if (!isIntegerConstructionSource(modules, moduleIndex, actual)) {
+        // A number seen through a view converts as the number it is.
+        const source = stringStartsWith(actual, "view ") ? actual.copyBytes(5, actual.byteLength) : copy actual;
+        if (!isIntegerConstructionSource(modules, moduleIndex, source)) {
           throw resolutionError(
             ModuleResolveErrorKind.typeMismatch,
             module.path,
@@ -17555,8 +17567,26 @@ function inferExpressionNodeKind(
           none => {}
         }
         if (methodName == "add" && importedStandardType(module, ownerType, "std/hash", "Hasher")) {
-          try inferUnclassifiedCallArguments(module, modules, moduleIndex, arena, tree, children,
+          const argumentNodes = callArgumentNodes(children);
+          if (argumentNodes.length != 1) throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch, module.path, "Hasher.add expects exactly one value", node.line, node.column
+          );
+          const added = argumentNodes[0];
+          let addedType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, added,
             inout bindings, inout evidence);
+          if (buildsOptionNone(tree, added)) addedType = "Option.none";
+          else try requireSettledExpressionType(module, tree, added, addedType);
+          // A generic body is checked again with each type it is used with.
+          if (addedType.byteLength > 0 && !bindingsInGenericBody(bindings)
+            && !typeIsHashed(modules, moduleIndex, addedType)) throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch, module.path,
+            `Hasher.add cannot hash ${addedType}: it takes a number, a boolean, a String, an enum without payloads, or a Hashable struct`,
+            tree.nodes[added].line, tree.nodes[added].column
+          );
+          // What to hash follows from the type, which most expressions don't record.
+          if (addedType.byteLength > 0) recordValueResolutionAt(modules, moduleIndex,
+            operandTypeKey(tree.nodes[tree.root].offset, added),
+            tree.nodes[added].line, tree.nodes[added].column, addedType, inout evidence);
           return "void";
         }
         if (
