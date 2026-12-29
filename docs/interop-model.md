@@ -1132,6 +1132,38 @@ An interface extends the one whose whole table its own starts with, so an
 check. A name holds one interface at a time: to use an object through two that
 don't extend each other, give it a second name.
 
+### Objects by interface
+
+Many calls let the caller choose the interface of the object they give. In C
+their last two parameters are a `REFIID` and a `void **`. In Z the interface is a
+type argument, or the type that the result goes to, and both parameters are gone:
+
+```zs
+import shell from "shobjidl.h";
+
+const inThisProcess: u32 = 1; // CLSCTX_INPROC_SERVER
+
+const link = try shell.CoCreateInstance<shell.IShellLinkW>(shell.CLSID_ShellLink, null, inThisProcess);
+const first: shell.IShellLinkW = try links.GetAt(0); // links is an IObjectArray
+```
+
+- **The object answers.** One that doesn't have the interface fails the call,
+  with `E_NOINTERFACE` (`-2147467262`) where it follows COM's rules.
+- **The type is an interface** whose `IID_` constant the header declares, as for
+  `instanceof`. It can't be a type parameter of a Z function.
+- **Ids are values.** An `extern const` `GUID`, or one of its typedefs such as
+  `CLSID`, is a constant of the type `GUID`, also when an included header has it.
+  It goes where a method, or a function that returns `HRESULT`, takes a
+  `REFCLSID`, a `REFIID` or a `REFGUID`. A plain `const GUID *` may be an array,
+  so a call that takes one is left out.
+- **Linking.** Windows keeps the values of its ids in the library `uuid`.
+
+The `null` above needs [a line](#what-the-header-cant-say):
+
+```zs
+export function CoCreateInstance(rclsid: _, pUnkOuter: null, dwClsContext: _): _;
+```
+
 ### Event handlers
 
 An interface whose only method is `Invoke` is a handler. Where a method or a
@@ -1187,10 +1219,13 @@ declare module "WebView2.h" {
 - **A line that names an output with `out`** describes the C function as it is.
   Every output is named, and the call returns the code. With `void throws _;` it
   throws a negative one instead.
+- **A call that gives the interface you name** always has that object as its
+  result, so its line leaves off the id and the pointer. It may name other
+  outputs: `export function ICustomDestinationList.BeginList(out pcMinSlots: _): _;`
 - **An output is filled even when the call fails:** a number is 0, a text is
   empty, and an object is null. So an object is written `out item: _ | null`.
-- **Modes.** An object or a handle is `in`, a handler is `move`, and text and
-  numbers have no mode.
+- **Modes.** An object or a handle is `in`, a handler is `move`, and text, ids
+  and numbers have no mode.
 - **A handle that the program must drop** has `deinit` on its output, as for any
   C function: `out thumbnail: _ | null { deinit CloseThumbnail; }`. Without it
   the handle is a view. Objects and text need none, for Z drops them.

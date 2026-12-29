@@ -10,6 +10,7 @@ import {
   NativeForeignObjCProtocolContract,
   NativeForeignParameterContract,
   NativeForeignTypeContract,
+  askedInterface,
 } from "./foreign-contracts.zs";
 import {
   ParsedModule,
@@ -776,11 +777,16 @@ function foreignFunctionSignature(
       nonEscapingParameters.push(nativeToVisible[callback.parameterIndex]);
     }
   }
+  let typeParameters = Array<String>();
+  // Not a name of the header's, which may have a type of the same name.
+  let returnType = copy contract.returnType;
+  if (contract.comCall.asks) typeParameters.push(copy askedInterface);
+  else returnType = localObjCTypeName(contracts, indices, namespace, contract.returnType);
   return ModuleFunctionSignature({
     asynchronous: false,
     executorAffinity: copy contract.executorAffinity,
     threadContract: "",
-    typeParameters: Array<String>(),
+    typeParameters,
     typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
     parameterModes,
     parameterNames,
@@ -791,12 +797,7 @@ function foreignFunctionSignature(
     invalidatesLifetimes,
     foreignResultAcquire: copy contract.resultAcquire,
     comCall: copy contract.comCall,
-    returnType: localObjCTypeName(
-      contracts,
-      indices,
-      namespace,
-      contract.returnType
-    ),
+    returnType,
     errorType,
     variadic: contract.variadic,
   });

@@ -503,6 +503,26 @@ function collectUnnamedEnums(inout header: CHeader, parent: usize): void {
   }
 }
 
+// The type of Windows' ids, or "". Its typedefs, such as IID and CLSID, are one
+// type in Z: the first, which is GUID.
+function identityType(in header: CHeader): String {
+  if (header.cPlusPlus) return "";
+  for (const type_ of header.types) {
+    if (type_.canonicalRecord == "_GUID") return `${header.moduleName}.${type_.qualified}`;
+  }
+  return "";
+}
+
+// Whether a node declares the id of an interface, a class, or a folder, such as
+// `extern const CLSID CLSID_ShellLink;`. A library holds its value.
+function declaresIdentity(in header: CHeader, in node: ClangNode): boolean {
+  if (node.kind != "VarDecl" || node.storage != "extern") return false;
+  const written = textAfter(node.written, "const ");
+  if (written.byteLength == 0) return false;
+  const type_ = indexOf(header.typeIndices, written, header.types.length);
+  return type_ < header.types.length && header.types[type_].canonicalRecord == "_GUID";
+}
+
 export function collectConstants(inout header: CHeader): void {
   let typeIndex: usize = 0;
   while (typeIndex < header.types.length) {
@@ -526,8 +546,18 @@ export function collectConstants(inout header: CHeader): void {
   }
   collectUnnamedEnums(inout header, 0);
   // `static const` values defined in the header itself.
+  const identity = identityType(header);
   let index: usize = 0;
   while (index < header.nodes.length) {
+    if (identity.byteLength > 0 && declaresIdentity(header, header.nodes[index])) {
+      const constant = CConstant({
+        name: copy header.nodes[index].name,
+        typeName: copy identity,
+        sourceKind: "variable",
+        source: nodeSource(header.nodes[index]),
+      });
+      addConstant(inout header, constant);
+    }
     if (
       header.nodes[index].kind == "VarDecl"
       && header.nodes[index].storage == "static"

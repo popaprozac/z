@@ -1,0 +1,5 @@
+declare module "native-com-ids.h" {
+  export function CreateShape(rclsid: _, outer: null, context: _): _;
+  export function SearchShape(sides: _): _ | null;
+  export function IShapeList.Begin(out slots: _): _;
+}

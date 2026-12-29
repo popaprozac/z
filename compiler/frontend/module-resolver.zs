@@ -6568,6 +6568,38 @@ function isComInterface(in modules: Array<ResolvedModule>, moduleIndex: usize, i
   };
 }
 
+// How C asks an object whether it is a `typeName`: a test, or an interface's id.
+function handleTest(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): String {
+  return match (typeSymbolLocation(modules, moduleIndex, typeName)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => copy signature.foreignHandleTest;
+      none => "";
+    }
+    none => "";
+  };
+}
+
+// The constant that holds the id of the interface which a COM call was asked
+// for. The object answers whether it has it, so only the id has to be known.
+function askedInterfaceIdentity(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  in functionName: String,
+  in typeName: String
+): String throws ModuleResolveError {
+  const asked = heldHandleType(modules, moduleIndex, typeName);
+  const name = sourceTypeDisplayName(modules, moduleIndex, typeName);
+  if (!isComInterface(modules, moduleIndex, asked)) throw genericCallError(module, tree, calleeIndex,
+    `"${functionName}" gives the COM interface that a call names, and ${name} is not one`);
+  const identity = handleTest(modules, moduleIndex, asked);
+  if (identity.byteLength == 0) throw genericCallError(module, tree, calleeIndex,
+    `"${functionName}" cannot ask for a ${name}: the header has no IID for it`);
+  return identity;
+}
+
 // `widget instanceof gtk.GtkButton` asks the object, so the type must extend
 // what the value is known to be, and its declaration file must say how to ask.
 function requireHandleInstanceTarget(
@@ -6593,13 +6625,7 @@ function requireHandleInstanceTarget(
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof expects a type that extends ${heldDisplay} on the right`, line, column);
   }
-  const test = match (typeSymbolLocation(modules, moduleIndex, target)) {
-    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
-      some(signature) => copy signature.foreignHandleTest;
-      none => "";
-    }
-    none => "";
-  };
+  const test = handleTest(modules, moduleIndex, target);
   if (test.byteLength == 0 && interfaces) {
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `nothing can ask an object whether it is a ${name}: the header has no IID for it`, line, column);
@@ -8169,8 +8195,10 @@ function recordComMethodCall(
       while (index < evidence.callResolutions[resolution].parameterTypes.length) {
         const type = copy evidence.callResolutions[resolution].parameterTypes[index];
         const mode = copy evidence.callResolutions[resolution].parameterModes[index];
-        // C takes an object as the pointer it is.
-        modes.push(mode == "in" && type != "cstring" ? "inValue" : mode);
+        const identity = index < evidence.callResolutions[resolution].comCall.arguments.length
+          && evidence.callResolutions[resolution].comCall.arguments[index] == "identity";
+        // C takes an object as the pointer it is, and an id by its address.
+        modes.push(mode == "in" && type != "cstring" && !identity ? "inValue" : mode);
         types.push(type);
         index = index + 1;
       }
@@ -10226,7 +10254,21 @@ function inferSignatureCallType(
       }
     }
     none => {
-      const expectedType = contextualExpectedType(bindings, tree, callIndex);
+      let expectedType = contextualExpectedType(bindings, tree, callIndex);
+      if (signature.comCall.asks) {
+        // Every such call throws, so its result goes through a `try`.
+        let outer: usize = 0;
+        while (expectedType.byteLength == 0 && outer < tree.nodes.length) {
+          if (tree.nodes[outer].kind == ExpressionKind.tryExpression && tree.nodes[outer].children[0] == callIndex) {
+            expectedType = contextualExpectedType(bindings, tree, outer);
+          }
+          outer = outer + 1;
+        }
+        // The interface is asked for also where the result may be missing.
+        if (isNullableTypeName(expectedType) && !isNullableTypeName(signature.returnType)) {
+          expectedType = nullableTargetType(expectedType);
+        }
+      }
       if (expectedType.byteLength > 0) {
         try bindGenericType(
           module,
@@ -10754,6 +10796,8 @@ function inferSignatureCallType(
       // An argument native cannot type yet leaves the call untyped; a later
       // check reports that argument.
       if (!argumentTypesKnown) return "";
+      if (signature.comCall.asks) throw genericCallError(module, tree, calleeIndex,
+        `name the interface that "${functionName}" should give, as a type argument or as the type of its result`);
       throw genericCallError(
         module,
         tree,
@@ -11039,6 +11083,16 @@ function inferSignatureCallType(
       errorType,
       inout evidence
     );
+    if (signature.comCall.asks) {
+      const asked = valueBindingType(substitutions, signature.typeParameters[0]);
+      const recorded = evidence.callResolutions.length - 1;
+      evidence.callResolutions[recorded].comCall.identity = try askedInterfaceIdentity(
+        module, modules, moduleIndex, tree, calleeIndex, functionName, asked);
+      // The id says it all: C has one such function, not an instance for each type.
+      evidence.callResolutions[recorded].typeParameters = Array<String>();
+      evidence.callResolutions[recorded].typeArguments = Array<String>();
+      evidence.callResolutions[recorded].callableTypeParameterCount = 0;
+    }
   }
   if (signature.asynchronous) {
     match (genericTypeShape(returnType)) {

@@ -14830,7 +14830,8 @@ test("calls COM objects from their C header alone natively", () => {
   };
   // Every object and text that a call gave is let go, and every closure an
   // object kept: the last line counts them.
-  for (const name of ["native-com-objects", "native-com-handlers", "native-com-corrections", "native-windows-strings"]) {
+  for (const name of ["native-com-objects", "native-com-handlers", "native-com-corrections", "native-com-ids",
+    "native-windows-strings"]) {
     const expected = readFileSync(resolve(projectRoot, `tests/fixtures/${name}.txt`), "utf8");
     assert.deepEqual(run(`${name}.zs`), lines(expected), name);
   }
@@ -14878,6 +14879,42 @@ test("calls COM objects from their C header alone natively", () => {
     assert.equal(check.status, 1, `${body}\n${check.stdout}`);
     assert.match(check.stderr, expected, body);
   }
+
+  // The interface a call is asked for, and the ids it takes.
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-ids.h"), resolve(project, "page.h"));
+  const asked: Array<[string, RegExp]> = [
+    ["const shape = try com.FindShape(3);",
+      /name the interface that "FindShape" should give, as a type argument or as the type of its result/],
+    ["const shape = try com.FindShape<i32>(3);", /"FindShape" gives the COM interface that a call names, and i32 is not one/],
+    ["const shape = try com.FindShape<com.GUID>(3);", /gives the COM interface that a call names, and com\.GUID is not one/],
+    ["const secret = try com.FindShape<com.ISecret>(3);",
+      /"FindShape" cannot ask for a com\.ISecret: the header has no IID for it/],
+    ["const shape = try list.GetAt(0);", /name the interface that ".*GetAt" should give/],
+    ["const shape: com.IShape = try list.GetAt<com.IUnknown>(0);", /expected com\.IShape, found com\.IUnknown/],
+    ["const count = try list.Counts(4);", /expected com\.GUID, found i32/],
+    ["const count = try list.CountsAny(com.CLSID_Square, 1);", /has no method CountsAny: Z leaves it out/],
+    ["const shape = try list.Swap<com.IShape>(0);", /has no method Swap: Z leaves it out/],
+  ];
+  for (const [body, expected] of asked) {
+    writeFileSync(source, main("in list: com.IShapeList", body));
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${body}\n${check.stdout}`);
+    assert.match(check.stderr, expected, body);
+  }
+  writeFileSync(source, main("", ""));
+  for (const [line, expected] of [
+    ["export function FindShape(sides: _, riid: _, out ppv: _): void throws _;",
+      /a line for "FindShape" leaves off its last two parameters: the interface that a call names stands for them/],
+    ["export function IShapeList.GetAt(index: _): void throws _;", /"IShapeList\.GetAt" gives its output as the result/],
+    ["export function IShapeList.Begin(): _;", /has 0 parameters but Clang reports 3/],
+    ["export function IShapeList.Counts(kind: _ | null): _;", /parameter "kind" cannot be sometimes null/],
+  ] as Array<[string, RegExp]>) {
+    writeFileSync(resolve(project, "page.h.zd"), `declare module "page.h" {\n  ${line}\n}\n`);
+    const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
+    assert.equal(check.status, 1, `${line}\n${check.stdout}`);
+    assert.match(check.stderr, expected, line);
+  }
+  rmSync(resolve(project, "page.h.zd"));
 
   copyFileSync(resolve(projectRoot, "tests/fixtures/native-com-handlers.h"), resolve(project, "page.h"));
   const misused: Array<[string, RegExp]> = [
