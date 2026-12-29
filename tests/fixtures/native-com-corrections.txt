@@ -13,6 +13,8 @@ Größe: 12 😀
 -2147483637 "past the end" ""
 -2147467259 0 false true
 2.5 true root owners 3
+painted root 1
+stopped "" 1
 found true false false
 started data alone true
 started in root

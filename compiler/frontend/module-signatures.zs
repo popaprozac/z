@@ -16,6 +16,7 @@ import {
 import {
   ModuleFieldSignature,
   ModuleFunctionSignature,
+  ModuleLeftOutMethod,
   ModuleMethodSignature,
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
@@ -1064,6 +1065,7 @@ export function programTypeSignature(
         foreignObjCThreadShare: false,
         foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
         foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
+        foreignLeftOutMethods: Array<ModuleLeftOutMethod>(),
         foreignObjCProtocolName: "",
       }));
     }
@@ -1135,6 +1137,7 @@ export function programTypeSignature(
         foreignObjCThreadShare: false,
         foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
         foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
+        foreignLeftOutMethods: Array<ModuleLeftOutMethod>(),
         foreignObjCProtocolName: "",
       }));
     }
@@ -1203,6 +1206,7 @@ export function programTypeSignature(
         foreignObjCThreadShare: false,
         foreignObjCAvailability: Array<ModuleObjCAvailabilitySignature>(),
         foreignObjCUnrepresentableMethods: Array<ModuleMethodSignature>(),
+        foreignLeftOutMethods: Array<ModuleLeftOutMethod>(),
         foreignObjCProtocolName: "",
       }));
     }

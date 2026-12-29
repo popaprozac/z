@@ -789,6 +789,7 @@ export function prepareNativeObjCSubclassTypes(
         foreignObjCThreadShare: signature.foreignObjCThreadShare,
         foreignObjCAvailability: copy signature.foreignObjCAvailability,
         foreignObjCUnrepresentableMethods: copy signature.foreignObjCUnrepresentableMethods,
+        foreignLeftOutMethods: copy signature.foreignLeftOutMethods,
         foreignObjCProtocolName: copy signature.foreignObjCProtocolName,
       }));
       modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader = move header;

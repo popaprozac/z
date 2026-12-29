@@ -27,6 +27,7 @@ typedef struct IUnknown IUnknown;
 typedef struct INode INode;
 typedef struct INode2 INode2;
 typedef struct IStartedHandler IStartedHandler;
+typedef struct IPaintHandler IPaintHandler;
 
 typedef struct IUnknownVtbl {
   HRESULT (*QueryInterface)(IUnknown *This, REFIID riid, void **ppvObject);
@@ -81,6 +82,15 @@ typedef struct IStartedHandlerVtbl {
   HRESULT (*Invoke)(IStartedHandler *This, HRESULT errorCode, INode *node);
 } IStartedHandlerVtbl;
 struct IStartedHandler { const struct IStartedHandlerVtbl *lpVtbl; };
+
+// A painter that was stopped has no node. It always has a brush and an icon.
+typedef struct IPaintHandlerVtbl {
+  HRESULT (*QueryInterface)(IPaintHandler *This, REFIID riid, void **ppvObject);
+  ULONG (*AddRef)(IPaintHandler *This);
+  ULONG (*Release)(IPaintHandler *This);
+  HRESULT (*Invoke)(IPaintHandler *This, INode *node, IUnknown *brush, HICON icon, LPCWSTR note);
+} IPaintHandlerVtbl;
+struct IPaintHandler { const struct IPaintHandlerVtbl *lpVtbl; };
 
 static const IID IID_IUnknown = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 1 } };
 static const IID IID_IStartedHandler = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 2 } };
@@ -251,4 +261,13 @@ static inline HRESULT StartNode(LPCWSTR folder, LPCWSTR data, INode *options, IS
   const HRESULT answer = handler->lpVtbl->Invoke(handler, 0, (INode *)(void *)node);
   node->lpVtbl->Release(node);
   return answer;
+}
+
+// It paints the node, then stops. With `forgets` it leaves out the brush too.
+static inline HRESULT PaintNode(INode *node, BOOL forgets, IPaintHandler *handler) {
+  IUnknown *brush = (IUnknown *)(void *)node;
+  const HICON icon = ((Node *)(void *)node)->icon;
+  const HRESULT answer = handler->lpVtbl->Invoke(handler, node, brush, icon, L"painted");
+  if (answer < 0) return answer;
+  return handler->lpVtbl->Invoke(handler, NULL, forgets ? NULL : brush, icon, NULL);
 }

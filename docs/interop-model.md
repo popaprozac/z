@@ -1117,7 +1117,8 @@ try web.remove_NavigationStarting(token);
   called it.
 - **Objects** are lent for the call; `copy` one to keep it. One that follows a
   status, or that the header calls a plain `IUnknown`, may be missing and has
-  the type `T | null`. Any other that comes as null stops the program.
+  the type `T | null`. Any other that comes as null stops the program. A `.zd`
+  line for `Invoke` says which ones may be null.
 - **Text** comes as a `String`. Null text comes as an empty one.
 - **Threads.** Only the thread that gave the closure may call it or let go of
   it. Another one stops the program with the method's name.
@@ -1156,6 +1157,9 @@ declare module "WebView2.h" {
   numbers have no mode.
 - **Text** can't be null some of the time. `folder: null` passes null every
   time, and the caller writes `null` there.
+- **A line for a handler's `Invoke`** says what the closure gets.
+  `in sender: _ | null` may be null, and `in sender: _` never is: a null one
+  stops the program.
 - **A line holds for every interface that extends the one it names,** unless a
   nearer one has its own.
 
@@ -1172,8 +1176,9 @@ export function CreateCoreWebView2EnvironmentWithOptions(
 What Z can't do yet:
 
 - Z leaves out a method it can't call safely, and the rest of the interface
-  stays usable. That covers buffers of characters or bytes, `BSTR` and
-  `VARIANT`, and, without a line, more than one output.
+  stays usable. A call to one says which argument is the reason. That covers
+  buffers of characters or bytes, `BSTR` and `VARIANT`, and, without a line,
+  more than one output.
 - A header doesn't tell an array of numbers or structs from a single one, and a
   line can't say so either. Don't call a method whose last parameter is such an
   array: Z passes room for one.

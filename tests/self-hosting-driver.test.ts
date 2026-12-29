@@ -14285,8 +14285,8 @@ test("calls COM objects from their C header alone natively", () => {
       /every com\.IPageSettings2 is a com\.IPageSettings; instanceof has nothing to check/],
     ["in page: com.IPage", "const is = page instanceof com.IPageBuffers;",
       /nothing can ask an object whether it is a com\.IPageBuffers: the header has no IID for it/],
-    ["in buffers: com.IPageBuffers", "try buffers.CopyTitle();", /has no method CopyTitle/],
-    ["in buffers: com.IPageBuffers", "try buffers.CopyPixels(4);", /has no method CopyPixels/],
+    ["in buffers: com.IPageBuffers", "try buffers.CopyTitle();", /has no method CopyTitle: Z leaves it out, as its argument "\w+" \(.*\) has no type in Z/],
+    ["in buffers: com.IPageBuffers", "try buffers.CopyPixels(4);", /has no method CopyPixels: Z leaves it out, as its argument "\w+" \(.*\) has no type in Z/],
     ["in buffers: com.IPageBuffers", "try buffers.get_Name();", /has no method get_Name/],
     ["in buffers: com.IPageBuffers", "try buffers.GetSize();", /has no method GetSize/],
     ["", "try com.CopyPageTitle();", /no checked function "CopyPageTitle"/],
@@ -14347,12 +14347,32 @@ function main(): i32 { match (attempt use()) { success => return 0; failure(stat
     ["export function INode.Refresh(): void throws _ { success 0; }", /every code below zero fails a COM call/],
     ["export function INode.CountOwners(in other: _): HRESULT;", /"INode\.CountOwners" returns ULONG; write _ for its result/],
     ["export function node_is_icon(in icon: _): void throws _;", /requires at least one success value/],
+    // A handler's arguments come from its caller.
+    ["export function IPaintHandler.Invoke(node: null, in brush: _, in icon: _, note: _): _;",
+      /argument "node" of a handler comes from its caller; write in node: _ \| null/],
+    ["export function IPaintHandler.Invoke(in node: _, in brush: _, in icon: _, note: _ | null): _;",
+      /argument "note" of a handler cannot be null in Z; write note: _/],
+    ["export function IStartedHandler.Invoke(errorCode: _, in node: _): _;",
+      /argument "node" is missing when the status is a failure; write in node: _ \| null/],
   ] as Array<[string, RegExp]>) {
     writeFileSync(resolve(project, "page.h.zd"), `declare module "page.h" {\n  ${line}\n}\n`);
     const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
     assert.equal(check.status, 1, `${line}\n${check.stdout}`);
     assert.match(check.stderr, expected, line);
   }
+  // One that its line says is never null stops the program when it is.
+  writeFileSync(resolve(project, "page.h.zd"), 'declare module "page.h" {\n'
+    + "  export function IPaintHandler.Invoke(in node: _ | null, in brush: _, in icon: _, note: _): _;\n}\n");
+  writeFileSync(source, `import com from "./page.h";
+function use(): void throws com.HRESULT {
+  const root = try com.CreateNode("root");
+  try com.PaintNode(root, true, (node, brush, icon, note) => {});
+}
+function main(): i32 { match (attempt use()) { success => return 0; failure(status) => return 1; } }
+`);
+  const forgotten = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000 });
+  assert.notEqual(forgotten.status, 0);
+  assert.match(forgotten.stderr, /the closure given to PaintNode was called without its argument 2/);
 }, 300_000);
 
 test("asks a loop condition that can throw before every pass natively", () => {
