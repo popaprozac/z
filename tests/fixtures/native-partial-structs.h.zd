@@ -1,0 +1,14 @@
+declare module "native-partial-structs.h" {
+  export type Timing {
+    size bytes;
+    zero;
+  }
+  export type Panel { zero; }
+  export type Corner { size size; }
+
+  export function timing_read(inout timing: _): void throws _ {
+    success 0;
+  }
+  export function timing_was_read(in timing: _): _;
+  export function corner_size(in corner: _): _;
+}

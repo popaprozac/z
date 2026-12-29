@@ -665,6 +665,8 @@ export struct ModuleFieldSignature {
   readonlyField: boolean;
   hasDefault: boolean;
   optionalField: boolean;
+  // The field of a C struct that Z sets to the struct's size.
+  foreignSize: boolean = false;
   viewLifetime: String;
   objectiveCGetter: String = "";
   objectiveCSetter: String = "";

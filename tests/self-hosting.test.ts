@@ -4625,7 +4625,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(mapEmission.status, 0, mapEmission.stderr);
-  assert.match(mapEmission.stdout, /_rehash\(.*?calloc\(capacity, sizeof\(size_t\)\)/s);
+  assert.match(mapEmission.stdout, /_rehash\(.*?calloc\(capacity, sizeof\(uint64_t\)\)/s);
   assert.match(mapEmission.stdout, /_set\(&\(indices_\), Z_STRING_LITERAL\("answer"\), 42\)/);
   assert.match(mapEmission.stdout, /_get\(&\(indices_\), Z_STRING_LITERAL\("answer"\)\)/);
   const mapExecutable = resolve(directory, "map");
@@ -4648,7 +4648,7 @@ test("emits and runs the first program directly from the native Z AST", () => {
     { encoding: "utf8" },
   );
   assert.equal(setEmission.status, 0, setEmission.stderr);
-  assert.match(setEmission.stdout, /_rehash\(.*?calloc\(capacity, sizeof\(size_t\)\)/s);
+  assert.match(setEmission.stdout, /_rehash\(.*?calloc\(capacity, sizeof\(uint64_t\)\)/s);
   assert.match(setEmission.stdout, /_add\(&\(names_\), Z_STRING_LITERAL\("alpha"\)\)/);
   assert.match(setEmission.stdout, /_has\(&\(names_\), Z_STRING_LITERAL\("missing"\)\)/);
   const setExecutable = resolve(directory, "set");
@@ -8223,7 +8223,7 @@ test("allocates and reversely cleans Arena values through the native frontend", 
     /static __attribute__\(\(unused\)\) void Z___z_Map_6_StringNamedTokenSpan_clear[^]*?\n\}/,
   )?.[0] ?? "";
   assert.match(namedMapClear, /Z_NamedTokenSpan_deinit\(&self->entries\[self->length\]\.value_\)/);
-  assert.match(namedMapClear, /memset\(self->buckets, 0, self->bucketCount \* sizeof\(size_t\)\)/);
+  assert.match(namedMapClear, /memset\(self->buckets, 0, self->bucketCount \* sizeof\(uint64_t\)\)/);
   assert.match(
     graphEmission.stdout,
     /z_stage1_arena_create_\d+___z_Map_6_StringLinkedNode/,

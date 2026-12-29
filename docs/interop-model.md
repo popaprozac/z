@@ -327,6 +327,34 @@ the block. Exact matching native calls remain available, while
 nesting, async functions, suspension, generators, and closure construction. It also
 rejects unsupported by-value layouts rather than exposing generated C names.
 
+A C struct is built like a Z struct, with every field named. Two lines in its
+`.zd` type say what a header can't: which field holds the struct's own size,
+and that the library takes zero for a field nobody set.
+
+```z
+declare module "dwmapi.h" {
+  export type DWM_TIMING_INFO {
+    size cbSize;
+    zero;
+  }
+}
+```
+
+```z
+let info = dwm.DWM_TIMING_INFO();
+try dwm.DwmGetCompositionTimingInfo(null, inout info);
+```
+
+Z writes `cbSize` itself, so a program can read that field but not set it. With
+`zero;` a literal names only the fields it needs, as in
+`Panel({ width: 4, height: 5 })`, and C sets the others to zero. This also holds
+for fields that Z has no type for, such as a pointer or an array. Without
+`zero;`, a struct with such a field is view-only. Z never shows them, but a copy
+of the struct copies them, as in C. A struct inside this one that is left out is
+all zero, its own size field too, so name it if the library reads that size.
+Use `inout`, not `out`, for a function that reads the size: `out` hands it
+storage that nothing has written yet.
+
 Imported C unions have ABI-preserving native storage and may be initialized
 through a checked `.zd` `out Union*` contract. A reusable `discriminant` type
 contract can map header constants to payloadless variants or cleanup-free

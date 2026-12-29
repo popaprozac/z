@@ -3777,6 +3777,15 @@ function inferContextualObjectExpressionNode(
           bindings,
           field
         );
+        if (field.foreignSize) {
+          throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            module.path,
+            `Z sets "${fieldName}" to the size of ${expectedType}; leave it out`,
+            tree.nodes[children[childIndex]].line,
+            tree.nodes[children[childIndex]].column
+          );
+        }
         const contextualFieldType = settledContextualType(
           field.typeName,
           genericParameters,
@@ -15639,6 +15648,14 @@ function inferExpressionNodeKind(
               if (shape.fields.length == 0) {
                 return constructionType.copyBytes(0, constructionType.byteLength);
               }
+              const built = sourceTypeDisplayName(modules, moduleIndex, constructionType);
+              throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch,
+                module.path,
+                `missing field "${shape.fields[0]}" when constructing ${built}`,
+                tree.nodes[calleeIndex].line,
+                tree.nodes[calleeIndex].column
+              );
             }
             none => {}
           }

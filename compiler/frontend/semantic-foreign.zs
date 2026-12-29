@@ -1333,14 +1333,16 @@ function foreignTypeSignature(
 ): ModuleTypeSignature {
   let fields = Array<ModuleFieldSignature>();
   for (const field of type.fields) {
+    const size = field.name == type.sizeField;
     fields.push(ModuleFieldSignature({
       name: field.name.copyBytes(0, field.name.byteLength),
       typeName: localForeignTypeName(indices, namespace, field.typeName),
       executorAffinity: "",
       visibility: "public",
-      readonlyField: false,
-      hasDefault: false,
+      readonlyField: size,
+      hasDefault: size || type.zero,
       optionalField: false,
+      foreignSize: size,
       viewLifetime: field.lifetime.copyBytes(0, field.lifetime.byteLength),
     }));
   }

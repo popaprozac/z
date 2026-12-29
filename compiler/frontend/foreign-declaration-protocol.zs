@@ -4,6 +4,7 @@
 // decoder can preserve arbitrary names while walking one bounded stream.
 
 import { Map } from "std/collections";
+import { stringEndsWith } from "./semantic-type-shapes.zs";
 
 export struct RawForeignAvailability {
   functionIndex: usize;
@@ -92,6 +93,8 @@ export struct RawForeignField {
   sourceLine: usize;
   sourceColumn: usize;
   sourceLength: usize;
+  // The header marks this pointer `_Nonnull`.
+  neverNull: boolean = false;
 }
 
 export struct RawForeignParameter {
@@ -750,7 +753,10 @@ function appendField(
     throw "foreign declaration stream contains an out-of-order field";
   }
   const name = try readText(inout cursor);
-  const typeName = try readText(inout cursor);
+  const written = try readText(inout cursor);
+  const mark = " _Nonnull";
+  const neverNull = stringEndsWith(written, mark);
+  const typeName = written.copyBytes(0, neverNull ? written.byteLength - mark.byteLength : written.byteLength);
   const sourceFile = try readOptionalText(inout cursor);
   const sourceLine = try readHexUsize(inout cursor);
   const sourceColumn = try readHexUsize(inout cursor);
@@ -764,6 +770,7 @@ function appendField(
     sourceLine,
     sourceColumn,
     sourceLength,
+    neverNull,
   }));
   try endRecord(inout cursor);
 }

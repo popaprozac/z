@@ -6989,7 +6989,7 @@ function appendExpression(
           && declaration.expressions[operand].value == "2147483648"
         )
         || (
-          declaration.expressions[index].value == "i64"
+          (declaration.expressions[index].value == "i64" || declaration.expressions[index].value == "isize")
           && declaration.expressions[operand].value == "9223372036854775808"
         )
       )
@@ -30367,7 +30367,9 @@ function appendTypeDefinitions(
     output.append("_Entry *entries;\n");
     output.append("  size_t length;\n");
     output.append("  size_t capacity;\n");
-    output.append("  size_t *buckets;\n");
+    // Zero when empty, all ones when removed, else 32 bits of the key's hash
+    // above its entry's position, counted from one.
+    output.append("  uint64_t *buckets;\n");
     output.append("  size_t bucketCount;\n");
     output.append("  size_t tombstones;\n");
     output.append("} Z_");
@@ -30390,7 +30392,9 @@ function appendTypeDefinitions(
     output.append(" *values;\n");
     output.append("  size_t length;\n");
     output.append("  size_t capacity;\n");
-    output.append("  size_t *buckets;\n");
+    // Zero when empty, all ones when removed, else 32 bits of the key's hash
+    // above its entry's position, counted from one.
+    output.append("  uint64_t *buckets;\n");
     output.append("  size_t bucketCount;\n");
     output.append("  size_t tombstones;\n");
     output.append("} Z_");
@@ -30670,7 +30674,7 @@ function appendMapRuntime(
       output.append(optionName);
       output.append(";\n\n");
     }
-    output.append("static inline __attribute__((unused)) size_t Z_");
+    output.append("static inline __attribute__((unused)) uint32_t Z_");
     output.append(declaration.name);
     output.append("_hash(");
     output.append(keyType);
@@ -30710,15 +30714,15 @@ function appendMapRuntime(
     output.append(declaration.name);
     output.append(" *self, size_t capacity) {\n");
     output.append("  if (capacity < 8) capacity = 8;\n");
-    output.append("  if (capacity > SIZE_MAX / sizeof(size_t)) abort();\n");
-    output.append("  size_t *buckets = (size_t *)calloc(capacity, sizeof(size_t));\n");
+    output.append("  if (capacity > SIZE_MAX / sizeof(uint64_t)) abort();\n");
+    output.append("  uint64_t *buckets = (uint64_t *)calloc(capacity, sizeof(uint64_t));\n");
     output.append("  if (buckets == NULL) abort();\n");
-    output.append("  for (size_t index = 0; index < self->length; index += 1) {\n");
-    output.append("    size_t slot = Z_");
-    output.append(declaration.name);
-    output.append("_hash(self->entries[index].key_) & (capacity - 1);\n");
+    output.append("  for (size_t index = 0; index < self->bucketCount; index += 1) {\n");
+    output.append("    const uint64_t stored = self->buckets[index];\n");
+    output.append("    if (stored == 0 || stored == UINT64_MAX) continue;\n");
+    output.append("    size_t slot = (size_t)(stored >> 32) & (capacity - 1);\n");
     output.append("    while (buckets[slot] != 0) slot = (slot + 1) & (capacity - 1);\n");
-    output.append("    buckets[slot] = index + 1;\n");
+    output.append("    buckets[slot] = stored;\n");
     output.append("  }\n");
     output.append("  free(self->buckets);\n");
     output.append("  self->buckets = buckets;\n");
@@ -30730,6 +30734,8 @@ function appendMapRuntime(
     output.append("_ensure_capacity(Z_");
     output.append(declaration.name);
     output.append(" *self) {\n");
+    // A bucket holds a position in 32 bits, and all ones marks a removed entry.
+    output.append("  if (self->length >= UINT32_MAX - 1) abort();\n");
     output.append("  if (self->bucketCount == 0) {\n    Z_");
     output.append(declaration.name);
     output.append("_rehash(self, 8);\n    return;\n  }\n");
@@ -30747,15 +30753,16 @@ function appendMapRuntime(
     output.append(keyType);
     output.append(" key) {\n");
     output.append("  if (self->bucketCount == 0) return false;\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(key) & (self->bucketCount - 1);\n");
+    output.append("_hash(key);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     output.append("    if (stored == 0) return false;\n");
-    output.append("    if (stored != SIZE_MAX && Z_");
+    output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key_, key)) return true;\n");
+    output.append("_equal(self->entries[(uint32_t)stored - 1].key_, key)) return true;\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n  return false;\n}\n\n");
     output.append("static inline __attribute__((unused)) Z_");
@@ -30775,11 +30782,12 @@ function appendMapRuntime(
       output.append(ownedOptionName);
       output.append("Tag_none };\n");
     } else output.append("  if (self->bucketCount == 0) return NULL;\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(key) & (self->bucketCount - 1);\n");
+    output.append("_hash(key);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     if (ownedIdentityGet) {
       output.append("    if (stored == 0) return (Z_");
       output.append(ownedOptionName);
@@ -30787,9 +30795,9 @@ function appendMapRuntime(
       output.append(ownedOptionName);
       output.append("Tag_none };\n");
     } else output.append("    if (stored == 0) return NULL;\n");
-    output.append("    if (stored != SIZE_MAX && Z_");
+    output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key_, key)) return ");
+    output.append("_equal(self->entries[(uint32_t)stored - 1].key_, key)) return ");
     if (ownedIdentityGet) {
       output.append("(Z_");
       output.append(ownedOptionName);
@@ -30797,8 +30805,8 @@ function appendMapRuntime(
       output.append(ownedOptionName);
       output.append("Tag_some, .payload = { .some = Z_");
       output.append(declaration.valueType.name);
-      output.append("_retain(self->entries[stored - 1].value_) } }");
-    } else output.append("&(self->entries[stored - 1].value_)");
+      output.append("_retain(self->entries[(uint32_t)stored - 1].value_) } }");
+    } else output.append("&(self->entries[(uint32_t)stored - 1].value_)");
     output.append(";\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     if (ownedIdentityGet) {
@@ -30820,18 +30828,19 @@ function appendMapRuntime(
     output.append("  Z_");
     output.append(declaration.name);
     output.append("_ensure_capacity(self);\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(key) & (self->bucketCount - 1);\n");
+    output.append("_hash(key);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  size_t available = SIZE_MAX;\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     output.append("    if (stored == 0) break;\n");
-    output.append("    if (stored == SIZE_MAX) {\n");
+    output.append("    if (stored == UINT64_MAX) {\n");
     output.append("      if (available == SIZE_MAX) available = slot;\n");
-    output.append("    } else if (Z_");
+    output.append("    } else if ((stored >> 32) == hash && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key_, key)) {\n");
+    output.append("_equal(self->entries[(uint32_t)stored - 1].key_, key)) {\n");
     if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
       output.append("      Z_");
       output.append(declaration.keyType.name);
@@ -30843,12 +30852,12 @@ function appendMapRuntime(
       output.append("      Z_");
       output.append(declaration.valueType.name);
       if (declaration.valueType.kind == LoweredTypeKind.classType) {
-        output.append("_release(self->entries[stored - 1].value_);\n");
-      } else output.append("_deinit(&self->entries[stored - 1].value_);\n");
+        output.append("_release(self->entries[(uint32_t)stored - 1].value_);\n");
+      } else output.append("_deinit(&self->entries[(uint32_t)stored - 1].value_);\n");
     }
     if (declaration.cxxValues) {
-      output.append("      self->entries[stored - 1].value_ = std::move_if_noexcept(value);\n");
-    } else output.append("      self->entries[stored - 1].value_ = value;\n");
+      output.append("      self->entries[(uint32_t)stored - 1].value_ = std::move_if_noexcept(value);\n");
+    } else output.append("      self->entries[(uint32_t)stored - 1].value_ = value;\n");
     output.append("      return;\n    }\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n");
@@ -30894,7 +30903,7 @@ function appendMapRuntime(
       output.append("_Entry){ .key_ = key, .value_ = value };\n");
     }
     output.append("  self->length += 1;\n");
-    output.append("  self->buckets[slot] = self->length;\n");
+    output.append("  self->buckets[slot] = ((uint64_t)hash << 32) | self->length;\n");
     output.append("}\n\n");
     if (supportsRemove) {
       output.append("static __attribute__((unused)) Z_");
@@ -30910,16 +30919,17 @@ function appendMapRuntime(
         ? `Z_${ownedOptionName}::make_none()`
         : `(Z_${ownedOptionName}){ .tag = Z_${ownedOptionName}Tag_none }`;
       output.append(`  if (self->bucketCount == 0) return ${noneOption};\n`);
-      output.append("  size_t slot = Z_");
+      output.append("  const uint32_t hash = Z_");
       output.append(declaration.name);
-      output.append("_hash(key) & (self->bucketCount - 1);\n");
+      output.append("_hash(key);\n");
+      output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
       output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-      output.append("    const size_t stored = self->buckets[slot];\n");
+      output.append("    const uint64_t stored = self->buckets[slot];\n");
       output.append("    if (stored == 0) break;\n");
-      output.append("    if (stored != SIZE_MAX && Z_");
+      output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
       output.append(declaration.name);
-      output.append("_equal(self->entries[stored - 1].key_, key)) {\n");
-      output.append("      const size_t entry = stored - 1;\n");
+      output.append("_equal(self->entries[(uint32_t)stored - 1].key_, key)) {\n");
+      output.append("      const size_t entry = (uint32_t)stored - 1;\n");
       output.append("      const size_t last = self->length - 1;\n");
       if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
         output.append("      Z_");
@@ -30933,18 +30943,19 @@ function appendMapRuntime(
       if (declaration.cxxValues) {
         output.append(" value = std::move_if_noexcept(self->entries[entry].value_);\n");
       } else output.append(" value = self->entries[entry].value_;\n");
-      output.append("      self->buckets[slot] = SIZE_MAX;\n");
+      output.append("      self->buckets[slot] = UINT64_MAX;\n");
       output.append("      self->tombstones += 1;\n");
       output.append("      if (entry != last) {\n");
       if (declaration.cxxValues) {
         output.append("        self->entries[entry] = std::move_if_noexcept(self->entries[last]);\n");
       } else output.append("        self->entries[entry] = self->entries[last];\n");
-      output.append("        size_t movedSlot = Z_");
+      output.append("        const uint32_t movedHash = Z_");
       output.append(declaration.name);
-      output.append("_hash(self->entries[entry].key_) & (self->bucketCount - 1);\n");
+      output.append("_hash(self->entries[entry].key_);\n");
+      output.append("        size_t movedSlot = movedHash & (self->bucketCount - 1);\n");
       output.append("        for (size_t movedProbe = 0; movedProbe < self->bucketCount; movedProbe += 1) {\n");
-      output.append("          if (self->buckets[movedSlot] == self->length) {\n");
-      output.append("            self->buckets[movedSlot] = entry + 1;\n");
+      output.append("          if ((uint32_t)self->buckets[movedSlot] == self->length) {\n");
+      output.append("            self->buckets[movedSlot] = ((uint64_t)movedHash << 32) | (entry + 1);\n");
       output.append("            break;\n");
       output.append("          }\n");
       output.append("          movedSlot = (movedSlot + 1) & (self->bucketCount - 1);\n");
@@ -30976,16 +30987,17 @@ function appendMapRuntime(
     output.append(keyType);
     output.append(" key) {\n");
     output.append("  if (self->bucketCount == 0) return false;\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(key) & (self->bucketCount - 1);\n");
+    output.append("_hash(key);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     output.append("    if (stored == 0) return false;\n");
-    output.append("    if (stored != SIZE_MAX && Z_");
+    output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->entries[stored - 1].key_, key)) {\n");
-    output.append("      const size_t entry = stored - 1;\n");
+    output.append("_equal(self->entries[(uint32_t)stored - 1].key_, key)) {\n");
+    output.append("      const size_t entry = (uint32_t)stored - 1;\n");
     output.append("      const size_t last = self->length - 1;\n");
     if (loweredTypeNeedsDeinit(program, declaration.keyType)) {
       output.append("      Z_");
@@ -31001,18 +31013,19 @@ function appendMapRuntime(
         output.append("_release(self->entries[entry].value_);\n");
       } else output.append("_deinit(&self->entries[entry].value_);\n");
     }
-    output.append("      self->buckets[slot] = SIZE_MAX;\n");
+    output.append("      self->buckets[slot] = UINT64_MAX;\n");
     output.append("      self->tombstones += 1;\n");
     output.append("      if (entry != last) {\n");
     if (declaration.cxxValues) {
       output.append("        self->entries[entry] = std::move_if_noexcept(self->entries[last]);\n");
     } else output.append("        self->entries[entry] = self->entries[last];\n");
-    output.append("        size_t movedSlot = Z_");
+    output.append("        const uint32_t movedHash = Z_");
     output.append(declaration.name);
-    output.append("_hash(self->entries[entry].key_) & (self->bucketCount - 1);\n");
+    output.append("_hash(self->entries[entry].key_);\n");
+    output.append("        size_t movedSlot = movedHash & (self->bucketCount - 1);\n");
     output.append("        for (size_t movedProbe = 0; movedProbe < self->bucketCount; movedProbe += 1) {\n");
-    output.append("          if (self->buckets[movedSlot] == self->length) {\n");
-    output.append("            self->buckets[movedSlot] = entry + 1;\n");
+    output.append("          if ((uint32_t)self->buckets[movedSlot] == self->length) {\n");
+    output.append("            self->buckets[movedSlot] = ((uint64_t)movedHash << 32) | (entry + 1);\n");
     output.append("            break;\n");
     output.append("          }\n");
     output.append("          movedSlot = (movedSlot + 1) & (self->bucketCount - 1);\n");
@@ -31049,7 +31062,7 @@ function appendMapRuntime(
     }
     if (declaration.cxxValues) output.append("    std::destroy_at(&self->entries[self->length]);\n");
     output.append("  }\n");
-    output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(size_t));\n");
+    output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(uint64_t));\n");
     output.append("  self->tombstones = 0;\n");
     output.append("}\n\n");
   }
@@ -31138,7 +31151,7 @@ function appendSetRuntime(
     for (const enumeration of program.enums) {
       if (enumeration.name == optionName) supportsRemove = true;
     }
-    output.append("static inline __attribute__((unused)) size_t Z_");
+    output.append("static inline __attribute__((unused)) uint32_t Z_");
     output.append(declaration.name);
     output.append("_hash(");
     output.append(elementType);
@@ -31178,15 +31191,15 @@ function appendSetRuntime(
     output.append(declaration.name);
     output.append(" *self, size_t capacity) {\n");
     output.append("  if (capacity < 8) capacity = 8;\n");
-    output.append("  if (capacity > SIZE_MAX / sizeof(size_t)) abort();\n");
-    output.append("  size_t *buckets = (size_t *)calloc(capacity, sizeof(size_t));\n");
+    output.append("  if (capacity > SIZE_MAX / sizeof(uint64_t)) abort();\n");
+    output.append("  uint64_t *buckets = (uint64_t *)calloc(capacity, sizeof(uint64_t));\n");
     output.append("  if (buckets == NULL) abort();\n");
-    output.append("  for (size_t index = 0; index < self->length; index += 1) {\n");
-    output.append("    size_t slot = Z_");
-    output.append(declaration.name);
-    output.append("_hash(self->values[index]) & (capacity - 1);\n");
+    output.append("  for (size_t index = 0; index < self->bucketCount; index += 1) {\n");
+    output.append("    const uint64_t stored = self->buckets[index];\n");
+    output.append("    if (stored == 0 || stored == UINT64_MAX) continue;\n");
+    output.append("    size_t slot = (size_t)(stored >> 32) & (capacity - 1);\n");
     output.append("    while (buckets[slot] != 0) slot = (slot + 1) & (capacity - 1);\n");
-    output.append("    buckets[slot] = index + 1;\n");
+    output.append("    buckets[slot] = stored;\n");
     output.append("  }\n");
     output.append("  free(self->buckets);\n");
     output.append("  self->buckets = buckets;\n");
@@ -31197,6 +31210,8 @@ function appendSetRuntime(
     output.append("_ensure_capacity(Z_");
     output.append(declaration.name);
     output.append(" *self) {\n");
+    // A bucket holds a position in 32 bits, and all ones marks a removed entry.
+    output.append("  if (self->length >= UINT32_MAX - 1) abort();\n");
     output.append("  if (self->bucketCount == 0) {\n    Z_");
     output.append(declaration.name);
     output.append("_rehash(self, 8);\n    return;\n  }\n");
@@ -31213,15 +31228,16 @@ function appendSetRuntime(
     output.append(elementType);
     output.append(" value) {\n");
     output.append("  if (self->bucketCount == 0) return false;\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(value) & (self->bucketCount - 1);\n");
+    output.append("_hash(value);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     output.append("    if (stored == 0) return false;\n");
-    output.append("    if (stored != SIZE_MAX && Z_");
+    output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->values[stored - 1], value)) return true;\n");
+    output.append("_equal(self->values[(uint32_t)stored - 1], value)) return true;\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n  return false;\n}\n\n");
     output.append("static __attribute__((unused)) bool Z_");
@@ -31234,18 +31250,19 @@ function appendSetRuntime(
     output.append("  Z_");
     output.append(declaration.name);
     output.append("_ensure_capacity(self);\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(value) & (self->bucketCount - 1);\n");
+    output.append("_hash(value);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  size_t available = SIZE_MAX;\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     output.append("    if (stored == 0) break;\n");
-    output.append("    if (stored == SIZE_MAX) {\n");
+    output.append("    if (stored == UINT64_MAX) {\n");
     output.append("      if (available == SIZE_MAX) available = slot;\n");
-    output.append("    } else if (Z_");
+    output.append("    } else if ((stored >> 32) == hash && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->values[stored - 1], value)) {\n");
+    output.append("_equal(self->values[(uint32_t)stored - 1], value)) {\n");
     if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
       output.append("      Z_");
       output.append(declaration.elementType.name);
@@ -31275,7 +31292,7 @@ function appendSetRuntime(
     output.append("    self->capacity = next;\n  }\n");
     output.append("  self->values[self->length] = value;\n");
     output.append("  self->length += 1;\n");
-    output.append("  self->buckets[slot] = self->length;\n");
+    output.append("  self->buckets[slot] = ((uint64_t)hash << 32) | self->length;\n");
     output.append("  return true;\n}\n\n");
     if (supportsRemove) {
       output.append("static __attribute__((unused)) Z_");
@@ -31292,29 +31309,31 @@ function appendSetRuntime(
       output.append("){ .tag = Z_");
       output.append(optionName);
       output.append("Tag_none };\n");
-      output.append("  size_t slot = Z_");
+      output.append("  const uint32_t hash = Z_");
       output.append(declaration.name);
-      output.append("_hash(value) & (self->bucketCount - 1);\n");
+      output.append("_hash(value);\n");
+      output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
       output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-      output.append("    const size_t stored = self->buckets[slot];\n");
+      output.append("    const uint64_t stored = self->buckets[slot];\n");
       output.append("    if (stored == 0) break;\n");
-      output.append("    if (stored != SIZE_MAX && Z_");
+      output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
       output.append(declaration.name);
-      output.append("_equal(self->values[stored - 1], value)) {\n");
-      output.append("      const size_t entry = stored - 1;\n");
+      output.append("_equal(self->values[(uint32_t)stored - 1], value)) {\n");
+      output.append("      const size_t entry = (uint32_t)stored - 1;\n");
       output.append("      const size_t last = self->length - 1;\n");
       output.append("      ");
       output.append(elementType);
       output.append(" removed = self->values[entry];\n");
-      output.append("      self->buckets[slot] = SIZE_MAX;\n");
+      output.append("      self->buckets[slot] = UINT64_MAX;\n");
       output.append("      self->tombstones += 1;\n");
       output.append("      if (entry != last) {\n");
       output.append("        self->values[entry] = self->values[last];\n");
-      output.append("        size_t movedSlot = Z_");
+      output.append("        const uint32_t movedHash = Z_");
       output.append(declaration.name);
-      output.append("_hash(self->values[entry]) & (self->bucketCount - 1);\n");
+      output.append("_hash(self->values[entry]);\n");
+      output.append("        size_t movedSlot = movedHash & (self->bucketCount - 1);\n");
       output.append("        for (size_t movedProbe = 0; movedProbe < self->bucketCount; movedProbe += 1) {\n");
-      output.append("          if (self->buckets[movedSlot] == self->length) { self->buckets[movedSlot] = entry + 1; break; }\n");
+      output.append("          if ((uint32_t)self->buckets[movedSlot] == self->length) { self->buckets[movedSlot] = ((uint64_t)movedHash << 32) | (entry + 1); break; }\n");
       output.append("          movedSlot = (movedSlot + 1) & (self->bucketCount - 1);\n");
       output.append("        }\n      }\n");
       output.append("      self->length = last;\n");
@@ -31340,31 +31359,33 @@ function appendSetRuntime(
     output.append(elementType);
     output.append(" value) {\n");
     output.append("  if (self->bucketCount == 0) return false;\n");
-    output.append("  size_t slot = Z_");
+    output.append("  const uint32_t hash = Z_");
     output.append(declaration.name);
-    output.append("_hash(value) & (self->bucketCount - 1);\n");
+    output.append("_hash(value);\n");
+    output.append("  size_t slot = hash & (self->bucketCount - 1);\n");
     output.append("  for (size_t probe = 0; probe < self->bucketCount; probe += 1) {\n");
-    output.append("    const size_t stored = self->buckets[slot];\n");
+    output.append("    const uint64_t stored = self->buckets[slot];\n");
     output.append("    if (stored == 0) return false;\n");
-    output.append("    if (stored != SIZE_MAX && Z_");
+    output.append("    if ((stored >> 32) == hash && stored != UINT64_MAX && Z_");
     output.append(declaration.name);
-    output.append("_equal(self->values[stored - 1], value)) {\n");
-    output.append("      const size_t entry = stored - 1;\n");
+    output.append("_equal(self->values[(uint32_t)stored - 1], value)) {\n");
+    output.append("      const size_t entry = (uint32_t)stored - 1;\n");
     output.append("      const size_t last = self->length - 1;\n");
     if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
       output.append("      Z_");
       output.append(declaration.elementType.name);
       output.append("_deinit(&self->values[entry]);\n");
     }
-    output.append("      self->buckets[slot] = SIZE_MAX;\n");
+    output.append("      self->buckets[slot] = UINT64_MAX;\n");
     output.append("      self->tombstones += 1;\n");
     output.append("      if (entry != last) {\n");
     output.append("        self->values[entry] = self->values[last];\n");
-    output.append("        size_t movedSlot = Z_");
+    output.append("        const uint32_t movedHash = Z_");
     output.append(declaration.name);
-    output.append("_hash(self->values[entry]) & (self->bucketCount - 1);\n");
+    output.append("_hash(self->values[entry]);\n");
+    output.append("        size_t movedSlot = movedHash & (self->bucketCount - 1);\n");
     output.append("        for (size_t movedProbe = 0; movedProbe < self->bucketCount; movedProbe += 1) {\n");
-    output.append("          if (self->buckets[movedSlot] == self->length) { self->buckets[movedSlot] = entry + 1; break; }\n");
+    output.append("          if ((uint32_t)self->buckets[movedSlot] == self->length) { self->buckets[movedSlot] = ((uint64_t)movedHash << 32) | (entry + 1); break; }\n");
     output.append("          movedSlot = (movedSlot + 1) & (self->bucketCount - 1);\n");
     output.append("        }\n      }\n");
     output.append("      self->length = last;\n      return true;\n    }\n");
@@ -31382,7 +31403,7 @@ function appendSetRuntime(
       output.append("_deinit(&self->values[self->length]);\n");
     }
     output.append("  }\n");
-    output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(size_t));\n");
+    output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(uint64_t));\n");
     output.append("  self->tombstones = 0;\n}\n\n");
   }
 }
@@ -33001,6 +33022,46 @@ function appendCheckedUnsignedIntegerRuntime(
   output.append(") abort();\n  return left >> right;\n}\n\n");
 }
 
+function appendCheckedSignedIntegerRuntime(
+  inout output: TextBuffer, in name: String, in nativeType: String, in minimum: String
+): void {
+  output.append(`static inline __attribute__((unused)) ${nativeType} z_stage1_checked_add_${name}(${nativeType} left, ${nativeType} right) {
+  ${nativeType} result;
+  if (__builtin_add_overflow(left, right, &result)) abort();
+  return result;
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_subtract_${name}(${nativeType} left, ${nativeType} right) {
+  ${nativeType} result;
+  if (__builtin_sub_overflow(left, right, &result)) abort();
+  return result;
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_multiply_${name}(${nativeType} left, ${nativeType} right) {
+  ${nativeType} result;
+  if (__builtin_mul_overflow(left, right, &result)) abort();
+  return result;
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_divide_${name}(${nativeType} left, ${nativeType} right) {
+  if (right == 0 || (left == ${minimum} && right == -1)) abort();
+  return (${nativeType})(left / right);
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_remainder_${name}(${nativeType} left, ${nativeType} right) {
+  if (right == 0 || (left == ${minimum} && right == -1)) abort();
+  return (${nativeType})(left % right);
+}
+
+static inline __attribute__((unused)) ${nativeType} z_stage1_checked_negate_${name}(${nativeType} value) {
+  ${nativeType} result;
+  if (__builtin_sub_overflow((${nativeType})0, value, &result)) abort();
+  return result;
+}
+
+`);
+}
+
 function appendCheckedSignedShiftRuntime(
   inout output: TextBuffer, in name: String, in nativeType: String
 ): void {
@@ -34423,6 +34484,9 @@ function emitLoweredC(
   output.append("  if (right >= sizeof(size_t) * 8) abort();\n");
   output.append("  return left >> right;\n");
   output.append("}\n\n");
+  appendCheckedSignedIntegerRuntime(inout output, "i8", "int8_t", "INT8_MIN");
+  appendCheckedSignedIntegerRuntime(inout output, "i16", "int16_t", "INT16_MIN");
+  appendCheckedSignedIntegerRuntime(inout output, "isize", "intptr_t", "INTPTR_MIN");
   appendCheckedSignedShiftRuntime(inout output, "i8", "int8_t");
   appendCheckedSignedShiftRuntime(inout output, "i16", "int16_t");
   appendCheckedSignedShiftRuntime(inout output, "i32", "int32_t");
@@ -34570,28 +34634,33 @@ function emitLoweredC(
   output.append("static inline __attribute__((unused)) Z_Hasher z_hasher_new(void) {\n");
   output.append("  return (Z_Hasher){ .state = UINT64_C(14695981039346656037) };\n");
   output.append("}\n\n");
-  output.append("static inline __attribute__((unused)) void z_hasher_add_bytes(Z_Hasher *self, const char *bytes, size_t length) {\n");
-  output.append("  for (size_t index = 0; index < length; index += 1) {\n");
-  output.append("    self->state ^= (unsigned char)bytes[index];\n");
-  output.append("    self->state *= UINT64_C(1099511628211);\n");
-  output.append("  }\n}\n\n");
   output.append("static inline __attribute__((unused)) void z_hasher_add_u64(Z_Hasher *self, uint64_t value) {\n");
-  output.append("  unsigned char bytes[8];\n");
-  output.append("  for (size_t index = 0; index < 8; index += 1) bytes[index] = (unsigned char)(value >> (index * 8));\n");
-  output.append("  z_hasher_add_bytes(self, (const char *)bytes, 8);\n");
+  output.append("  value *= UINT64_C(0xff51afd7ed558ccd);\n");
+  output.append("  value ^= value >> 32;\n");
+  output.append("  self->state = (self->state ^ value) * UINT64_C(0x9e3779b97f4a7c15);\n");
+  output.append("  self->state ^= self->state >> 29;\n");
   output.append("}\n\n");
   output.append("static inline __attribute__((unused)) void z_hasher_add_string(Z_Hasher *self, Z_String value) {\n");
   output.append("  z_hasher_add_u64(self, (uint64_t)value.length);\n");
-  output.append("  z_hasher_add_bytes(self, value.data != NULL ? value.data : \"\", value.length);\n");
+  output.append("  uint64_t word = 0;\n");
+  output.append("  size_t index = 0;\n");
+  output.append("  for (; value.length - index >= 8; index += 8) {\n");
+  output.append("    memcpy(&word, value.data + index, 8);\n");
+  output.append("    z_hasher_add_u64(self, word);\n");
+  output.append("  }\n");
+  output.append("  if (index == value.length) return;\n");
+  output.append("  word = 0;\n");
+  output.append("  for (; index < value.length; index += 1) word = (word << 8) | (unsigned char)value.data[index];\n");
+  output.append("  z_hasher_add_u64(self, word);\n");
   output.append("}\n\n");
-  output.append("static inline __attribute__((unused)) size_t z_hasher_finish(Z_Hasher self) {\n");
+  output.append("static inline __attribute__((unused)) uint32_t z_hasher_finish(Z_Hasher self) {\n");
   output.append("  uint64_t hash = self.state;\n");
   output.append("  hash ^= hash >> 33;\n");
   output.append("  hash *= UINT64_C(0xff51afd7ed558ccd);\n");
   output.append("  hash ^= hash >> 33;\n");
   output.append("  hash *= UINT64_C(0xc4ceb9fe1a85ec53);\n");
   output.append("  hash ^= hash >> 33;\n");
-  output.append("  return (size_t)hash;\n");
+  output.append("  return (uint32_t)(hash >> 32);\n");
   output.append("}\n\n");
   output.append("static inline __attribute__((unused)) void z_string_reserve(Z_String *self, size_t additional) {\n");
   output.append("  if (additional > SIZE_MAX - self->length - 1) abort();\n");

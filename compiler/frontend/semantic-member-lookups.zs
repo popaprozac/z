@@ -104,6 +104,7 @@ export struct NativeFieldShape {
   optionalField: boolean;
   foreignUnion: boolean;
   nativeSubclassStorage: boolean = false;
+  foreignSize: boolean = false;
   viewLifetime: String;
   objectiveCGetter: String = "";
   objectiveCSetter: String = "";
@@ -580,6 +581,7 @@ export function aggregateFieldShape(
                 readonlyField: field.readonlyField,
                 optionalField: field.optionalField,
                 nativeSubclassStorage: signature.foreignKind == "objcSubclass" && field.objectiveCGetter.byteLength == 0,
+                foreignSize: field.foreignSize,
                 foreignUnion: signature.foreignKind == "union"
                   || (
                     signature.foreignKind == "record"

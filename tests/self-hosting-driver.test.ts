@@ -2388,6 +2388,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     // stopped the compiler.
     ["Label(1)", "Label construction requires one object literal"],
     ["Label(1, 2)", "Label construction requires one object literal"],
+    // One given nothing at all was built with every field zero.
+    ["Label()", 'missing field "length" when constructing Label'],
     ["count(Array<Sized>(Label((): i32 => 1)))", "name the fields, as in Label({ length: ... })"],
   ] as const) {
     writeFileSync(typeCallVariant, [
@@ -4990,6 +4992,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
   assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
+  // Text was read as if it named a type: some of it stopped the compiler.
+  const textLikeTypesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-text-like-types.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(textLikeTypesRun.status, 0, textLikeTypesRun.stderr);
+  assert.equal(textLikeTypesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "日本語のテキスト x[3] Map<String, Missing> 2", "héllo 日本 😀! x[3] 2 Set<Missing>",
+    "Missing[4]日本語のテキスト", "",
+  ].join("\n"));
   // math.toF32 rounds an f64 to the nearest f32, where f32(x) stops the
   // program on an inexact one: Stage 0 is frozen without it.
   const mathToF32Run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-to-f32.zs")], {
@@ -7003,6 +7014,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(byteBuffersRun.status, 0, byteBuffersRun.stderr);
   assert.equal(byteBuffersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${byteBuffers}.txt`, "utf8"));
+  // Maps and Sets that grow, lose entries, and reuse their places.
+  const collections = resolve(projectRoot, "tests/fixtures/native-hash-collections");
+  const collectionsRun = spawnSync(driver, ["run", `${collections}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(collectionsRun.status, 0, collectionsRun.stderr);
+  assert.equal(
+    collectionsRun.stdout.split("\n").filter((line) => !/^(compiled|cache hit)/.test(line)).join("\n"),
+    readFileSync(`${collections}.txt`, "utf8"),
+  );
   // C's `long` types, named or behind a pointer: as a status, a number C reads
   // or fills, and beside a handle filled through a named pointer type.
   const integerTypes = resolve(projectRoot, "tests/fixtures/native-integer-types");
@@ -7023,6 +7044,25 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(otherSystemBuild.status, 0, otherSystemBuild.stderr);
   const otherSystemRun = spawnSync(otherSystem, [], { encoding: "utf8", timeout: 60_000 });
   assert.equal(otherSystemRun.stdout, readFileSync(`${integerTypes}.txt`, "utf8"));
+  // Math in every integer type, next to its limits and past them.
+  const arithmetic = resolve(projectRoot, "tests/fixtures/native-integer-arithmetic");
+  const arithmeticProgram = resolve(directory, "integer-arithmetic");
+  const arithmeticBuild = spawnSync(driver, ["build", `${arithmetic}.zs`, arithmeticProgram], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(arithmeticBuild.status, 0, arithmeticBuild.stderr);
+  const arithmeticRun = spawnSync(arithmeticProgram, [], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(arithmeticRun.status, 0, arithmeticRun.stderr);
+  assert.equal(arithmeticRun.stdout, readFileSync(`${arithmetic}.txt`, "utf8"));
+  for (const type of ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]) {
+    const operations = ["add", "subtract", "multiply", "divide", "remainder"];
+    if (type.startsWith("i")) operations.push("negate");
+    for (const operation of operations) {
+      const past = spawnSync(arithmeticProgram, [`${type}-${operation}`], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(past.signal, "SIGABRT", `${type}-${operation} printed ${past.stdout}`);
+      assert.equal(past.stdout, "");
+    }
+  }
   // Handles that are all `void *` to C, whose release may take fixed numbers,
   // and UTF-16 text, with and without a declaration.
   const untypedHandles = resolve(projectRoot, "tests/fixtures/native-untyped-handles");
@@ -7055,6 +7095,48 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     });
     assert.equal(refused.status, 1, changed || body);
     assert.match(refused.stderr, message, changed || body);
+  }
+  // A C struct that Z writes the size of, and whose other fields start at zero.
+  const partialStructs = resolve(projectRoot, "tests/fixtures/native-partial-structs");
+  const partialStructsRun = spawnSync(driver, ["run", `${partialStructs}.zs`], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(partialStructsRun.status, 0, partialStructsRun.stderr);
+  assert.equal(partialStructsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${partialStructs}.txt`, "utf8"));
+  const partialProject = resolve(directory, "partial-structs");
+  mkdirSync(partialProject);
+  const partialHeader = readFileSync(`${partialStructs}.h`, "utf8");
+  const partialContract = readFileSync(`${partialStructs}.h.zd`, "utf8");
+  const timingFacts = "size bytes;\n    zero;";
+  for (const [written, changed, body, message, header = partialHeader] of [
+    ["", "", "const timing = native.Timing({ bytes: 4 });", /Z sets "bytes" to the size of native\.Timing; leave it out/],
+    ["", "", "let timing = native.Timing();\n  timing.bytes = 4;", /cannot assign to readonly field "bytes"/],
+    ["", "", "const corner = native.Corner({ x: 1 });", /missing field "y" when constructing native\.Corner/],
+    [timingFacts, "zero;\n    zero;", "", /foreign type "Timing" cannot declare zero more than once/],
+    [timingFacts, "size bytes;\n    size rate;", "", /foreign type "Timing" cannot declare size more than once/],
+    [timingFacts, "size bytes;", "", /"Timing" has a field that Z has no type for; declare `zero;` too, so that it starts at zero/],
+    [timingFacts, "size scale;\n    zero;", "", /"Timing" has no integer field "scale" to hold its size/],
+    [timingFacts, "size label;\n    zero;", "", /"Timing" has no integer field "label" to hold its size/],
+    [timingFacts, "size missing;\n    zero;", "", /"Timing" has no integer field "missing" to hold its size/],
+    [timingFacts, "zero;\n    move;\n    deinit timing_close;", "", /foreign type "Timing" declares size or zero, which are for a plain C struct/],
+    ["export type Panel { zero; }", "export type Border { zero; }", "", /size and zero are for a C struct, and "Border" is not one/],
+    ["export type Panel { zero; }", "export type Missing { zero; }", "", /declaration names unknown foreign type "Missing"/],
+    ["", "", "", /"Timing" cannot start at zero: the header says that "label" is never null/,
+      partialHeader.replace("const char *label;", "const char *_Nonnull label;")],
+    ["", "", "", /"Panel" cannot start at zero: the header says that "corner\.owner" is never null/,
+      partialHeader.replace("int32_t y;\n} Corner;", "int32_t y;\n  void *_Nonnull owner;\n} Corner;")],
+  ] as const) {
+    const name = `${changed} ${body} ${message}`;
+    assert.ok(partialContract.includes(written), written);
+    writeFileSync(resolve(partialProject, "native-partial-structs.h"), header);
+    writeFileSync(resolve(partialProject, "native-partial-structs.h.zd"), partialContract.replace(written, changed));
+    writeFileSync(resolve(partialProject, "main.zs"),
+      `import native from "./native-partial-structs.h";\nfunction main(): i32 {\n  ${body}\n  return 0;\n}\n`);
+    const refused = spawnSync(driver, ["check", resolve(partialProject, "main.zs")], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(refused.status, 1, name);
+    assert.match(refused.stderr, message, name);
   }
   // Paths and arguments outside ASCII, from a directory whose name is too.
   const unicodePaths = resolve(directory, "mein café 日本 😀");
@@ -8412,7 +8494,7 @@ test("follows Stage 0 on C++ values through the standalone native driver", () =>
     ["move;\n    deinit;\n  }\n  export type zcpp.UniqueValue {\n    move;\n    deinit;", '6:15: error[Z0801]: foreign type "zcpp.UniqueValue" is declared more than once'],
     ["move;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare deterministic deinit'],
     ["deinit;", '2:10: error[Z0801]: foreign value type "zcpp.UniqueValue" must declare copy or move'],
-    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "claim", "thread", "project", or "discriminant" in foreign type contract, found "flip"'],
+    ["move;\n    deinit;\n    flip;", '5:5: error[Z0801]: expected "copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant", "size", or "zero" in foreign type contract, found "flip"'],
     ["move;\n    deinit;\n    thread {\n      transfer;\n      share;\n    }", '7:7: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract cannot declare both transfer and share; share already implies transfer'],
     ["move;\n    deinit;\n    thread {\n      deinit;\n    }", '5:5: error[Z0801]: foreign type "zcpp.UniqueValue" thread contract requires transfer or share'],
   ]) {
@@ -10708,7 +10790,18 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   const foreign = resolve(project, ".z-cache/foreign");
   // Windows spells a path either way, and only the length is recorded.
   // Only the native reader says that a function returns a named `void *`.
+  // Only the native reader says that a field's pointer is never null: its type
+  // follows two numbers and its name, each text after its length in 16 digits.
+  const plainField = (line: string) => {
+    const type = 49 + Number.parseInt(line.slice(33, 49), 16);
+    const length = Number.parseInt(line.slice(type, type + 16), 16);
+    const written = line.slice(type + 16, type + 16 + length);
+    if (!written.endsWith(" _Nonnull")) return line;
+    const plain = written.slice(0, -" _Nonnull".length);
+    return `${line.slice(0, type)}${plain.length.toString(16).padStart(16, "0")}${plain}${line.slice(type + 16 + length)}`;
+  };
   const spelled = (text: string) => text.replaceAll("\\", "/")
+    .replace(/^D.*/gm, plainField)
     .replace(/^(O.*)1000000000000000(?:6void \*|cconst void \*)/gm, (_, line: string) => `${line}0`);
   const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
     // Only the native reader says which classes any thread may use.

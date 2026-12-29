@@ -13229,28 +13229,15 @@ function checkedIntegerTypeName(
 ): String {
   match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(name) => {
-      if ((tree.nodes[index].value == "<<" || tree.nodes[index].value == ">>")
-        && isIntegerTypeName(name)) return name;
-      if (
-        name == "u8"
-        || name == "u32"
-        || name == "u64"
-        || name == "usize"
-        || name == "i32"
-        || name == "i64"
-      ) return name;
+      if (isIntegerTypeName(name)) return name;
     }
     none => {}
   }
-  let candidate = "i32";
+  // Both operands have one type, so the first that isn't `i32` names it.
   for (const child of tree.nodes[index].children) {
     match (resolvedExpressionTypeName(evidence, tree, child)) {
       some(name) => {
-        if (name == "i64") return name;
-        if (name == "u64") return name;
-        if (name == "usize") candidate = "usize";
-        if (name == "u32" && candidate != "usize") candidate = "u32";
-        if (name == "u8") candidate = "u8";
+        if (isIntegerTypeName(name) && name != "i32") return name;
       }
       none => {}
     }
@@ -13268,17 +13255,13 @@ function checkedIntegerTypeName(
         childOffset
       )) {
         some(name) => {
-          if (name == "i64") return name;
-          if (name == "u64") return name;
-          if (name == "usize") candidate = "usize";
-          if (name == "u32" && candidate != "usize") candidate = "u32";
-          if (name == "u8") candidate = "u8";
+          if (isIntegerTypeName(name) && name != "i32") return name;
         }
         none => {}
       }
     }
   }
-  return move candidate;
+  return "i32";
 }
 
 function importedCallTarget(
@@ -20953,7 +20936,7 @@ function lowerExpressionNode(
       ) {
         match (importedValueStructIndex(importedTypes, constructionName)) {
           some(_) => importedValueConstruction = true;
-          none => {}
+          none => importedValueConstruction = importedStructIsForeign(importedTypes, constructionName);
         }
       }
       if (
@@ -21420,7 +21403,13 @@ function lowerExpressionNode(
             for (const field of imported.fields) {
               if (containsString(labels, field.name)) continue;
               let value: usize = 0;
-              if (field.defaultTarget.byteLength > 0) {
+              if (imported.kind == LoweredTypeKind.foreignStructType) {
+                // C makes a field that its literal leaves out zero, one that Z
+                // has no type for included.
+                if (field.defaultTarget.byteLength == 0) continue;
+                value = pushExpression(inout output, LoweredExpressionKind.foreignValue,
+                  field.defaultTarget, Array<usize>(), Array<String>());
+              } else if (field.defaultTarget.byteLength > 0) {
                 const callee = pushExpression(
                   inout output,
                   LoweredExpressionKind.localValue,
@@ -39487,6 +39476,11 @@ function collectIntrinsicTypeName(
   }
 }
 
+// Text a program writes is never a type, however it reads.
+function isLiteralText(kind: ExpressionKind): boolean {
+  return kind == ExpressionKind.stringExpression || kind == ExpressionKind.templateTextExpression;
+}
+
 function collectArenaIntrinsicEnums(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -39520,6 +39514,7 @@ function collectArenaIntrinsicEnums(
         match (in expression.tree) {
           some(tree) => {
             for (const node of tree.nodes) {
+              if (isLiteralText(node.kind)) continue;
               try collectIntrinsicTypeName(
                 program,
                 importedTypes,
@@ -39564,6 +39559,7 @@ function collectArenaIntrinsicEnums(
         match (in expression.tree) {
           some(tree) => {
             for (const node of tree.nodes) {
+              if (isLiteralText(node.kind)) continue;
               try collectIntrinsicTypeName(
                 program,
                 importedTypes,
@@ -41521,7 +41517,7 @@ function importedTypesForModule(
                 type: fieldType,
                 optionalField: false,
                 borrowedView: false,
-                defaultTarget: "",
+                defaultTarget: field.foreignSize ? `sizeof(${signature.foreignNativeName})` : "",
               }));
             }
             types.push(LoweredImportedType({
