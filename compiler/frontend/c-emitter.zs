@@ -31235,6 +31235,7 @@ function appendTypeDefinitions(
     usesAsyncFunctionType
     || usesTaskScope
     || usesAsyncThreadAwait
+    || usesExecutorHop
   ) {
     output.append("typedef struct Z_AsyncTask Z_AsyncTask;\n");
     output.append("typedef struct Z_AsyncExecutor Z_AsyncExecutor;\n");
@@ -35346,6 +35347,7 @@ function emitLoweredC(
     || usesProcessExecutablePath
     || usesSleep
     || usesMainDelay
+    || programUsesAsyncExternalCompletion(program)
     || programUsesDerivedJson(program)
   ) {
     // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
@@ -35434,7 +35436,7 @@ function emitLoweredC(
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
   if (usesSleep || usesMainDelay) {
-    output.append("#include <time.h>\n");
+    output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n#include <time.h>\n");
   }
   if (programWaitsInMainRunLoop(program)) {
     // The object file asks the linker for CoreFoundation, so a hand-linked
