@@ -295,7 +295,7 @@ ${sequenceAllocation}#if defined(_WIN32)
   s->references = 2;
   s->senders = 1;
   s->capacity = capacity;
-  return (Z___z_Channel_Endpoints_${id}){ .sender = { .storage = s }, .receiver = { .storage = s } };
+  return (Z___z_Channel_Endpoints_${id}){ .sender_ = { .storage = s }, .receiver_ = { .storage = s } };
 }
 `);
   let kinds = Array<String>("Sender", "Receiver", "SyncSender", "SyncReceiver");
@@ -337,7 +337,7 @@ static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_
 ${syncWait}
   if (s->closed) {
     z_channel_${id}_unlock(s);
-    return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value = value } } };
+    return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value_ = value } } };
   }
   s->items[s->tail] = value;
 ${asyncReceive ? "  s->sequences[s->tail] = s->sent++;\n" : ""}  s->tail = (s->tail + 1) % s->capacity;
@@ -386,14 +386,14 @@ ${receivedUnlock}  return (Z___z_Option_${id}){ .tag = Z___z_Option_${id}Tag_som
 function appendOneshotSend(inout output: TextBuffer, in id: String, in value: String, asyncReceive: boolean, asyncSend: boolean): void {
   output.append(`static __attribute__((unused)) Z___z_Channel_OneshotEndpoints_${id} Z___z_Channel_OneshotEndpoints_${id}_oneshot(void) {
   Z___z_Channel_Endpoints_${id} pair = Z___z_Channel_Endpoints_${id}_bounded(1);
-  return (Z___z_Channel_OneshotEndpoints_${id}){ .sender = { .storage = pair.sender.storage }, .receiver = pair.receiver };
+  return (Z___z_Channel_OneshotEndpoints_${id}){ .sender_ = { .storage = pair.sender_.storage }, .receiver_ = pair.receiver_ };
 }
 static __attribute__((unused)) Z___z_Result_void___z_Channel_Closed_${id} Z___z_Channel_OneshotSender_${id}_send(Z___z_Channel_OneshotSender_${id} self, ${value} value) {
   Z_ChannelStorage_${id} *s = self.storage;
   z_channel_${id}_lock(s);
   if (s->closed) {
     z_channel_${id}_unlock(s);
-    return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value = value } } };
+    return (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value_ = value } } };
   }
   s->items[s->tail] = value;
 ${asyncReceive ? "  s->sequences[s->tail] = s->sent++;\n" : ""}  s->tail = (s->tail + 1) % s->capacity;
@@ -564,7 +564,7 @@ function appendSendLeaf(
   const dropValue = drop.byteLength > 0
     ? `  if (frame->value_live) { ${value} *value = &frame->value; ${drop} }\n` : "";
   const dropResult = drop.byteLength > 0
-    ? `  if (frame->result_live && frame->result.tag == Z___z_Result_void___z_Channel_Closed_${id}Tag_failure) { ${value} *value = &frame->result.payload.failure.value; ${drop} }\n`
+    ? `  if (frame->result_live && frame->result.tag == Z___z_Result_void___z_Channel_Closed_${id}Tag_failure) { ${value} *value = &frame->result.payload.failure.value_; ${drop} }\n`
     : "";
   output.append(`// Runs on the leaf's executor thread, as its poll does.
 static void z_channel_${id}_send_request_cancel(Z_AsyncTask *task) {
@@ -599,7 +599,7 @@ ${receiveWaiter}  z_channel_${id}_lock(s);
     task->cancelled = true;
     if (woken) passed = z_channel_${id}_wake_sender(s);
   } else if (s->closed) {
-    frame->result = (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value = frame->value } } };
+    frame->result = (Z___z_Result_void___z_Channel_Closed_${id}){ .tag = Z___z_Result_void___z_Channel_Closed_${id}Tag_failure, .payload = { .failure = { .value_ = frame->value } } };
     frame->value_live = false;
     frame->result_live = true;
   } else if (!(${full})) {

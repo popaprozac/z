@@ -39,7 +39,7 @@ function execute(source: string, stdout: string, repetitions = 1): void {
 test("retains worker TaskScope captures and joins cancellation before main wake cleanup", () => {
   if (process.platform !== "darwin") return;
   const source = fixtureEmission();
-  assert.match(source, /Z_TaskScope_retain\(worker_context->updates\)/);
+  assert.match(source, /Z_TaskScope_retain\(worker_context->updates_\)/);
   assert.match(source, /is_cancellation_requested\(_z_stage1_task_storage\)\) z_stage1_async_request_cancel\(invocation.task\)/);
   // Scope-owned executors need the same external-completion lifecycle as a
   // caller-owned executor when TaskScope and worker joins appear together.
@@ -59,7 +59,7 @@ int main(void) {
   Z_TaskScope *scope = z_stage1_task_scope_new(NULL);
   ${helper}_Context *context = malloc(sizeof(*context));
   if (context == NULL) return 1;
-  context->updates = Z_TaskScope_retain(scope);
+  context->updates_ = Z_TaskScope_retain(scope);
   Z_Task_i32Storage storage = {0};
   storage.context = context;
   storage.cancellation_requested = true;

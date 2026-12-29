@@ -1442,7 +1442,7 @@ test("lends an array to a Slice parameter without giving it away", () => {
     check(source, input);
     const emitted = native("self-host-emit", input);
     assert.equal(emitted.status, 0, emitted.stderr);
-    assert.match(emitted.stdout, /Z___z_Array_i32_deinit\(&grown\)/);
+    assert.match(emitted.stdout, /Z___z_Array_i32_deinit\(&grown_\)/);
     execute(emitted.stdout, "");
     // An async callee outlives the statement that lends: the caller's
     // frame holds the Slice until the callee is joined.

@@ -44,7 +44,7 @@ test("runs native yield frames with branches, loop control, and destructured own
   assert.match(source, /case \d+: goto _z_resume_/);
   assert.match(source, /z_stage1_async_enqueue\(task->executor, task\)/);
   // A field transfer must not disarm the entire source temporary.
-  assert.doesNotMatch(source, /live__z_destructure_\d+ = false, [^\n]*\.selected/);
+  assert.doesNotMatch(source, /live__z_destructure_\d+ = false, [^\n]*\.selected_?/);
   execute(source, expected);
   execute(compileToC(readFileSync(fixture, "utf8"), fixture), expected);
   for (const name of ["async-launch-listener.zs", "async-launch-owned-destructure.zs"]) {
@@ -413,7 +413,7 @@ function main(): i32 { return 0; }`);
       encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     assert.equal(borrowed.status, 0, borrowed.stderr);
-    assert.match(borrowed.stdout, /Z_String const \* _z_binding_message;/);
+    assert.match(borrowed.stdout, /Z_String const \* _z_binding_message_;/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
@@ -441,7 +441,7 @@ int main(void) {
 #if !defined(_WIN32)
   if (pthread_mutex_trylock(&inbox.storage->native) != 0) return 3;
 #endif
-  if (inbox.storage->value.count != 1 || inbox.storage->value.pending.length != 1) return 4;
+  if (inbox.storage->value.count_ != 1 || inbox.storage->value.pending_.length != 1) return 4;
 #if !defined(_WIN32)
   if (pthread_mutex_unlock(&inbox.storage->native) != 0) return 5;
 #endif
