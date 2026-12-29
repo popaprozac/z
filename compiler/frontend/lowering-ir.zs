@@ -468,7 +468,7 @@ export enum LoweredExpressionKind {
   stringIsEmpty,
   stringByteAt,
   stringCopyBytes,
-  stringAffix,
+  stringSearch,
   templateValue,
   arrayEmpty,
   arrayValue,
@@ -20326,15 +20326,11 @@ function lowerExpressionNode(
           );
         }
       }
-      // `text.startsWith(prefix)` and `text.endsWith(suffix)` compare bytes.
-      // Only on a String: a struct may have a method of either name.
-      if (
-        tree.nodes[index].children.length == 2
-        && (
-          tree.nodes[calleeInput].value == "startsWith"
-          || tree.nodes[calleeInput].value == "endsWith"
-        )
-      ) {
+      // `text.startsWith(prefix)`, `text.split(separator)` and the others that
+      // look for one text's bytes in another. Only on a String: a struct may
+      // have a method of the same name.
+      const textSearch = stringSearchHelper(tree.nodes[calleeInput].value);
+      if (tree.nodes[index].children.length == 2 && textSearch.byteLength > 0) {
         const affixInput = tree.nodes[index].children[1];
         const textTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
           some(name) => name;
@@ -20361,11 +20357,10 @@ function lowerExpressionNode(
           // A String a call or a template made is held for the statement.
           if (!textView) text = lendTestText(tree, receiverInput, "String", text, inout output);
           if (!affixView) affix = lendTestText(tree, affixInput, "String", affix, inout output);
-          const comparison = tree.nodes[calleeInput].value == "startsWith" ? "starts_with" : "ends_with";
           return pushExpression(
             inout output,
-            LoweredExpressionKind.stringAffix,
-            comparison,
+            LoweredExpressionKind.stringSearch,
+            textSearch,
             Array<usize>(text, affix),
             Array<String>(textView ? "view" : "value", affixView ? "view" : "value")
           );
@@ -27618,6 +27613,18 @@ function ownConditionalTextArms(
     }
     branch = branch + 1;
   }
+}
+
+// The runtime helper behind each method that looks for one text in another,
+// or "" for any other name.
+function stringSearchHelper(in methodName: String): String {
+  if (methodName == "startsWith") return "starts_with";
+  if (methodName == "endsWith") return "ends_with";
+  if (methodName == "contains") return "contains";
+  if (methodName == "byteIndexOf") return "byte_index_of";
+  if (methodName == "lastByteIndexOf") return "last_byte_index_of";
+  if (methodName == "split") return "split";
+  return "";
 }
 
 // A String a call, a template, or a conditional of them made for an

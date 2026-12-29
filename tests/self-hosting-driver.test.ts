@@ -2173,12 +2173,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       `${hiddenFieldVariant}:2:${column}: error: class "Counter" needs a constructor to initialize ${visibility} field "count"`,
     ), `${visibility}: ${rejection.stderr}`);
   }
-  // String has byteAt, copyBytes, startsWith, and endsWith; any other method
-  // was emitted as written. startsWith and endsWith take a String.
+  // A method String doesn't have was emitted as written, and the ones that look
+  // for a text take a String.
   const stringMethodVariant = resolve(directory, "string-method-variant.zs");
   for (const [call, message] of [
     ["text.reversed()", '3:15: error: String has no method "reversed"'],
     ["text.endsWith(1)", "3:24: error: expected String, found i32"],
+    ["text.contains(1)", "3:24: error: expected String, found i32"],
   ]) {
     writeFileSync(stringMethodVariant, `function main(): i32 {\n  const text = "done";\n  return ${call} ? 0 : 1;\n}\n`);
     const stringMethodRejection = spawnSync(driver, ["check", stringMethodVariant], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -5051,6 +5052,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "true false true false", "true true true false", "false false true true", "true true false false",
     "2 false true true true false", "true false false true true", "true true false", "7 0 true", "chained true", "",
   ].join("\n"));
+  // The searches and `split` work on bytes, as startsWith does, and an empty
+  // separator stops the program: Stage 0 has none of them.
+  const stringSearchFixture = resolve(projectRoot, "tests/fixtures/native-string-search");
+  const stringSearchRun = spawnSync(driver, ["run", `${stringSearchFixture}.zs`], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(stringSearchRun.status, 0, stringSearchRun.stderr);
+  assert.equal(stringSearchRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(`${stringSearchFixture}.txt`, "utf8"));
+  const emptySeparator = resolve(directory, "empty-separator.zs");
+  writeFileSync(emptySeparator, 'function main(): i32 {\n  const text = "a b";\n  const parts = text.split("");\n  return i32(parts.length);\n}\n');
+  const emptySeparatorRun = spawnSync(driver, ["run", emptySeparator], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.notEqual(emptySeparatorRun.status, 0);
+  assert.match(emptySeparatorRun.stderr, /Z runtime error: split needs a separator that is not empty/);
   // A String a call or a template made, compared or read where it stands or
   // written as a template part, is destroyed once (each leaked before):
   // Stage 0 refuses `made(5).byteAt(2)`. So is one, or a key, made for a

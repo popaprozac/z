@@ -318,6 +318,14 @@ export function nativeHandleAddressSignature(in handleType: String): ModuleFunct
   });
 }
 
+// What each search method of a String gives, or "" for any other name.
+function stringSearchResult(in methodName: String): String {
+  if (methodName == "contains") return "boolean";
+  if (methodName == "byteIndexOf" || methodName == "lastByteIndexOf") return "Option<usize>";
+  if (methodName == "split") return "Array<String>";
+  return "";
+}
+
 export function collectionMethodSignature(
   in ownerType: String,
   in methodName: String
@@ -397,6 +405,7 @@ export function collectionMethodSignature(
     }));
   }
   if (ownerType == "String" || ownerType == "TextBuffer") {
+    const searchResult = stringSearchResult(methodName);
     let parameterModes = Array<String>();
     let parameterTypes = Array<String>();
     let returnType = "";
@@ -414,6 +423,10 @@ export function collectionMethodSignature(
       parameterModes.push("in");
       parameterTypes.push("String");
       returnType = "boolean";
+    } else if (ownerType == "String" && searchResult.byteLength > 0) {
+      parameterModes.push("in");
+      parameterTypes.push("String");
+      returnType = copy searchResult;
     } else if (ownerType == "TextBuffer" && methodName == "append") {
       parameterModes.push("in");
       parameterTypes.push("String");
