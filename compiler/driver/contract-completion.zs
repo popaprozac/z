@@ -122,7 +122,7 @@ function offerFacts(in cursor: Cursor, inout matches: Matches): void {
   } else if (block == "module") words = Array<String>("export", "lifetime");
   else if (block == "type" && childTypeBlock(cursor, cursor.enclosing[cursor.at])) words = Array<String>("when");
   else if (block == "type") {
-    words = Array<String>("copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant");
+    words = Array<String>("copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant", "size", "zero");
   } else if (block == "function") words = Array<String>("owned", "borrowed", "unclaimed", "deinit", "project", "invalidates", "callback", "async");
   else if (block == "throws") words = Array<String>("success", "project", "invalidates", "callback");
   else if (block == "callback") words = Array<String>("target", "type", "context", "deinit", "thread", "invoked");
@@ -172,6 +172,8 @@ function factDetail(in word: String): String {
   if (word == "share") return "threads may share it, or the function that takes a reference";
   if (word == "claim") return "the function that takes an unclaimed result";
   if (word == "deinit") return "the function that releases it";
+  if (word == "size") return "the field that holds the struct's own size; Z fills it in";
+  if (word == "zero") return "a program may leave fields out; they are zero";
   if (word == "extends") return "each of these is also one of the type after it";
   if (word == "when") return "how to ask an object whether it is one, or the constant that selects a variant";
   return "contract keyword";
@@ -442,7 +444,7 @@ function offerHeaderNames(
     offerConstants(header, inout matches);
     return true;
   }
-  if ((block == "type" && (before == "project" || before == "discriminant")) || before == "member") {
+  if ((block == "type" && (before == "project" || before == "discriminant" || before == "size")) || before == "member") {
     offerFieldsOf(header, cursor, inout matches);
     return true;
   }

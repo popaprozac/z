@@ -138,6 +138,10 @@ export struct RawForeignTypeContract {
   // `when` test that asks an object whether it is one. Empty when not written.
   parent: String = "";
   test: Array<RawForeignTypeTestTerm> = Array<RawForeignTypeTestTerm>();
+  // `size cbSize;`: the field that holds the struct's own size. `zero;`: a
+  // field that a program leaves out is zero.
+  sizeField: String = "";
+  zero: boolean = false;
 }
 
 // One term of `when f(this, g()) == LIMIT;`, before its operands: `==` has
@@ -275,6 +279,10 @@ export struct NativeForeignTypeContract {
   // over `z_value` that asks an object whether it is one, or "" when nothing can.
   parent: String = "";
   test: String = "";
+  // A C struct that a program may fill in part: the field that Z sets to the
+  // struct's size, and whether every other field may be left out, as zero.
+  sizeField: String = "";
+  zero: boolean = false;
   // A COM interface's methods, and those Z cannot call.
   methods: Array<NativeForeignFunctionContract> = Array<NativeForeignFunctionContract>();
   leftOutMethods: Array<ModuleLeftOutMethod> = Array<ModuleLeftOutMethod>();
@@ -1809,7 +1817,24 @@ function parseType(
   let variants = Array<RawForeignUnionVariant>();
   let fallback = "";
   let fieldProjections = Array<RawForeignFieldProjection>();
+  let sizeField = "";
+  let zero = false;
   while (!atText(cursor, "}")) {
+    if (atText(cursor, "size") || atText(cursor, "zero")) {
+      const sizing = atText(cursor, "size");
+      const partial = sizing ? "size" : "zero";
+      if ((sizing && sizeField.byteLength > 0) || (!sizing && zero)) {
+        throw contractError(
+          cursor,
+          `foreign type "${name}" cannot declare ${partial} more than once`
+        );
+      }
+      cursor.index = cursor.index + 1;
+      if (sizing) sizeField = try expectIdentifier(inout cursor, "the field that holds the struct's size");
+      else zero = true;
+      try expectText(inout cursor, ";");
+      continue;
+    }
     if (atText(cursor, "share") || atText(cursor, "claim")) {
       const sharing = atText(cursor, "share");
       const fact = sharing ? "share" : "claim";
@@ -1907,7 +1932,7 @@ function parseType(
     if (fact != "copy" && fact != "move" && fact != "deinit") {
       throw contractError(
         cursor,
-        `expected "copy", "move", "deinit", "share", "claim", "thread", "project", or "discriminant" in foreign type contract, found "${fact}"`
+        `expected "copy", "move", "deinit", "share", "claim", "thread", "project", "discriminant", "size", or "zero" in foreign type contract, found "${fact}"`
       );
     }
     let duplicate = false;
@@ -1933,6 +1958,34 @@ function parseType(
     try expectText(inout cursor, ";");
   }
   try expectText(inout cursor, "}");
+  if (sizeField.byteLength > 0 || zero) {
+    if (
+      copyable || movable || deinitDeclared || threadDeclared
+      || share.byteLength > 0 || claim.byteLength > 0
+      || discriminantMember.byteLength > 0 || fieldProjections.length > 0
+    ) {
+      throw contractErrorAt(
+        cursor,
+        typeLine,
+        typeColumn,
+        `foreign type "${name}" declares size or zero, which are for a plain C struct; it accepts only those and \`@thread(main)\``
+      );
+    }
+    return RawForeignTypeContract({
+      name,
+      executorAffinity: copy executorAffinity,
+      movable: false,
+      release,
+      discriminantMember,
+      variants,
+      fallback,
+      fieldProjections,
+      line,
+      column,
+      sizeField,
+      zero,
+    });
+  }
   if (share.byteLength > 0 || claim.byteLength > 0) {
     // A shared handle copies by taking a reference and is released by its
     // named deinit; it is a pointer identity, not a value with C layout.
@@ -2022,7 +2075,7 @@ function parseType(
       cursor,
       line,
       column,
-      `foreign type "${name}" must declare lifecycle facts, projections, a discriminant contract, or \`@thread(main)\``
+      `foreign type "${name}" must declare lifecycle facts, projections, a discriminant contract, size, zero, or \`@thread(main)\``
     );
   }
   return RawForeignTypeContract({
@@ -5489,6 +5542,85 @@ function attachFieldProjectionContracts(
   }
 }
 
+function namesForeignType(in declaration: RawForeignType, in name: String): boolean {
+  return name == declaration.exportName
+    || name == declaration.qualifiedName
+    || name == declaration.nativeName
+    || name == rawForeignCanonicalRecordName(declaration);
+}
+
+// The first field of a C struct, or of a struct inside it, whose pointer the
+// header says is never null: such a struct can't start out as zero.
+function neverNullField(in declarations: RawForeignModuleDeclarations, typeIndex: usize): String {
+  const first = declarations.types[typeIndex].fieldStart;
+  const end = first + declarations.types[typeIndex].fieldCount;
+  let index = first;
+  while (index < end) {
+    const field = view declarations.fields[index];
+    if (field.neverNull) return copy field.name;
+    match (foreignRecordTypeIndex(declarations, field.typeName)) {
+      // C lays a struct out after the ones it holds, so this ends.
+      some(inner) => if (inner != typeIndex) {
+        const found = neverNullField(declarations, inner);
+        if (found.byteLength > 0) return `${field.name}.${found}`;
+      }
+      none => {}
+    }
+    index = index + 1;
+  }
+  return "";
+}
+
+// `size field;` and `zero;`. With `zero;` a struct may hold fields that Z has no
+// type for, such as a pointer: they start at zero, and Z never shows them.
+function attachPartialStructs(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  inout types: Array<NativeForeignTypeContract>,
+  inout place: ContractPlace
+): void throws String {
+  for (const contract of contracts.types) {
+    if (contract.sizeField.byteLength == 0 && !contract.zero) continue;
+    place = ContractPlace({ line: contract.line, column: contract.column });
+    let found = false;
+    let declarationIndex: usize = 0;
+    while (declarationIndex < declarations.types.length) {
+      const declaration = view declarations.types[declarationIndex];
+      const declared = declarationIndex;
+      declarationIndex = declarationIndex + 1;
+      if (!namesForeignType(declaration, contract.name)) continue;
+      found = true;
+      const typeIndex = match (normalizedForeignTypeIndex(types, declaration.qualifiedName)) {
+        some(index) => index;
+        none => types.length;
+      };
+      let plain = typeIndex < types.length && declaration.kind == "record" && declaration.layout == "struct";
+      if (plain) plain = types[typeIndex].kind == "record";
+      if (!plain) throw `size and zero are for a C struct, and "${contract.name}" is not one`;
+      if (contract.zero) {
+        const required = neverNullField(declarations, declared);
+        if (required.byteLength > 0) {
+          throw `"${contract.name}" cannot start at zero: the header says that "${required}" is never null`;
+        }
+        types[typeIndex].zero = true;
+        types[typeIndex].viewOnly = false;
+      } else if (types[typeIndex].viewOnly) {
+        throw `"${contract.name}" has a field that Z has no type for; declare \`zero;\` too, so that it starts at zero`;
+      }
+      if (contract.sizeField.byteLength == 0) continue;
+      const size = match (nativeForeignFieldIndex(types[typeIndex].fields, contract.sizeField)) {
+        some(index) => copy types[typeIndex].fields[index].typeName;
+        none => "";
+      };
+      if (!isIntegerTypeName(size)) {
+        throw `"${contract.name}" has no integer field "${contract.sizeField}" to hold its size`;
+      }
+      types[typeIndex].sizeField = copy contract.sizeField;
+    }
+    if (!found) throw `declaration names unknown foreign type "${contract.name}"`;
+  }
+}
+
 function contractParameterIndex(
   in parameters: Array<RawForeignContractParameter>,
   in name: String
@@ -7427,6 +7559,7 @@ export function normalizeForeignContractsAt(
   try collectChildHandleTypes(contracts, declarations, true, inout types, inout place);
   hideHandleFields(inout types);
   try attachFieldProjectionContracts(contracts, declarations, inout types, inout place);
+  try attachPartialStructs(contracts, declarations, inout types, inout place);
   // Carbon alone has some 22,000 constants, so look their types up by name
   // rather than scanning every type for each one. The first match wins.
   let constantTypeIndices = Map<String, usize>();

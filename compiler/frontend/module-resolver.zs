@@ -3777,6 +3777,15 @@ function inferContextualObjectExpressionNode(
           bindings,
           field
         );
+        if (field.foreignSize) {
+          throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            module.path,
+            `Z sets "${fieldName}" to the size of ${expectedType}; leave it out`,
+            tree.nodes[children[childIndex]].line,
+            tree.nodes[children[childIndex]].column
+          );
+        }
         const contextualFieldType = settledContextualType(
           field.typeName,
           genericParameters,
