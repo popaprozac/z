@@ -8,6 +8,7 @@ import {
   genericTypeShape,
   isIntegerTypeName,
   nativeFunctionSignature,
+  nativeFunctionTypeName,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import {
@@ -677,6 +678,8 @@ export function collectionMethodSignature(
       parameterModes.push("value");
       parameterTypes.push(valueType.copyBytes(0, valueType.byteLength));
       returnType = "void";
+    } else if (!readonlyCollection && methodName == "update") {
+      return Option.some(mapUpdateSignature(keyType, valueType));
     } else if (!readonlyCollection && methodName == "remove") {
       parameterModes.push("in");
       parameterTypes.push(keyType.copyBytes(0, keyType.byteLength));
@@ -787,6 +790,39 @@ export function collectionMethodSignature(
   }));
 }
 
+// `counts.update(word, 0, (inout n): void => { n = n + 1; })`. The closure
+// chooses the result type, and whether it only reads the value.
+function mapUpdateSignature(in keyType: String, in valueType: String): ModuleFunctionSignature {
+  const change = plainSignature(Array<String>(), Array<String>("inout"), Array<String>(copy valueType));
+  let signature = plainSignature(
+    Array<String>("R"),
+    Array<String>("in", "value", "value"),
+    Array<String>(copy keyType, copy valueType, nativeFunctionTypeName(change))
+  );
+  signature.parameterNames = Array<String>("key", "start", "change");
+  return move signature;
+}
+
+// The signature of a function that returns an `R`.
+function plainSignature(
+  typeParameters: Array<String>, parameterModes: Array<String>, parameterTypes: Array<String>
+): ModuleFunctionSignature {
+  return ModuleFunctionSignature({
+    asynchronous: false,
+    executorAffinity: "",
+    threadContract: "",
+    typeParameters: move typeParameters,
+    typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
+    parameterModes: move parameterModes,
+    parameterTypes: move parameterTypes,
+    viewParameter: Option<usize>.none,
+    invalidatesParameters: Array<usize>(),
+    invalidatesLifetimes: Array<String>(),
+    returnType: "R",
+    errorType: "",
+  });
+}
+
 export function collectionMethodMutates(
   in ownerType: String,
   in methodName: String
@@ -808,6 +844,7 @@ export function collectionMethodMutates(
         || methodName == "uncheckedSet"
       : generic.base == "Map"
       ? methodName == "set"
+        || methodName == "update"
         || methodName == "remove"
         || methodName == "delete"
         || methodName == "clear"

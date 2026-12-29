@@ -210,8 +210,8 @@ export struct LookedUpPlace {
 }
 
 // Whether a type is a view of a number, a boolean, or a header's name for a
-// number. A match arm reads one as it starts.
-function viewsNumber(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+// number. A match arm reads one as it starts, and a closure keeps a copy of one.
+export function viewsNumber(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
   if (!stringStartsWith(typeName, "view ")) return false;
   const viewed = typeName.copyBytes(5, typeName.byteLength);
   const target = transparentTypeName(modules, moduleIndex, viewed);

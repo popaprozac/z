@@ -4841,6 +4841,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       + "function both(left: App, right: App): void { const row = same(left.rows[0]); let changed = right; changed.grow(); console.log(row.cells[0]); }\n"
       + "function main(): i32 { const app = made(); both(app, app); return 0; }",
       /main\.zs:12: this changes "rows", which the view at main\.zs:21 is still reading/],
+    ["map-update", "class Names { rows: Map<String, Row>; function drop(inout this): void { this.rows.clear(); } }\n"
+      + "function add(left: Names, right: Names): void { let first = left; first.rows.update(text(1), Row({ cells: Array<String>() }), (inout row): void => { let changed = right; changed.drop(); row.cells.push(text(2)); }); }\n"
+      + "function main(): i32 { const names = new Names({ rows: Map<String, Row>() }); add(names, names); return 0; }",
+      /main\.zs:20: this changes "rows", which the update at main\.zs:21 is still reading/],
     ["generator", "function lines(app: App): Generator<i32> { for (const line of app.lines) { yield 1; console.log(line); } }\n"
       + "function both(left: App, right: App): void { for (const n of lines(left)) { clear(right); console.log(`${n}`); } }\n"
       + "function main(): i32 { const app = made(); both(app, app); return 0; }",
@@ -5710,6 +5714,60 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.notEqual(refused.status, 0, comparison);
     assert.match(refused.stderr, /cannot compare an Option; use match to see whether it has a value/);
   }
+  // `Map.update` lends a value that lies in the map to an inline closure.
+  const updated = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-map-updates.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  expect(updated.status, updated.stderr).toBe(0);
+  expect(updated.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "")).toBe(readFileSync(resolve(projectRoot, "tests/fixtures/native-map-updates.txt"), "utf8"));
+  // A map can keep lists, texts, sets and other maps.
+  const kept = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-maps-of-collections.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  expect(kept.status, kept.stderr).toBe(0);
+  expect(kept.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "")).toBe(readFileSync(resolve(projectRoot, "tests/fixtures/native-maps-of-collections.txt"), "utf8"));
+  const updateRefusal = resolve(directory, "map-updates.zs");
+  for (const [body, message] of [
+    ['counts.update("a", 0, (inout n): void => { counts.clear(); n = 1; });',
+      'cannot use "counts" here: its update is still running'],
+    ['counts.update("a", 0, (inout n): void => { n = other + i32(counts.length); });',
+      'cannot use "counts.length" here: its update is still running'],
+    ['site.hits.update("a", 0, (inout n): void => { site.hits.set("b", 1); });',
+      'cannot use "site.hits" here: its update is still running'],
+    ['const empty = (): void => { counts.clear(); }; counts.update("a", 0, (inout n): void => { empty(); n = 1; });',
+      'cannot change "counts" here: this call is still using "counts"'],
+    ['const fixed: readonly Map<String, i32> = counts.freeze(); fixed.update("a", 0, (inout n): void => { n = 1; });',
+      'readonly collection has no mutating method "update"'],
+    ['lent.update("a", 0, (inout n): void => { n = 1; });',
+      'mutable collection method "update" requires addressable let storage'],
+    ['counts.update("a", 0, bump);', "Map.update expects a key, a starting value, and one inline closure"],
+    ['counts.update("a", (inout n): void => { n = 1; });',
+      "Map.update expects a key, a starting value, and one inline closure"],
+    ['counts.update("a", 0, (n): void => {});', "Map.update closure parameters require `in` or `inout`"],
+    ['counts.update("a", 0, (in n): void => { n = 1; });', 'cannot assign to immutable binding "n"'],
+    ['counts.update("a", "zero", (inout n): void => { n = 1; });', "expected i32, found String"],
+    ['counts.update(4, 0, (inout n): void => { n = 1; });', "expected String"],
+    ['counts.update("a", 0, (inout n): void throws String => { n = try risky(); });', "throwing call requires `attempt` or `try`"],
+  ] as const) {
+    writeFileSync(updateRefusal, [
+      'import { Map } from "std/collections";',
+      "class Site { hits: Map<String, i32>; }",
+      "function bump(inout n: i32): void { n = n + 1; }",
+      'function risky(): i32 throws String { throw "no"; }',
+      "function change(in lent: Map<String, i32>): void {",
+      "  let counts = Map<String, i32>(); const other = 1;",
+      "  let site = new Site({ hits: Map<String, i32>() });",
+      `  ${body}`,
+      "}",
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", updateRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, body).toBe(1);
+    expect(refused.stderr, body).toContain(message);
+  }
   // What a call, an operator, or a template was lent stays as it is until all of
   // it is done: most of these read freed memory.
   const argumentRefusal = resolve(directory, "argument-changes.zs");
@@ -6235,24 +6293,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(closureMismatchCheck.status, 1, closureMismatchCheck.stderr);
   assert.ok(closureMismatchCheck.stderr.includes("4:32: error: expected () => i32, found () => String"),
     closureMismatchCheck.stderr);
-  // An unimplemented trait's requirement types meet the same native type
-  // boundary as a field's.
-  const unusedTraitMap = resolve(directory, "unused-trait-map.zs");
-  writeFileSync(unusedTraitMap, [
-    "import { Map } from \"std/collections\";",
-    "trait Index {",
-    "  function lookup(in keys: Map<String, Array<i32>>): i32;",
-    "}",
-    "function main(): i32 { return 0; }",
-    "",
-  ].join("\n"));
-  const unusedTraitMapCheck = spawnSync(driver, ["build", unusedTraitMap, resolve(directory, "unused-trait-map")], {
-    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
-  });
-  assert.equal(unusedTraitMapCheck.status, 1, unusedTraitMapCheck.stderr);
-  assert.ok(unusedTraitMapCheck.stderr.includes(
-    `${unusedTraitMap}:3:28: error[Z1000]: Map value type "Array<i32>" is not executable in the native compiler yet`,
-  ), unusedTraitMapCheck.stderr);
   // `if comptime` and std/build (native only; Stage 0 reports `comptime` as a
   // syntax error and std/build as an unknown module). Each build mode lowers
   // only its live branch, so the other branch's text never reaches the C;
@@ -7898,6 +7938,12 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-objc-subclass-properties.zs", "true renamed false\ntrue false false\n4 false\n"],
       // A local with the name of a class the body sends a message to.
       ["tests/fixtures/native-objc-local-names.zs", "true true 3\n"],
+      // Objects as a Map's values: `get`, `remove` and `update` each give back
+      // one that is counted, and `withLock` can return one.
+      ["tests/fixtures/native-objc-map-objects.zs", [
+        "made 12", "found 53 53", "other 54 total 638", "deleted true 12", "let go 11", "updated 56 54",
+        "replaced 10", "took 53", "locked 53", "removed 9", "cleared 0", "end 0", "",
+      ].join("\n")],
       // Structs that hold an object as a Map's values, its keys, and a Set's
       // items: a new slot held no object yet but released one, and an emptied
       // slot kept its object. The numbers count the objects alive.
@@ -10534,22 +10580,6 @@ test("builds runtime exports and reports lowering boundaries through the standal
       marker: "^^",
       code: "Z1000",
       summary: "a value-producing if is not executable here in the native compiler yet; bind it with `const` or `let` first",
-    },
-    {
-      name: "map-value-representation",
-      source: [
-        'import { Map } from "std/collections";',
-        "function main(): i32 {",
-        '  let values = Map<String, String>();',
-        '  return values.has("answer") ? 0 : 1;',
-        "}",
-        "",
-      ].join("\n"),
-      line: 3,
-      column: 7,
-      marker: "^^^^^^",
-      code: "Z1000",
-      summary: 'Map value type "String" is not executable in the native compiler yet; only cleanup-free scalar values are supported',
     },
     {
       name: "template-scalar-representation",

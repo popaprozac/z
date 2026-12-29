@@ -542,7 +542,7 @@ function builtInMethodNames(): Array<String> {
   return Array<String>(
     "uncheckedAt", "uncheckedSet", "slice", "push", "clear", "pop", "reserveCapacity", "append", "appendRepeated",
     "copyWithin", "appendBytes", "appendAscii", "appendCodePoint", "finish", "byteAt", "copyBytes", "viewBytes", "startsWith",
-    "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split", "has", "get", "set", "add", "remove", "delete",
+    "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split", "has", "get", "set", "update", "add", "remove", "delete",
     "initialize", "state", "reset", "upgrade", "next", "unlock",
     "wrappingAdd", "wrappingSubtract", "wrappingMultiply", "wrappingShiftLeft", "saturatingAdd", "saturatingSubtract",
     "saturatingMultiply", "toBits", "freeze"
@@ -596,8 +596,8 @@ function plainTypeName(in typeName: String): String {
 
 function mutates(in name: String): boolean {
   return name == "push" || name == "clear" || name == "pop" || name == "reserveCapacity" || name == "append"
-    || name == "appendRepeated" || name == "copyWithin" || name == "set" || name == "add" || name == "remove"
-    || name == "delete";
+    || name == "appendRepeated" || name == "copyWithin" || name == "set" || name == "update" || name == "add"
+    || name == "remove" || name == "delete";
 }
 
 // The members of a std type whose calls the compiler checks by name.

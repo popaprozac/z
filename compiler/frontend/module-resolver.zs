@@ -305,6 +305,7 @@ import {
   requireObjectDestructureCleanup,
   requireVisibleField,
   requireVisibleFieldAt,
+  viewsNumber,
 } from "./semantic-pattern-validation.zs";
 import {
   binaryOperatorType,
@@ -2033,21 +2034,6 @@ function keepsForeignStorage(
   if (owner.byteLength == 0 || viewOwnerIsOwnerless(owner)) return false;
   let visiting = Array<String>();
   return typeContainsStoredView(modules, moduleIndex, typeName, visiting);
-}
-
-// Whether a type is a view of a number, a boolean, or a header's name for a
-// number: a closure keeps a copy of one.
-function viewsNumber(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
-  if (!stringStartsWith(typeName, "view ")) return false;
-  const viewed = typeName.copyBytes(5, typeName.byteLength);
-  if (viewed == "boolean" || isNumericTypeName(viewed)) return true;
-  return match (typeSymbolLocation(modules, moduleIndex, viewed)) {
-    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
-      some(signature) => signature.foreignKind == "enum" || signature.foreignKind == "scalar";
-      none => false;
-    }
-    none => false;
-  };
 }
 
 // Whether every owner a view is tied to is an immutable input of the
@@ -9526,19 +9512,11 @@ function parentExpressionNode(in tree: ExpressionTree, child: usize): usize {
   return tree.nodes.length;
 }
 
-// A read of storage a child task holds `inout` is rejected, as in Stage 0. A
-// member read conflicts only with loans on an overlapping stored-field path:
-// the identifier's chain of member reads, stopping before a called method.
-function requireNoChildTaskMutableLoan(
-  in module: ParsedModule,
-  in tree: ExpressionTree,
-  index: usize,
-  in bindings: Array<NativeValueBinding>,
-  in name: String
-): void throws ModuleResolveError {
-  if (!taskLoansAreLive(bindings)) return;
+// The stored field that a read of the name at `index` goes on to: its chain of
+// member reads, stopping before a called method. `parent` is what uses it.
+function readFieldPath(in tree: ExpressionTree, index: usize, in name: String, inout parent: usize): String {
   let path = name.copyBytes(0, name.byteLength);
-  let parent = parentExpressionNode(tree, index);
+  parent = parentExpressionNode(tree, index);
   while (
     parent < tree.nodes.length
     && tree.nodes[parent].kind == ExpressionKind.memberExpression
@@ -9555,6 +9533,21 @@ function requireNoChildTaskMutableLoan(
     path = `${path}.${tree.nodes[parent].value}`;
     parent = grandparent;
   }
+  return path;
+}
+
+// A read of storage a child task holds `inout` is rejected, as in Stage 0. A
+// member read conflicts only with loans on an overlapping stored-field path.
+function requireNoChildTaskMutableLoan(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in bindings: Array<NativeValueBinding>,
+  in name: String
+): void throws ModuleResolveError {
+  if (!taskLoansAreLive(bindings)) return;
+  let parent: usize = 0;
+  const path = readFieldPath(tree, index, name, inout parent);
   // An inout or out target is checked as a mutation or as the child's loan.
   if (
     parent < tree.nodes.length
@@ -11927,6 +11920,268 @@ function requireOperandsUnchanged(
   }
 }
 
+// `map.update(key, start, closure)`. The closure has a value that lies in the
+// map, so nothing in it can use the map by its name.
+function inferMapUpdateType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in argumentNodes: Array<usize>,
+  in signature: ModuleFunctionSignature,
+  in receiverRoot: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const node = view tree.nodes[index];
+  const calleeIndex = node.children[0];
+  if (argumentNodes.length != 3 || tree.nodes[argumentNodes[2]].kind != ExpressionKind.closureExpression) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "Map.update expects a key, a starting value, and one inline closure", node.line, node.column);
+  }
+  const valueType = view signature.parameterTypes[1];
+  let visiting = Array<String>();
+  if (typeContainsStoredView(modules, moduleIndex, valueType, visiting)) {
+    throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+      "Map.update cannot change a value that holds a view; use `get` and `set`", node.line, node.column);
+  }
+  let operands = copy signature;
+  operands.typeParameters = Array<String>();
+  operands.parameterModes = Array<String>("in", "value");
+  operands.parameterTypes = Array<String>(copy signature.parameterTypes[0], copy valueType);
+  operands.returnType = "void";
+  const substitutions = Array<NativeValueBinding>();
+  const operandNodes = Array<usize>(argumentNodes[0], argumentNodes[1]);
+  const stored = try inferSignatureCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+    operandNodes, inout bindings, receiverRoot, "inout", "Map.update", operands, substitutions, 0, 0,
+    "value", inout evidence);
+  // An operand that can't be typed yet is reported by a later check.
+  if (stored.byteLength == 0) return "";
+  let updateBindings = copyValueBindings(bindings);
+  const receiver = tree.nodes[calleeIndex].children[0];
+  const path = namedStoragePath(tree, receiver);
+  const object = nearestObjectPath(module, modules, moduleIndex, tree, receiver, bindings);
+  // One in an object that a list holds has no name of its own.
+  if (path != object) {
+    addValueBinding(inout updateBindings, "__z_native_updated_map_object", object);
+    addValueBinding(inout updateBindings, "__z_native_updated_map", path);
+  }
+  const result = try inferLentValueClosure(module, modules, moduleIndex, arena, tree, argumentNodes[2], valueType,
+    "Map.update", inout updateBindings, inout evidence);
+  copyBindingFlowStates(inout bindings, updateBindings);
+  return result;
+}
+
+// The stored field that a place is or lies in: `state.rows` for
+// `state.rows[0].counts`.
+function namedStoragePath(in tree: ExpressionTree, index: usize): String {
+  let named = index;
+  let current = index;
+  while (tree.nodes[current].children.length > 0) {
+    if (tree.nodes[current].kind == ExpressionKind.indexExpression) named = tree.nodes[current].children[0];
+    current = tree.nodes[current].children[0];
+  }
+  return expressionDirectFieldPath(tree, named);
+}
+
+// The path of the class object that a place is stored in, or "" for a place in
+// a variable of its own.
+function nearestObjectPath(
+  in module: ParsedModule, in modules: Array<ResolvedModule>, moduleIndex: usize, in tree: ExpressionTree,
+  place: usize, in bindings: Array<NativeValueBinding>
+): String {
+  let current = place;
+  while (tree.nodes[current].children.length > 0) {
+    current = tree.nodes[current].children[0];
+    const type = storagePathTypeName(modules, moduleIndex, tree, current, bindings);
+    if (typeIsClassReference(module, modules, moduleIndex, type)) return namedStoragePath(tree, current);
+  }
+  return "";
+}
+
+// A closure that `Map.update` runs has a value that lies in the map: adding to
+// the map would move it, and reading the map could find it half changed. What
+// the object around the map does is checked while the program runs.
+function requireMapNotUpdating(
+  in module: ParsedModule, in tree: ExpressionTree, index: usize, in bindings: Array<NativeValueBinding>, in name: String
+): void throws ModuleResolveError {
+  let marker = valueBindingIndex(bindings, "__z_native_updated_map");
+  if (marker == bindings.length) return;
+  let parent: usize = 0;
+  const path = readFieldPath(tree, index, name, inout parent);
+  const inside = `${path}.`;
+  const variable = valueBindingIndex(bindings, name);
+  while (true) {
+    // A name that the closure declares itself is another variable.
+    let uses = bindings[marker].name == "__z_native_updated_map" && variable < marker
+      && callAccessPathsOverlap(path, bindings[marker].typeName);
+    if (uses) {
+      const object = `${bindings[marker - 1].typeName}.`;
+      uses = !stringStartsWith(object, inside);
+    }
+    if (uses) {
+      let error = resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `cannot use "${path}" here: its update is still running`, tree.nodes[index].line, tree.nodes[index].column);
+      error.help = "read what the change needs before the update";
+      throw error;
+    }
+    if (marker == 0) return;
+    marker = marker - 1;
+  }
+}
+
+// The type of a call that lends the value it keeps to an inline closure, which
+// runs before the call returns: `Mutex.withLock` and `Map.update`.
+function inferLentValueClosure(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  closureIndex: usize,
+  in valueType: String,
+  in method: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  let parameterNodes = Array<usize>();
+  for (const child of tree.nodes[closureIndex].children) {
+    if (
+      tree.nodes[child].kind
+        == ExpressionKind.closureParameterExpression
+    ) parameterNodes.push(child);
+  }
+  if (parameterNodes.length != 1) {
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `${method} expects one closure parameter, found ${parameterNodes.length}`,
+      tree.nodes[closureIndex].line,
+      tree.nodes[closureIndex].column
+    );
+  }
+  const parameterIndex = parameterNodes[0];
+  const mode = tree.nodes[parameterIndex].labels[0].copyBytes(
+    0,
+    tree.nodes[parameterIndex].labels[0].byteLength
+  );
+  if (mode != "in" && mode != "inout") {
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `${method} closure parameters require \`in\` or \`inout\``,
+      tree.nodes[parameterIndex].line,
+      tree.nodes[parameterIndex].column
+    );
+  }
+  let returnType = "";
+  let errorType = "";
+  if (tree.nodes[closureIndex].labels.length > 0) {
+    returnType = tree.nodes[closureIndex].labels[0].copyBytes(
+      0,
+      tree.nodes[closureIndex].labels[0].byteLength
+    );
+  }
+  if (tree.nodes[closureIndex].labels.length > 1) {
+    errorType = tree.nodes[closureIndex].labels[1].copyBytes(
+      0,
+      tree.nodes[closureIndex].labels[1].byteLength
+    );
+  }
+  if (mutexResultBorrowsProtectedStorage(returnType)) {
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `a borrowed value cannot escape ${method}`,
+      tree.nodes[closureIndex].line,
+      tree.nodes[closureIndex].column
+    );
+  }
+  let parameterModes = Array<String>();
+  parameterModes.push(mode);
+  let parameterTypes = Array<String>();
+  parameterTypes.push(copy valueType);
+  const contextualReturnType = returnType.byteLength == 0
+    ? "__z_native_infer_return"
+    : returnType.copyBytes(0, returnType.byteLength);
+  const contextualType = nativeClosureFunctionType(
+    tree,
+    closureIndex,
+    parameterModes,
+    parameterTypes,
+    contextualReturnType,
+    errorType,
+    "",
+    false,
+    true
+  );
+  let closureBindings = copyValueBindings(bindings);
+  preserveViewBindings(3, inout closureBindings);
+  const inheritedExecutorContext = currentExecutorContext(
+    bindings
+  );
+  addValueBinding(
+    inout closureBindings,
+    "__z_native_closure_executor_context",
+    inheritedExecutorContext
+  );
+  const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
+  addValueBinding(inout closureBindings, runOnceMarker, "true");
+  const closureType = try inferExpressionNodeTypeExpected(
+    module,
+    modules,
+    moduleIndex,
+    arena,
+    tree,
+    closureIndex,
+    contextualType,
+    inout closureBindings,
+    inout evidence
+  );
+  copyBindingFlowStates(inout bindings, closureBindings);
+  const closureSignature = match (
+    nativeFunctionSignature(closureType)
+  ) {
+    some(signature) => signature;
+    none => throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `${method} could not resolve its closure signature`,
+      tree.nodes[closureIndex].line,
+      tree.nodes[closureIndex].column
+    );
+  };
+  returnType = closureSignature.returnType.copyBytes(
+    0,
+    closureSignature.returnType.byteLength
+  );
+  errorType = closureSignature.errorType.copyBytes(
+    0,
+    closureSignature.errorType.byteLength
+  );
+  if (mutexResultBorrowsProtectedStorage(returnType)) {
+    throw resolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      module.path,
+      `a borrowed value cannot escape ${method}`,
+      tree.nodes[closureIndex].line,
+      tree.nodes[closureIndex].column
+    );
+  }
+  recordExpressionResolution(
+    modules,
+    moduleIndex,
+    tree,
+    closureIndex,
+    closureType,
+    inout evidence
+  );
+  if (errorType.byteLength > 0) return pendingThrowingCallType(returnType, errorType);
+  return returnType;
+}
+
 function inferExpressionNodeType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -12384,6 +12639,7 @@ function inferExpressionNodeKind(
     const bindingType = valueBindingType(bindings, lookup);
     if (bindingType.byteLength > 0) {
       try requireNoChildTaskMutableLoan(module, tree, index, bindings, lookup);
+      try requireMapNotUpdating(module, tree, index, bindings, lookup);
       try requireInitializedBinding(module, modules, moduleIndex, tree, index, bindings, lookup);
       if (
         kind == ExpressionKind.identifierExpression
@@ -18330,145 +18586,8 @@ function inferExpressionNodeKind(
                   node.column
                 );
               }
-              const closureIndex = argumentNodes[0];
-              let parameterNodes = Array<usize>();
-              for (const child of tree.nodes[closureIndex].children) {
-                if (
-                  tree.nodes[child].kind
-                    == ExpressionKind.closureParameterExpression
-                ) parameterNodes.push(child);
-              }
-              if (parameterNodes.length != 1) {
-                throw resolutionError(
-                  ModuleResolveErrorKind.typeMismatch,
-                  module.path,
-                  `Mutex.withLock expects one closure parameter, found ${parameterNodes.length}`,
-                  tree.nodes[closureIndex].line,
-                  tree.nodes[closureIndex].column
-                );
-              }
-              const parameterIndex = parameterNodes[0];
-              const mode = tree.nodes[parameterIndex].labels[0].copyBytes(
-                0,
-                tree.nodes[parameterIndex].labels[0].byteLength
-              );
-              if (mode != "in" && mode != "inout") {
-                throw resolutionError(
-                  ModuleResolveErrorKind.typeMismatch,
-                  module.path,
-                  "Mutex.withLock closure parameters require `in` or `inout`",
-                  tree.nodes[parameterIndex].line,
-                  tree.nodes[parameterIndex].column
-                );
-              }
-              let returnType = "";
-              let errorType = "";
-              if (tree.nodes[closureIndex].labels.length > 0) {
-                returnType = tree.nodes[closureIndex].labels[0].copyBytes(
-                  0,
-                  tree.nodes[closureIndex].labels[0].byteLength
-                );
-              }
-              if (tree.nodes[closureIndex].labels.length > 1) {
-                errorType = tree.nodes[closureIndex].labels[1].copyBytes(
-                  0,
-                  tree.nodes[closureIndex].labels[1].byteLength
-                );
-              }
-              if (mutexResultBorrowsProtectedStorage(returnType)) {
-                throw resolutionError(
-                  ModuleResolveErrorKind.typeMismatch,
-                  module.path,
-                  "a borrowed value cannot escape Mutex.withLock",
-                  tree.nodes[closureIndex].line,
-                  tree.nodes[closureIndex].column
-                );
-              }
-              let parameterModes = Array<String>();
-              parameterModes.push(mode);
-              let parameterTypes = Array<String>();
-              parameterTypes.push(mutex.arguments[0].copyBytes(
-                0,
-                mutex.arguments[0].byteLength
-              ));
-              const contextualReturnType = returnType.byteLength == 0
-                ? "__z_native_infer_return"
-                : returnType.copyBytes(0, returnType.byteLength);
-              const contextualType = nativeClosureFunctionType(
-                tree,
-                closureIndex,
-                parameterModes,
-                parameterTypes,
-                contextualReturnType,
-                errorType,
-                "",
-                false,
-                true
-              );
-              let withLockBindings = copyValueBindings(bindings);
-              const inheritedExecutorContext = currentExecutorContext(
-                bindings
-              );
-              addValueBinding(
-                inout withLockBindings,
-                "__z_native_closure_executor_context",
-                inheritedExecutorContext
-              );
-              const runOnceMarker = runOnceClosureBindingName(tree.nodes[closureIndex].offset);
-              addValueBinding(inout withLockBindings, runOnceMarker, "true");
-              const closureType = try inferExpressionNodeTypeExpected(
-                module,
-                modules,
-                moduleIndex,
-                arena,
-                tree,
-                closureIndex,
-                contextualType,
-                inout withLockBindings,
-                inout evidence
-              );
-              copyBindingFlowStates(inout bindings, withLockBindings);
-              const closureSignature = match (
-                nativeFunctionSignature(closureType)
-              ) {
-                some(signature) => signature;
-                none => throw resolutionError(
-                  ModuleResolveErrorKind.typeMismatch,
-                  module.path,
-                  "Mutex.withLock could not resolve its closure signature",
-                  tree.nodes[closureIndex].line,
-                  tree.nodes[closureIndex].column
-                );
-              };
-              returnType = closureSignature.returnType.copyBytes(
-                0,
-                closureSignature.returnType.byteLength
-              );
-              errorType = closureSignature.errorType.copyBytes(
-                0,
-                closureSignature.errorType.byteLength
-              );
-              if (mutexResultBorrowsProtectedStorage(returnType)) {
-                throw resolutionError(
-                  ModuleResolveErrorKind.typeMismatch,
-                  module.path,
-                  "a borrowed value cannot escape Mutex.withLock",
-                  tree.nodes[closureIndex].line,
-                  tree.nodes[closureIndex].column
-                );
-              }
-              recordExpressionResolution(
-                modules,
-                moduleIndex,
-                tree,
-                closureIndex,
-                closureType,
-                inout evidence
-              );
-              if (errorType.byteLength > 0) {
-                return pendingThrowingCallType(returnType, errorType);
-              }
-              return returnType;
+              return try inferLentValueClosure(module, modules, moduleIndex, arena, tree, argumentNodes[0],
+                mutex.arguments[0], "Mutex.withLock", inout bindings, inout evidence);
             }
           }
           none => {}
@@ -18576,6 +18695,10 @@ function inferExpressionNodeKind(
               receiverIndex, index, methodName, ownerType, effectiveSignature, bindings);
             const substitutions = Array<NativeValueBinding>();
             const argumentNodes = callArgumentNodes(children);
+            if (methodName == "update") {
+              return try inferMapUpdateType(module, modules, moduleIndex, arena, tree, index, argumentNodes,
+                effectiveSignature, receiverRoot, inout bindings, inout evidence);
+            }
             const callType = try inferSignatureCallType(
               module,
               modules,

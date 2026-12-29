@@ -1,0 +1,26 @@
+apple is 0
+bean is 1
+apple is 0
+corn is 2
+beet is 3
+apple is 0
+bean is 1
+apple 3
+bean 2
+corn 1
+beet 1
+a: 3, last apple
+b: 3, last bean
+c: 1, last corn
+4 4 apple 4
+11 12 23
+1
+gone: home
+2
+ada owes 300
+no price for air
+no price for sky
+ada owes 500
+1 bill
+500 for 3 lines
+gone: home
