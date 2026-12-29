@@ -88,6 +88,37 @@ function isComparableEnumType(
   };
 }
 
+// Whether `Hasher.add` can hash a value of a type: a number, a boolean, a
+// String, an enum without payloads, or a struct that says how. A header's type
+// or a type parameter is checked where it is known.
+export function typeIsHashed(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in typeName: String
+): boolean {
+  const value = stringStartsWith(typeName, "view ") ? typeName.copyBytes(5, typeName.byteLength) : copy typeName;
+  const name = transparentTypeName(modules, moduleIndex, value);
+  if (name == "String" || name == "boolean" || isNumericTypeName(name)
+    || isComparableEnumType(modules, moduleIndex, name)
+    || isUnresolvedExternalType(modules, moduleIndex, name)) return true;
+  return match (inferredTypeSymbolLocation(modules, moduleIndex, name)) {
+    some(location) => {
+      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      if (symbol.kind != ModuleSymbolKind.structSymbol) return false;
+      match (in symbol.typeSignature) {
+        some(signature) => {
+          for (const implemented of signature.implementedTraits) {
+            if (transparentTypeName(modules, location.moduleIndex, implemented) == "Hashable") return true;
+          }
+        }
+        none => {}
+      }
+      return false;
+    }
+    none => false;
+  };
+}
+
 function flagEnumUnderlyingType(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
