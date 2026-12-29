@@ -6,6 +6,7 @@ import {
   ExpressionKind,
   ExpressionTree,
   ImportDeclaration,
+  ModuleConstantDeclaration,
   Program,
 } from "./parser.zs";
 import {
@@ -16,6 +17,7 @@ import {
 } from "./module-paths.zs";
 import {
   declarationSymbolKind,
+  literalNode,
   programFunctionSignature,
   programTypeSignature,
 } from "./module-signatures.zs";
@@ -32,7 +34,7 @@ import {
   codedModuleResolutionError,
   moduleResolutionError,
 } from "./semantic-model.zs";
-import { genericTypeShape } from "./semantic-type-shapes.zs";
+import { genericTypeShape, isIntrinsicTypeName } from "./semantic-type-shapes.zs";
 
 export struct ParsedModule {
   path: String;
@@ -241,6 +243,18 @@ function ownSymbol(in module: ParsedModule, in declaration: Declaration): Module
     column: declaration.column,
     overloaded: declaration.overloaded,
   });
+}
+
+// One literal of a built-in type, whose type is read off it.
+export function constantIsLiteral(in declaration: ModuleConstantDeclaration): boolean {
+  match (in declaration.typeAnnotation) {
+    some(type) => if (!isIntrinsicTypeName(type.name)) return false;
+    none => {}
+  }
+  return match (in declaration.initializer.tree) {
+    some(tree) => literalNode(tree, tree.root);
+    none => true;
+  };
 }
 
 export function embedBytesInitializer(

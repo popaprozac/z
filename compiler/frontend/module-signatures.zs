@@ -30,6 +30,20 @@ import {
   nativeFunctionSignature,
 } from "./semantic-type-shapes.zs";
 
+// One number, text or boolean, with its sign.
+export function literalNode(in tree: ExpressionTree, index: usize): boolean {
+  const kind = tree.nodes[index].kind;
+  if (
+    kind == ExpressionKind.numberExpression
+    || kind == ExpressionKind.stringExpression
+    || kind == ExpressionKind.booleanExpression
+  ) return true;
+  return kind == ExpressionKind.unaryExpression
+    && tree.nodes[index].children.length == 1
+    && (tree.nodes[index].value == "+" || tree.nodes[index].value == "-")
+    && tree.nodes[tree.nodes[index].children[0]].kind == ExpressionKind.numberExpression;
+}
+
 function callableExecutorAffinityInner(
   in program: Program,
   in typeName: String,
@@ -954,8 +968,15 @@ export function programTypeSignature(
       let fields = Array<ModuleFieldSignature>();
       for (const field of aggregate.fields) {
         let hasDefault = field.optionalField;
+        let plainDefault = field.optionalField;
         match (in field.defaultValue) {
-          some(_) => hasDefault = true;
+          some(value) => {
+            hasDefault = true;
+            plainDefault = match (in value.tree) {
+              some(tree) => literalNode(tree, tree.root);
+              none => false;
+            };
+          }
           none => {}
         }
         const executorAffinity = field.executorAffinity.byteLength > 0
@@ -968,6 +989,7 @@ export function programTypeSignature(
           visibility: visibilityName(field.visibility),
           readonlyField: field.readonlyField,
           hasDefault,
+          plainDefault,
           optionalField: field.optionalField,
           viewLifetime: "",
         }));

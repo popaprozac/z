@@ -664,6 +664,8 @@ export struct ModuleFieldSignature {
   visibility: String;
   readonlyField: boolean;
   hasDefault: boolean;
+  // The default is one literal, or the `none` of an optional field.
+  plainDefault: boolean = false;
   optionalField: boolean;
   // The field of a C struct that Z sets to the struct's size.
   foreignSize: boolean = false;

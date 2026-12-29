@@ -179,10 +179,45 @@ function port(): u16 {
 Module storage is immutable: Z has module-level `const`, not module-level
 `let`. An exported constant requires an explicit type so its public contract
 cannot change when its initializer is edited; a private constant may infer its
-type. The first executable tier accepts cleanup-free literal `boolean`, numeric,
-and `String` values, plus string literals explicitly typed `cstring`. Calls,
-runtime initialization, and ownership-bearing module values remain outside this
-tier, so importing a module does not run an initializer.
+type.
+
+A constant holds plain data, which is part of the program file, so importing a
+module runs nothing. Its value is built from literals, struct literals, enum
+cases including `Option.some(…)` and `Option.none`, fixed arrays, and other
+constants, in any order:
+
+```z
+struct Color {
+  red: u8;
+  green: u8;
+  blue: u8;
+}
+
+struct Theme {
+  name: String;
+  accent: Color;
+  shades: Color[2];
+  outline: Option<Color>;
+}
+
+const INK = Color({ red: 20, green: 20, blue: 24 });
+
+export const DARK: Theme = Theme({
+  name: "Dark",
+  accent: INK,
+  shades: [INK, Color({ red: 60, green: 60, blue: 70 })],
+  outline: Option.none,
+});
+```
+
+A program reads a constant in place and lends it to an `in` parameter. Storing
+one, or giving it away, gives a copy, and the constant stays as it was. A program
+cannot change a constant or lend it `inout`.
+
+Arithmetic, calls, `new`, `...`, and templates are refused, because they run
+code. So are structs with their own constructor or `deinit`, and constants that
+need each other. A struct literal may leave out a field whose default is one
+literal, and an optional field. `cstring` constants need their type written.
 
 Package implementation APIs use `internal`:
 

@@ -30,6 +30,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName, 
   LoweredTraitRequirement,
   LoweredType,
   LoweredTypeKind,
+  constantDataName,
   lowerModules,
   lowerProgram,
   lowerTestModules,
@@ -4629,6 +4630,25 @@ function appendModuleConstants(
   in program: LoweredProgram
 ): void throws String {
   for (const declaration of program.constants) {
+    // shortcut: C++ sets up a type that can hold a C++ value as the program
+    // loads, until such a type's empty cases can be written as data.
+    if (declaration.initializerKind == LoweredExpressionKind.structValue) {
+      output.append("static __attribute__((unused)) ");
+      output.append(try cType(declaration.type));
+      output.append(" const ");
+      appendCSymbolName(inout output, declaration.name);
+      output.append(" = ");
+      const data = constantDataName(declaration.name);
+      for (const source of program.functions) {
+        if (source.name != data) continue;
+        match (in source.fallthroughExpression) {
+          some(value) => try appendExpression(inout output, source, value);
+          none => {}
+        }
+      }
+      output.append(";\n");
+      continue;
+    }
     if (declaration.type.kind == LoweredTypeKind.stringType) {
       output.append("static __attribute__((unused)) const Z_String ");
       appendCSymbolName(inout output, declaration.name);
