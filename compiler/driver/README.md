@@ -26,6 +26,12 @@ z build <entry.zs> <output> [--release]
 z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
 
+Given a project directory or `z.json`, `check`, `test`, and `metadata` load the
+target's entry, the library's entry, and every `library.exports` file, so an
+export that no entry imports is checked and tested too. The commands that make
+a program load only what its entry reaches, as every command does for a `.zs`
+file.
+
 `metadata` emits versioned compiler-owned JSON for tools that need checked
 public symbols, resolved public call sites (`calls`), and struct literal sites
 (`structLiterals`). A struct literal is listed when its struct is exported,
@@ -54,7 +60,10 @@ consumer attributes it by span containment. The artifact is framework-neutral:
 consumers such as Zapp interpret their own public builder calls and literals
 without teaching the Z compiler about services or scanning source text.
 Function, method, and constructor signatures list their parameters' names in
-`parameterNames`, beside `parameterModes` and `parameterTypes`.
+`parameterNames`, beside `parameterModes` and `parameterTypes`. The top-level
+`exports` list gives each name the project's package offers: its `specifier`,
+as importers write it, such as `kit/parts`, and `module`, the index of its
+file in `modules`. For a `.zs` file it has only the exports that file reaches.
 
 `metadata --declarations` serves tools, such as code generators, that need a
 program's declarations before its bodies check. It parses every module and

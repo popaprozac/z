@@ -9354,6 +9354,93 @@ test("reports parameter names in native program metadata", () => {
   }
 }, 300_000);
 
+// A file the package's entry doesn't import was skipped without a word.
+test("checks, tests, and lists every export of a named package natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const root = resolve(directory, "package-exports");
+  mkdirSync(resolve(root, "src"), { recursive: true });
+  const write = (name: string, lines: string[]) => writeFileSync(resolve(root, name), `${lines.join("\n")}\n`);
+  const manifest = {
+    package: { name: "kit", version: "0.1.0" },
+    // Two names for the entry's file, which is loaded once.
+    library: { entry: "src/kit.zs", exports: { "./parts": "src/parts.zs", "./same": "src/kit.zs" } },
+  };
+  const parts = (body: string) => write("src/parts.zs", [
+    'import { expect } from "std/test";',
+    'import { base } from "./shared.zs";',
+    `export function parts(): i32 { return ${body}; }`,
+    'test "parts" { expect(parts()).toEqual(5); }',
+    // Not the program's: only the entry's `main` is.
+    "function main(): i32 { return 0; }",
+  ]);
+  write("z.json", [JSON.stringify(manifest)]);
+  write("src/shared.zs", ["export function base(): i32 { return 4; }"]);
+  write("src/kit.zs", [
+    'import { expect } from "std/test";',
+    'import { base } from "./shared.zs";',
+    "export function kit(): i32 { return base(); }",
+    'test "kit" { expect(kit()).toEqual(4); }',
+  ]);
+  parts("base() + 1");
+  const entry = resolve(root, "src/kit.zs");
+  const z = (...command: string[]) => spawnSync(driver, command, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+
+  for (const [input, modules] of [[root, 3], [resolve(root, "z.json"), 3], [entry, 2]] as const) {
+    const checked = z("check", input);
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.equal(checked.stdout, `checked ${modules} Z modules\n`);
+  }
+  const tested = z("test", root);
+  assert.equal(tested.status, 0, tested.stderr);
+  assert.match(tested.stdout, /kit/);
+  assert.match(tested.stdout, /parts/);
+  const entryTested = z("test", entry);
+  assert.equal(entryTested.status, 0, entryTested.stderr);
+  assert.doesNotMatch(entryTested.stdout, /parts/);
+
+  // Each name a package offers, with the module it stands for.
+  const offered = (...command: string[]) => {
+    const listed = z("metadata", ...command);
+    assert.equal(listed.status, 0, listed.stderr);
+    const document = JSON.parse(listed.stdout) as {
+      modules: Array<{ path: string }>;
+      exports: Array<{ specifier: string; module: number }>;
+      diagnostics: Array<{ path: string }>;
+    };
+    return {
+      names: document.exports.map(({ specifier, module }) => [specifier, basename(document.modules[module].path)]),
+      errors: document.diagnostics.map(({ path }) => basename(path)),
+    };
+  };
+  const names = [["kit", "kit.zs"], ["kit/parts", "parts.zs"], ["kit/same", "kit.zs"]];
+  assert.deepEqual(offered(root), { names, errors: [] });
+  assert.deepEqual(offered(root, "--declarations"), { names, errors: [] });
+  assert.deepEqual(offered(entry), { names: [names[0], names[2]], errors: [] });
+
+  // An error in an export the entry doesn't reach.
+  parts("missing()");
+  for (const command of ["check", "test", "metadata"]) {
+    const refused = z(command, root);
+    assert.equal(refused.status, 1, `${command}: ${refused.stdout}`);
+    assert.match(refused.stderr, /parts\.zs:3:39: error: unknown name missing/);
+  }
+  assert.equal(z("check", entry).status, 0);
+  parts("(");
+  assert.deepEqual(offered(root, "--declarations"), { names, errors: ["parts.zs"] });
+
+  // A program in the same z.json is built from its own entry only.
+  parts("missing()");
+  write("z.json", [JSON.stringify({ ...manifest, target: { name: "kit-demo", entry: "main.zs" } })]);
+  write("main.zs", ['import { kit } from "kit";', "function main(): i32 { return kit() - 4; }"]);
+  const ran = z("run", root);
+  assert.equal(ran.status, 0, ran.stderr);
+  const refused = z("check", root);
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.match(refused.stderr, /parts\.zs:3:39: error: unknown name missing/);
+  parts("base() + 1");
+  assert.equal(z("check", root).stdout, "checked 4 Z modules\n");
+}, 300_000);
+
 test("lists declarations without checking bodies under native metadata --declarations", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "metadata-declarations");

@@ -1639,7 +1639,7 @@ function parsedDiagnostic(in message: String, in entryPath: String): FileDiagnos
 // What `z check` does for one entry module, keeping the checked project with
 // its errors.
 function checkedProject(in entryPath: String, inout cache: SourceCache): NativeProject throws String {
-  let project = try loadCachedProject(entryPath, Option<String>.none, false, inout cache);
+  let project = try loadCachedProject(entryPath, Option<String>.none, false, false, inout cache);
   if (project.errors.length > 0) return project;
   match (attempt validateExecutableEntry(project, false)) {
     success => {}

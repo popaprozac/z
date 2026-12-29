@@ -92,7 +92,7 @@ z test <file.zs | project-directory | z.json>
 | Command | Purpose |
 | --- | --- |
 | `bun run z check file.zs` | Parse, type-check, and validate ownership without producing a binary |
-| `bun run z check path/to/project` | Check the `target.entry` selected by that project's `z.json` |
+| `bun run z check path/to/project` | Check the `target.entry` selected by that project's `z.json`; the native `z` also checks everything its library exports |
 | `bun run z check file.zs --native-frontend --timings` | Run the opt-in hybrid native frontend and report parity timings |
 | `bun run z emit file.zs` | Print the generated C-family source for one source entry |
 | `bun run z emit path/to/project` | Print the generated C-family source selected by `target.entry` without writing artifacts |
@@ -282,6 +282,11 @@ z build [project-directory | z.json] [--release]
 z build <entry.zs> <output> [--release]      # bootstrap compatibility
 z run [entry.zs | project-directory | z.json] [--release] [-- args...]
 ```
+
+Given a project, `check`, `test`, and `metadata` cover its target's entry, its
+library's entry, and every `library.exports` file, whether or not an entry
+imports it. Given a `.zs` file they cover that file and what it imports. `run`,
+`build`, and `emit` make one program, so they start at the target's entry.
 
 `emit` prints readable C without invoking Clang or writing a project artifact;
 the two-path bootstrap compatibility form writes the requested file.

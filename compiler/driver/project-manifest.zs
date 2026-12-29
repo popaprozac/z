@@ -2403,6 +2403,27 @@ export function configuredProjectEntryPath(
   return configuredPath(config.directory, entry);
 }
 
+// What a package offers, by the names importers use: its entry, then each of
+// its `library.exports`.
+export function packageExports(in config: NativeProjectConfig): Array<NativeSourceImport> {
+  let exports = Array<NativeSourceImport>();
+  if (!config.libraryConfigured) return exports;
+  const name = match (in config.packageName) {
+    some(text) => copy text;
+    none => "";
+  };
+  let specifiers = Array<String>(copy name);
+  for (const exported of config.libraryExports) {
+    specifiers.push(`${name}${exported.specifier.copyBytes(1, exported.specifier.byteLength)}`);
+  }
+  for (const specifier of specifiers) {
+    for (const imported of config.sourceImports) {
+      if (imported.specifier == specifier) exports.push(copy imported);
+    }
+  }
+  return exports;
+}
+
 export function loadProjectConfig(
   in entryPath: String
 ): NativeProjectConfig throws String {

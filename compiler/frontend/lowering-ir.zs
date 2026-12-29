@@ -44909,6 +44909,8 @@ function appendLoweredProgramBody(
     if (
       containsLoweredFunction(functions, declaration.name)
       && !containsName(nativeCExportNames, declaration.name)
+      // Only the entry's `main` keeps its name.
+      && !functionNeedsNativeNamespace(program, nativeCExportNames, moduleIndex, entryIndex, declaration.name)
     ) {
       throw `native module emission requires collision-safe function identity for ${declaration.name}`;
     }
