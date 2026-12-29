@@ -1751,13 +1751,13 @@ passed to an `in` parameter, and the object whose field or element is lent,
 payload for the arm, when it is one of these, and both keep the object they read
 from: `app.page` in `for (const row of app.page.rows)`. A `for` over a stored
 iterator or generator keeps it for each step alone, as the next pass steps what
-the place holds then.
+the place holds then. An awaited call and a task keep what they are lent in the
+same way, until they are done or cancelled.
 
 Only the object is kept, not what its fields contain. An item or a payload of
 another type, such as a `String` or a struct, is read where it is stored. Code
 that runs meanwhile must not change that collection or field through another
-name for the object; the compiler does not find this yet. Nor does an awaited
-call keep what its `in` parameters are lent yet: keep that in a local first.
+name for the object; the compiler does not find this yet.
 
 Cost: the reference count goes up once and down once for each object read from a
 field or an element. One that a local, a parameter, or `this` names needs

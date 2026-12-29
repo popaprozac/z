@@ -1839,6 +1839,8 @@ export function functionUsesGeneralFrame(
 // Whether an async closure runs as a general frame of its own: a block
 // body, or an expression body that holds a `try` or an await other than a
 // whole `await f()` or `try await f()`, which runs as `{ return <body>; }`.
+// So does one that passes a field or an element: only a frame can keep the
+// object it lies in.
 export function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: usize): boolean {
   const node = view tree.nodes[closure];
   if (node.labels.length < 4 || node.labels[3] != "async") return false;
@@ -1851,7 +1853,17 @@ export function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: us
     awaited = tree.nodes[body].children[0];
   }
   if (tree.nodes[awaited].kind == ExpressionKind.awaitExpression && tree.nodes[awaited].children.length == 1) {
-    return treeSuspendsOrTries(tree, tree.nodes[awaited].children[0]);
+    const call = tree.nodes[awaited].children[0];
+    let argument: usize = 1;
+    while (argument < tree.nodes[call].children.length) {
+      let passed = tree.nodes[call].children[argument];
+      if (tree.nodes[passed].kind == ExpressionKind.argumentReferenceExpression
+        && tree.nodes[passed].children.length == 1) passed = tree.nodes[passed].children[0];
+      if (tree.nodes[passed].kind == ExpressionKind.memberExpression
+        || tree.nodes[passed].kind == ExpressionKind.indexExpression) return true;
+      argument = argument + 1;
+    }
+    return treeSuspendsOrTries(tree, call);
   }
   return treeSuspendsOrTries(tree, body);
 }

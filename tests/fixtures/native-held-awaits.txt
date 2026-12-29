@@ -1,0 +1,67 @@
+freed returned element
+freed returned shown
+cleared
+freed returned page
+returned 13
+freed stored page
+freed stored shown
+cleared
+freed stored element
+stored 15
+freed text element
+freed text shown
+cleared
+freed text page
+text 9
+freed trait page
+freed trait element
+cleared
+freed trait shown
+trait 11
+freed slice element
+freed slice shown
+cleared
+freed slice page
+slice 45
+freed method element
+freed method shown
+cleared
+freed method page
+method 111
+freed own element
+freed own shown
+cleared
+freed own page
+own 8
+freed thrown page
+freed thrown shown
+cleared
+freed thrown element
+threw thrown element
+freed scoped element
+freed scoped shown
+cleared
+freed scoped page
+scoped 22
+freed closure element
+freed closure shown
+cleared
+freed closure page
+closure 12
+freed cancelled element
+freed cancelled shown
+cleared
+freed cancelled page
+cancelled
+26 13 13 5 7 26
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty
+freed empty

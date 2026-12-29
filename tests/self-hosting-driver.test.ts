@@ -4729,6 +4729,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(heldObjects.status, 0, heldObjects.stderr);
   assert.equal(heldObjects.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-held-objects.txt"), "utf8"));
+  // So does what an awaited call or a task is lent, until that is done. An
+  // element that owns something is lent where it is, and released once.
+  const heldAwaits = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-held-awaits.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(heldAwaits.status, 0, heldAwaits.stderr);
+  assert.equal(heldAwaits.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-held-awaits.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,
