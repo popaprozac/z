@@ -14799,7 +14799,7 @@ function staticallyResolvedExpressionTypeName(
         match (genericTypeShape(receiverTypeName)) {
           some(generic) => {
             if (
-              generic.base == "Array"
+              (generic.base == "Array" || generic.base == "Slice")
               && generic.arguments.length == 1
             ) return Option.some(generic.arguments[0].copyBytes(
               0,
@@ -15107,7 +15107,7 @@ function evidenceResolvedExpressionTypeName(
         match (genericTypeShape(receiverTypeName)) {
           some(generic) => {
             if (
-              generic.base == "Array"
+              (generic.base == "Array" || generic.base == "Slice")
               && generic.arguments.length == 1
             ) return Option.some(generic.arguments[0].copyBytes(
               0,
