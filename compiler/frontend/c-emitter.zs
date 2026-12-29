@@ -31460,6 +31460,11 @@ function appendMapRuntime(
   in program: LoweredProgram
 ): void throws String {
   for (const declaration of program.maps) {
+    // Storage that holds an Objective-C object in a struct starts zeroed and
+    // a vacated entry is cleared, as in an Array of such structs.
+    const strongSlots = !declaration.cxxValues
+      && (typeContainsObjectiveCStrongSlot(program, declaration.keyType)
+        || typeContainsObjectiveCStrongSlot(program, declaration.valueType));
     const keyType = try cType(declaration.keyType);
     const valueType = try cType(declaration.valueType);
     const valueIdentity = try loweredIntrinsicIdentity(declaration.valueType);
@@ -31695,6 +31700,12 @@ function appendMapRuntime(
       output.append("    }\n");
       output.append("    free(self->entries);\n");
       output.append("    self->entries = storage;\n");
+    } else if (strongSlots) {
+      output.append(`    Z_${declaration.name}_Entry *storage = (Z_${declaration.name}_Entry *)calloc(next, sizeof(Z_${declaration.name}_Entry));\n`);
+      output.append("    if (storage == NULL) abort();\n");
+      output.append(`    for (size_t index = 0; index < self->length; index += 1) { storage[index] = self->entries[index]; self->entries[index] = (Z_${declaration.name}_Entry){}; }\n`);
+      output.append("    free(self->entries);\n");
+      output.append("    self->entries = storage;\n");
     } else {
       output.append("    void *storage = realloc(self->entries, next * sizeof(Z_");
       output.append(declaration.name);
@@ -31778,6 +31789,7 @@ function appendMapRuntime(
         output.append("      std::destroy_at(&self->entries[last]);\n");
         output.append(`      return Z_${ownedOptionName}::make_some(std::move_if_noexcept(value));\n`);
       } else {
+        if (strongSlots) output.append(`      self->entries[last] = (Z_${declaration.name}_Entry){};\n`);
         output.append("      return (Z_");
         output.append(ownedOptionName);
         output.append("){ .tag = Z_");
@@ -31844,6 +31856,7 @@ function appendMapRuntime(
     output.append("      }\n");
     output.append("      self->length = last;\n");
     if (declaration.cxxValues) output.append("      std::destroy_at(&self->entries[last]);\n");
+    if (strongSlots) output.append(`      self->entries[last] = (Z_${declaration.name}_Entry){};\n`);
     output.append("      return true;\n");
     output.append("    }\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
@@ -31872,6 +31885,7 @@ function appendMapRuntime(
       } else output.append("_deinit(&self->entries[self->length].value_);\n");
     }
     if (declaration.cxxValues) output.append("    std::destroy_at(&self->entries[self->length]);\n");
+    if (strongSlots) output.append(`    self->entries[self->length] = (Z_${declaration.name}_Entry){};\n`);
     output.append("  }\n");
     output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(uint64_t));\n");
     output.append("  self->tombstones = 0;\n");
@@ -31953,6 +31967,7 @@ function appendSetRuntime(
   in program: LoweredProgram
 ): void throws String {
   for (const declaration of program.sets) {
+    const strongSlots = typeContainsObjectiveCStrongSlot(program, declaration.elementType);
     const elementType = try cType(declaration.elementType);
     const elementIdentity = try loweredIntrinsicIdentity(
       declaration.elementType
@@ -32093,13 +32108,21 @@ function appendSetRuntime(
     output.append("    if (next > SIZE_MAX / sizeof(");
     output.append(elementType);
     output.append(")) abort();\n");
-    output.append("    void *storage = realloc(self->values, next * sizeof(");
-    output.append(elementType);
-    output.append("));\n");
-    output.append("    if (storage == NULL) abort();\n");
-    output.append("    self->values = (");
-    output.append(elementType);
-    output.append(" *)storage;\n");
+    if (strongSlots) {
+      output.append(`    ${elementType} *storage = (${elementType} *)calloc(next, sizeof(${elementType}));\n`);
+      output.append("    if (storage == NULL) abort();\n");
+      output.append(`    for (size_t index = 0; index < self->length; index += 1) { storage[index] = self->values[index]; self->values[index] = (${elementType}){}; }\n`);
+      output.append("    free(self->values);\n");
+      output.append("    self->values = storage;\n");
+    } else {
+      output.append("    void *storage = realloc(self->values, next * sizeof(");
+      output.append(elementType);
+      output.append("));\n");
+      output.append("    if (storage == NULL) abort();\n");
+      output.append("    self->values = (");
+      output.append(elementType);
+      output.append(" *)storage;\n");
+    }
     output.append("    self->capacity = next;\n  }\n");
     output.append("  self->values[self->length] = value;\n");
     output.append("  self->length += 1;\n");
@@ -32148,6 +32171,7 @@ function appendSetRuntime(
       output.append("          movedSlot = (movedSlot + 1) & (self->bucketCount - 1);\n");
       output.append("        }\n      }\n");
       output.append("      self->length = last;\n");
+      if (strongSlots) output.append(`      self->values[last] = (${elementType}){};\n`);
       output.append("      return (Z_");
       output.append(optionName);
       output.append("){ .tag = Z_");
@@ -32199,7 +32223,9 @@ function appendSetRuntime(
     output.append("          if ((uint32_t)self->buckets[movedSlot] == self->length) { self->buckets[movedSlot] = ((uint64_t)movedHash << 32) | (entry + 1); break; }\n");
     output.append("          movedSlot = (movedSlot + 1) & (self->bucketCount - 1);\n");
     output.append("        }\n      }\n");
-    output.append("      self->length = last;\n      return true;\n    }\n");
+    output.append("      self->length = last;\n");
+    if (strongSlots) output.append(`      self->values[last] = (${elementType}){};\n`);
+    output.append("      return true;\n    }\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n  return false;\n}\n\n");
     output.append("static __attribute__((unused)) void Z_");
@@ -32213,6 +32239,7 @@ function appendSetRuntime(
       output.append(declaration.elementType.name);
       output.append("_deinit(&self->values[self->length]);\n");
     }
+    if (strongSlots) output.append(`    self->values[self->length] = (${elementType}){};\n`);
     output.append("  }\n");
     output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(uint64_t));\n");
     output.append("  self->tombstones = 0;\n}\n\n");
@@ -36708,6 +36735,11 @@ function emitLoweredC(
       }
     }
     if (declaration.cxxValues) output.append("    std::destroy_at(&self->entries[self->length]);\n");
+    // free() runs no ARC release: clear the entry's strong fields.
+    if (!declaration.cxxValues && (typeContainsObjectiveCStrongSlot(program, declaration.keyType)
+      || typeContainsObjectiveCStrongSlot(program, declaration.valueType))) {
+      output.append(`    self->entries[self->length] = (Z_${declaration.name}_Entry){};\n`);
+    }
     output.append("  }\n");
     output.append("  free(self->entries);\n");
     output.append("  free(self->buckets);\n");
@@ -36734,6 +36766,10 @@ function emitLoweredC(
       } else {
         output.append("_deinit(&self->values[self->length]);\n");
       }
+    }
+    if (typeContainsObjectiveCStrongSlot(program, declaration.elementType)) {
+      const elementType = try cType(declaration.elementType);
+      output.append(`    self->values[self->length] = (${elementType}){};\n`);
     }
     output.append("  }\n");
     output.append("  free(self->values);\n");

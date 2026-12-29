@@ -7794,6 +7794,13 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-objc-subclass-properties.zs", "true renamed false\ntrue false false\n4 false\n"],
       // A local with the name of a class the body sends a message to.
       ["tests/fixtures/native-objc-local-names.zs", "true true 3\n"],
+      // Structs that hold an object as a Map's values, its keys, and a Set's
+      // items: a new slot held no object yet but released one, and an emptied
+      // slot kept its object. The numbers count the objects alive.
+      ["tests/fixtures/native-objc-map-structs.zs", [
+        "values 20", "replaced 19", "deleted true true 17", "took 5 53", "removed 16", "cleared 0 0",
+        "keys 20 20", "deleted true true", "left 19 19 19 19", "no x0", "cleared 0", "end 0 0 0 0", "",
+      ].join("\n")],
       // A struct held as a trait value: its Objective-C object is released with
       // it, whether the value is dropped, consumed, or moved out.
       ["tests/fixtures/native-objc-trait-structs.zs", "finished 59 true\nmoved 59\nleft false false false\n"],
