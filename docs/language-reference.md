@@ -967,6 +967,7 @@ text value.
 | Async handle | `Task<T>` or `Task<T, E>` | Owned structured task handle; the second form carries a typed error channel |
 | Weak identity | `Weak<T>` | Non-owning reference to an ARC-managed class or an Objective-C object, recovered through `upgrade()` |
 | Text construction | `TextBuffer` | Move-only mutable UTF-8 builder imported from `std/text` |
+| Several numbers at once | `Vector<f32, 4>` | Plain 16-byte value that one instruction works on, imported from `std/simd` |
 | Region owner | `Arena` | Move-only region allocator imported from `std/memory` |
 | Hash composition | `Hasher` | Compiler-supplied mutable state passed to `Hashable.hash`, imported from `std/hash` |
 | Hash contract | `Hashable` | Nominal equality and hashing trait for readonly collection keys, imported from `std/hash` |
@@ -3516,6 +3517,60 @@ can be composed with checked construction when deliberate rounding is desired.
 `f32(value)` traps unless the `f32` holds the value exactly. A value beyond the
 `f32` range becomes an infinity, and NaN stays NaN.
 Boolean conversion and implicit widening remain unavailable.
+
+### Vectors
+
+A `Vector` from `std/simd` holds several numbers that one processor instruction
+works on together (native compiler only). There are four, each 16 bytes, so
+the same program uses NEON on arm64 and SSE2 on x86-64:
+
+| Type | Holds |
+| --- | --- |
+| `Vector<f32, 4>` | four `f32` |
+| `Vector<f64, 2>` | two `f64` |
+| `Vector<i32, 4>` | four `i32` |
+| `Vector<u8, 16>` | sixteen `u8` |
+
+```zs
+import { Vector } from "std/simd";
+
+function dot(left: Slice<f32>, right: Slice<f32>): f32 {
+  let total = Vector<f32, 4>.zero;
+  let i: usize = 0;
+  while (i + 4 <= left.length) {
+    total = total + Vector<f32, 4>.load(left, i) * Vector<f32, 4>.load(right, i);
+    i = i + 4;
+  }
+  let sum = total.sum();
+  while (i < left.length) {
+    sum = sum + left[i] * right[i];
+    i = i + 1;
+  }
+  return sum;
+}
+```
+
+- `Vector<f32, 4>.zero` is all zeros, and `Vector<f32, 4>.fill(value)` has the
+  same value in every place.
+- `Vector<f32, 4>.load(values, start)` reads the numbers from `start` on, and
+  `v.store(inout values, start)` writes them back. Each checks once that the
+  whole vector is inside `values`, and stops the program when it is not.
+- `+`, `-`, `*`, and `/` work on each pair of numbers. Both sides are the same
+  vector type. Integers are checked as everywhere else: the program stops when
+  any result does not fit, and on a division by zero. `wrappingAdd`,
+  `wrappingSubtract`, and `wrappingMultiply` are the unchecked forms.
+- `sum()` adds the numbers of one vector. For integers it is the exact total,
+  which has to fit the number type. For `f32` it is `(0 + 1) + (2 + 3)`, so
+  every platform rounds it the same way.
+- `==`, `!=`, `<`, `<=`, `>`, and `>=` give a mask, `Vector<boolean, 4>` for
+  two vectors of four. `mask.any()` and `mask.all()` answer for the whole
+  vector, and `mask.select(a, b)` takes each number of `a` where the comparison
+  holds and of `b` where it does not.
+
+A vector is a plain value, copied like a number, and goes wherever a number
+does: a field, a list, a closure, an `Option`. `Vector` is the only type that
+takes a number between `<` and `>`. Reading one number of a vector, `&` and `|`
+on masks, and writing a vector to the console are not available.
 
 ## Collections and views
 

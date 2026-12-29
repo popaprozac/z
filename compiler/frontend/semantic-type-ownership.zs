@@ -19,6 +19,7 @@ import {
   fixedArrayShape,
   genericTypeShape,
   isNumericTypeName,
+  isPlainValueTypeName,
   nativeFunctionSignature,
   nativeObjCObjectTypeName,
   nullableTargetType,
@@ -108,6 +109,7 @@ function typeIsThreadShareableInner(
     || typeName == "__z_std_text_Utf8Error"
     || typeName == "TaskControl"
     || typeName == "TaskScope"
+    || isPlainValueTypeName(typeName)
   ) return true;
   match (nativeFunctionSignature(typeName)) {
     some(signature) => return signature.threadContract == "thread.any";
@@ -291,6 +293,7 @@ function typeIsThreadTransferableInner(
     || typeName == "TextBuffer"
     || typeName == "TaskControl"
     || typeName == "TaskScope"
+    || isPlainValueTypeName(typeName)
   ) return true;
   if (
     stringStartsWith(typeName, "view ")
@@ -2036,7 +2039,7 @@ export function typeIsImplicitPlacementCopy(
   in visiting: Array<String>
 ): boolean {
   const actual = transparentTypeName(modules, moduleIndex, typeName);
-  if (actual == "String" || actual == "void" || actual == "boolean" || isNumericTypeName(actual)) return true;
+  if (actual == "String" || actual == "void" || isPlainValueTypeName(actual)) return true;
   match (fixedArrayShape(actual)) {
     some(array) => return typeIsImplicitPlacementCopy(modules, moduleIndex, array.elementType, visiting);
     none => {}

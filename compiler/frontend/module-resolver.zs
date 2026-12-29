@@ -103,6 +103,7 @@ import {
   asyncScopeErrorOffset,
   asyncScopeValueOffset,
   operandTypeKey,
+  vectorOperandKey,
   iteratorStepKey,
   narrowedReadKey,
   narrowedTraitKey,
@@ -139,6 +140,7 @@ import {
   collectionHasLength,
   collectionHasCapacity,
   throwingGeneratorHandleType,
+  vectorStaticSignature,
 } from "./semantic-intrinsics.zs";
 import {
   NativeStandardCallShape,
@@ -345,7 +347,9 @@ import {
   isIntrinsicTypeName,
   isNullableTypeName,
   isNumericTypeName,
+  isPlainValueTypeName,
   isTypeSymbolKind,
+  isVectorTypeName,
   nativeFunctionDisplayType,
   nativeFunctionSignature,
   nativeFunctionTypeName,
@@ -356,6 +360,8 @@ import {
   stringEndsWith,
   stringStartsWith,
   fixedArrayShape,
+  vectorElementType,
+  vectorMaskType,
 } from "./semantic-type-shapes.zs";
 import {
   headerTypeIsAmbiguous,
@@ -6980,6 +6986,133 @@ function requireNamespaceValueRead(
   }
 }
 
+// What an operation on vectors works on: lowering chooses the operation from
+// it, and most expressions don't record their type.
+function recordVectorOperand(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  operand: usize,
+  in typeName: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  const vector = operatorOperandType(modules, moduleIndex, typeName);
+  if (!isVectorTypeName(vector)) return;
+  recordValueResolutionAt(modules, moduleIndex, vectorOperandKey(tree, operand),
+    tree.nodes[operand].line, tree.nodes[operand].column, vector, inout evidence);
+}
+
+function refuseVectorConstruction(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  callee: usize
+): void throws ModuleResolveError {
+  if (tree.nodes[callee].kind != ExpressionKind.identifierExpression) return;
+  const vector = transparentTypeName(modules, moduleIndex, tree.nodes[callee].value);
+  if (!isVectorTypeName(vector)) return;
+  throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `a vector is made with ${vector}.load(values, start), ${vector}.fill(value), or ${vector}.zero`,
+    tree.nodes[callee].line, tree.nodes[callee].column);
+}
+
+// `Vector<f32, 4>.zero`, the one value a vector type has, or "" for a member
+// of any other type.
+function vectorZeroType(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const receiver = tree.nodes[index].children[0];
+  const authored = typeExpressionName(tree, receiver);
+  const vector = transparentTypeName(modules, moduleIndex, authored);
+  const element = vectorElementType(vector);
+  if (element.byteLength == 0) return "";
+  const memberName = identifierLookupName(tree.nodes[index].value);
+  if (memberName == "zero" && element != "boolean") {
+    recordVectorOperand(modules, moduleIndex, tree, receiver, vector, inout evidence);
+    return vector;
+  }
+  const called = match (vectorStaticSignature(vector, memberName)) {
+    some(_) => true;
+    none => false;
+  };
+  if (called) throw providedCallValueError(module, tree, index, `${vector}.${memberName}`, "");
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `type ${vector} has no static member ${memberName}`, tree.nodes[index].line, tree.nodes[index].column);
+}
+
+// `Vector<f32, 4>.load(values, start)` and `Vector<f32, 4>.fill(value)`.
+function inferVectorStaticCall(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  calleeIndex: usize,
+  index: usize,
+  in vector: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const methodName = identifierLookupName(tree.nodes[calleeIndex].value);
+  match (vectorStaticSignature(vector, methodName)) {
+    some(signature) => {
+      const receiver = tree.nodes[calleeIndex].children[0];
+      recordVectorOperand(modules, moduleIndex, tree, receiver, vector, inout evidence);
+      const arguments = callArgumentNodes(tree.nodes[index].children);
+      const substitutions = Array<NativeValueBinding>();
+      const callType = try inferSignatureCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
+        arguments, inout bindings, "", "", `${vector}.${methodName}`, signature, substitutions, 0, 0, "value",
+        inout evidence);
+      return callType;
+    }
+    none => {}
+  }
+  throw resolutionError(ModuleResolveErrorKind.unknownMember, module.path,
+    `type ${vector} has no static method ${methodName}`,
+    tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column);
+}
+
+// `mask.select(a, b)`: each item of `a` where the mask holds, of `b` where it
+// does not. Both are the same type of vector, as long as the mask.
+function inferVectorSelect(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  in mask: String,
+  inout bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): String throws ModuleResolveError {
+  const node = view tree.nodes[index];
+  const arguments = callArgumentNodes(node.children);
+  if (arguments.length != 2) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `select expects two vectors, received ${arguments.length} argument(s)`, node.line, node.column);
+  let chosen = "";
+  for (const argument of arguments) {
+    const inferred = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, argument,
+      inout bindings, inout evidence);
+    try requireSettledExpressionType(module, tree, argument, inferred);
+    const type = operatorOperandType(modules, moduleIndex, inferred);
+    if (chosen.byteLength == 0 && vectorMaskType(type) == mask) {
+      chosen = copy type;
+      recordVectorOperand(modules, moduleIndex, tree, argument, type, inout evidence);
+    } else if (type != chosen || chosen.byteLength == 0) {
+      const wanted = chosen.byteLength > 0 ? copy chosen : `a vector as long as ${mask}`;
+      throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `select expects ${wanted}, found ${type}`, tree.nodes[argument].line, tree.nodes[argument].column);
+    }
+  }
+  return chosen;
+}
+
 // A static access on a type the compiler provides names one of the members
 // checked before this, or nothing: `i32.foo`, `String.addressOf(5)`, and
 // `Utf8Error.nope` are refused here. A user or foreign type answers for its own.
@@ -7364,7 +7497,7 @@ function typeNameIsSettled(
   }
   const transparent = transparentTypeName(modules, moduleIndex, typeName);
   if (transparent != typeName) return typeNameIsSettled(modules, moduleIndex, transparent);
-  if (isNumericTypeName(typeName) || typeName == "boolean") return true;
+  if (isPlainValueTypeName(typeName)) return true;
   match (fixedArrayShape(typeName)) {
     some(shape) => return typeNameIsSettled(modules, moduleIndex, shape.elementType);
     none => {}
@@ -8075,7 +8208,7 @@ function localValueIsNotCallable(
   moduleIndex: usize,
   in typeName: String
 ): boolean {
-  if (isNumericTypeName(typeName) || typeName == "boolean" || typeName == "String") return true;
+  if (isPlainValueTypeName(typeName) || typeName == "String") return true;
   match (genericTypeShape(typeName)) {
     some(shape) => {
       if (
@@ -13758,6 +13891,8 @@ function inferExpressionNodeKind(
         inout evidence);
       if (staticMethod.byteLength > 0) return staticMethod;
       try requireObjectiveCClassValue(module, modules, moduleIndex, tree, index);
+      const vectorZero = try vectorZeroType(module, modules, moduleIndex, tree, index, inout evidence);
+      if (vectorZero.byteLength > 0) return vectorZero;
       try requireBuiltinStaticMember(module, modules, moduleIndex, tree, index, "member");
       try requireBareVariantContext(module, modules, moduleIndex, tree, index, memberName, bindings);
       if (moduleSymbolIndex(modules[moduleIndex], candidateType) >= modules[moduleIndex].symbols.length) {
@@ -14387,6 +14522,7 @@ function inferExpressionNodeKind(
       left,
       right
     );
+    recordVectorOperand(modules, moduleIndex, tree, children[0], left, inout evidence);
     recordExpressionResolution(
       modules,
       moduleIndex,
@@ -15158,6 +15294,9 @@ function inferExpressionNodeKind(
       );
     }
     const indexedOwner = transparentTypeName(modules, moduleIndex, owner);
+    const vectorOwner = operatorOperandType(modules, moduleIndex, owner);
+    if (isVectorTypeName(vectorOwner)) throw resolutionError(ModuleResolveErrorKind.invalidOperator, module.path,
+      "a vector has no index; store it into a list to read its items", node.line, node.column);
     const elementType = arrayElementType(indexedOwner);
     let elementViewVisiting = Array<String>();
     if (typeContainsStoredView(
@@ -15714,6 +15853,7 @@ function inferExpressionNodeKind(
       try requireExpressionType(module, modules, moduleIndex, tree, messageInput, "String", messageType, bindings);
       return "void";
     }
+    try refuseVectorConstruction(module, modules, moduleIndex, tree, calleeIndex);
     // The matcher call below reads `expect(value)` itself, so one inferred
     // here has no matcher.
     if (namesTestImport(module, tree, calleeIndex, bindings, "expect")) {
@@ -15752,6 +15892,8 @@ function inferExpressionNodeKind(
             bindings, inout actualType, inout expectedType, inout evidence);
           const comparisonType = try binaryOperatorType(module, modules, moduleIndex,
             tree, index, "==", actualType, expectedType);
+          if (isVectorTypeName(comparisonType)) throw testUseError(module, tree, index,
+            "toEqual does not compare vectors; expect((a == b).all()) does");
           recordExpressionResolution(modules, moduleIndex, tree, actualInput, actualType, inout evidence);
           recordExpressionResolution(modules, moduleIndex, tree, expectedInput, expectedType, inout evidence);
           return "void";
@@ -17764,6 +17906,9 @@ function inferExpressionNodeKind(
             }
             none => {}
           }
+          if (isVectorTypeName(candidate)) return try inferVectorStaticCall(
+            module, modules, moduleIndex, arena, tree, calleeIndex, index, candidate, inout bindings, inout evidence
+          );
           if (channelFactory) {
             ownerType = candidate.copyBytes(0, candidate.byteLength);
             staticMethod = true;
@@ -18177,6 +18322,11 @@ function inferExpressionNodeKind(
           }
           none => {}
         }
+        const vectorOwner = transparentTypeName(modules, moduleIndex, ownerType);
+        recordVectorOperand(modules, moduleIndex, tree, receiverIndex, vectorOwner, inout evidence);
+        if (methodName == "select" && vectorElementType(vectorOwner) == "boolean") return try inferVectorSelect(
+          module, modules, moduleIndex, arena, tree, index, vectorOwner, inout bindings, inout evidence
+        );
         if (methodName == "add" && importedStandardType(module, ownerType, "std/hash", "Hasher")) {
           const argumentNodes = callArgumentNodes(children);
           if (argumentNodes.length != 1) throw resolutionError(
@@ -18660,7 +18810,8 @@ function inferExpressionNodeKind(
             tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column);
         }
         if (ownerType != readonlyOwnerType
-          && (collectionHasLength(readonlyOwnerType) || isIntegerTypeName(readonlyOwnerType))) {
+          && (collectionHasLength(readonlyOwnerType) || isIntegerTypeName(readonlyOwnerType)
+            || isVectorTypeName(readonlyOwnerType))) {
           ownerType = readonlyOwnerType.copyBytes(0, readonlyOwnerType.byteLength);
         }
         if (stringStartsWith(readonlyOwnerType, "readonly ")) {

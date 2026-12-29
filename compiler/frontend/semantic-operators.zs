@@ -4,6 +4,7 @@ import {
   isUnresolvedExternalType,
   typeSymbolLocation,
   transparentTypeName,
+  viewTypeName,
 } from "./semantic-type-identities.zs";
 import { nativeObjectiveCReferenceAssignable, verifiedForeignNumericUnderlyingType } from "./semantic-expression-types.zs";
 import { validateConstantShift } from "./semantic-numeric-constants.zs";
@@ -11,8 +12,11 @@ import {
   isIntegerTypeName,
   isNullableTypeName,
   isNumericTypeName,
+  isPlainValueTypeName,
   nullableTargetType,
   stringStartsWith,
+  vectorElementType,
+  vectorMaskType,
 } from "./semantic-type-shapes.zs";
 import {
   typeHasCleanup,
@@ -218,7 +222,7 @@ export function unaryOperatorType(
         "nested view values are not valid"
       );
     }
-    return `view ${operand}`;
+    return viewTypeName(modules, moduleIndex, operand);
   }
   if (operator == "copy") {
     let copiedType = operand.copyBytes(0, operand.byteLength);
@@ -301,12 +305,13 @@ export function unaryOperatorType(
   );
 }
 
-// A view of a number or boolean in a value context is the value it looks at:
-// one load from the storage the view refers to. Any other type is itself.
+// A view of a number, a boolean, or a vector in a value context is the value it
+// looks at: one load from the storage the view refers to. Any other type is
+// itself.
 export function scalarViewValueType(in source: String): String {
   if (!stringStartsWith(source, "view ")) return copy source;
   const viewed = source.copyBytes(5, source.byteLength);
-  if (viewed == "boolean" || isNumericTypeName(viewed)) return viewed;
+  if (isPlainValueTypeName(viewed)) return viewed;
   return copy source;
 }
 
@@ -329,6 +334,38 @@ export function operatorOperandType(
   return transparent;
 }
 
+// An operator on std/simd vectors works on each pair of items: arithmetic
+// gives a vector, and a comparison gives the mask that says where it holds.
+// Both sides are the same vector type. "" when neither side is a vector.
+function vectorOperatorType(
+  in module: ParsedModule,
+  in tree: ExpressionTree,
+  index: usize,
+  in operator: String,
+  in left: String,
+  in right: String
+): String throws ModuleResolveError {
+  const leftElement = vectorElementType(left);
+  const rightElement = vectorElementType(right);
+  if (leftElement.byteLength == 0 && rightElement.byteLength == 0) return "";
+  if (leftElement == "boolean" || rightElement == "boolean") throw invalidOperator(module, tree, index,
+    `operator ${operator} does not work on the result of comparing vectors; ask it any(), all(), or select(a, b)`);
+  const compares = operator == "==" || operator == "!=" || operator == "<" || operator == "<="
+    || operator == ">" || operator == ">=";
+  if (!compares && operator != "+" && operator != "-" && operator != "*" && operator != "/") {
+    throw invalidOperator(module, tree, index, `operator ${operator} does not work on vectors`);
+  }
+  if (left != right) {
+    const vector = leftElement.byteLength > 0 ? copy left : copy right;
+    const other = leftElement.byteLength > 0 ? copy right : copy left;
+    const single = isNumericTypeName(other) ? `; ${vector}.fill(value) has the same value in every place` : "";
+    throw invalidOperator(module, tree, index,
+      `operator ${operator} needs two vectors of the same type, found ${left} and ${right}${single}`);
+  }
+  if (compares) return vectorMaskType(left);
+  return copy left;
+}
+
 export function binaryOperatorType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -344,6 +381,8 @@ export function binaryOperatorType(
   const left = operatorOperandType(modules, moduleIndex, leftSource);
   const right = operatorOperandType(modules, moduleIndex, rightSource);
   if (left.byteLength == 0 || right.byteLength == 0) return "";
+  const vector = try vectorOperatorType(module, tree, index, operator, left, right);
+  if (vector.byteLength > 0) return vector;
   // Known native enum identities still have a header namespace. Do not defer
   // their equality result as unresolved external semantics: inferred boolean
   // locals need this evidence, including flags read from ObjC properties.

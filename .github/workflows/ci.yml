@@ -320,8 +320,8 @@ jobs:
           # Objects in COM's shape, written in C, whose text is UTF-16 on Windows,
           # byte buffers whose lengths C keeps in several integer types, C's
           # `long`, whose width depends on the platform, values named after words
-          # that Windows' headers define, and a program with a C++ header.
-          for program in native-com-objects native-com-handlers native-com-corrections native-com-ids native-windows-strings native-byte-buffers native-integer-types native-untyped-handles native-header-macro-names native-partial-structs native-cpp-throws; do
+          # that Windows' headers define, a program with a C++ header, and vectors.
+          for program in native-com-objects native-com-handlers native-com-corrections native-com-ids native-windows-strings native-byte-buffers native-integer-types native-untyped-handles native-header-macro-names native-partial-structs native-cpp-throws native-vectors; do
             (cd tests/fixtures && timeout 60 "$z" run $program.zs | tr -d '\r' | tee "$RUNNER_TEMP/$program.txt")
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/$program.txt" | diff <(tr -d '\r' < "tests/fixtures/$program.txt") -
           done

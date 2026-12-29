@@ -91,10 +91,14 @@ import {
   genericTypeShape,
   isIntegerTypeName,
   isNumericTypeName,
+  isPlainValueTypeName,
+  isVectorTypeName,
   nativeFunctionSignature,
   nativeObjCObjectTypeName,
   nullableTargetType,
   qualifiedTypeMember,
+  vectorElementType,
+  vectorIdentity,
 } from "./semantic-type-shapes.zs";
 import {
   NativeValueBinding,
@@ -120,7 +124,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -160,6 +164,9 @@ export enum LoweredTypeKind {
   usizeType,
   f32Type,
   f64Type,
+  // A std/simd Vector, or the mask that comparing two of them gives: a plain
+  // value of 16 bytes.
+  vectorType,
   fsLockType,
   arenaType,
   hasherType,
@@ -325,6 +332,9 @@ export enum LoweredExpressionKind {
   closureCaptureValue,
   receiverValue,
   integerValue,
+  // Work on std/simd vectors. value: the operation and the type it is for,
+  // as `add___z_Vector_f32_4`; children: its operands.
+  vectorOperation,
   stringValue,
   cstringProjection,
   // A text for C code that reads up to a zero byte. A whole String ends in
@@ -1048,6 +1058,15 @@ export struct LoweredProgram {
   // Native spellings of the C++ value types the program uses.
   cxxValueTypes: Array<String> = Array<String>();
   traits: Array<LoweredTrait> = Array<LoweredTrait>();
+  // Whether a file imports std/simd, which every use of a vector needs.
+  usesVectors: boolean = false;
+}
+
+function importsVectors(in program: Program): boolean {
+  for (const declaration of program.imports) {
+    if (declaration.header == "std/simd") return true;
+  }
+  return false;
 }
 
 function collectForeignResources(
@@ -4497,6 +4516,8 @@ function lowerTypeName(
   in program: Program,
   in name: String
 ): LoweredType throws String {
+  const vector = vectorIdentity(name);
+  if (vector.byteLength > 0) return LoweredType({ kind: LoweredTypeKind.vectorType, name: vector });
   match (decodedObjCProtocolIdentity(name)) {
     some(spelling) => return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: spelling });
     none => {}
@@ -4922,6 +4943,8 @@ function lowerModuleTypeName(
   in importedTypes: Array<LoweredImportedType>,
   in name: String
 ): LoweredType throws String {
+  const vector = vectorIdentity(name);
+  if (vector.byteLength > 0) return LoweredType({ kind: LoweredTypeKind.vectorType, name: vector });
   if (!stringStartsWith(name, "__z_")) {
     match (decodedCxxIdentity(name)) {
       some(decoded) => return try lowerModuleTypeName(program, importedTypes, decoded);
@@ -6027,6 +6050,7 @@ export function viewPayloadLoadsAsValue(in type: LoweredType): boolean {
     || type.kind == LoweredTypeKind.usizeType
     || type.kind == LoweredTypeKind.f32Type
     || type.kind == LoweredTypeKind.f64Type
+    || type.kind == LoweredTypeKind.vectorType
     || type.kind == LoweredTypeKind.foreignEnumType;
 }
 
@@ -6045,7 +6069,8 @@ function threadShareablePrimitive(in name: String): boolean {
     || name == "usize"
     || name == "f32"
     || name == "f64"
-    || name == "String";
+    || name == "String"
+    || isVectorTypeName(name);
 }
 
 function copyTypePath(in values: Array<String>): Array<String> {
@@ -18280,7 +18305,8 @@ function typeIsPlainNumber(kind: LoweredTypeKind): boolean {
     || kind == LoweredTypeKind.i32Type || kind == LoweredTypeKind.i64Type || kind == LoweredTypeKind.u8Type
     || kind == LoweredTypeKind.u16Type || kind == LoweredTypeKind.u32Type || kind == LoweredTypeKind.u64Type
     || kind == LoweredTypeKind.isizeType || kind == LoweredTypeKind.usizeType || kind == LoweredTypeKind.f32Type
-    || kind == LoweredTypeKind.f64Type || kind == LoweredTypeKind.foreignEnumType;
+    || kind == LoweredTypeKind.f64Type || kind == LoweredTypeKind.vectorType
+    || kind == LoweredTypeKind.foreignEnumType;
 }
 
 // What `holdAwaitedPlace` takes a reference for, told from the source. An
@@ -18584,15 +18610,15 @@ function scalarViewRead(in typeName: Option<String>): String {
     some(name) => {
       if (!stringStartsWith(name, "view ")) return "";
       const viewed = name.copyBytes(5, name.byteLength);
-      if (viewed == "boolean" || isNumericTypeName(viewed)) return viewed;
+      if (isPlainValueTypeName(viewed)) return viewed;
     }
     none => {}
   }
   return "";
 }
 
-// An expression in a value context: one whose type is a view of a number or
-// boolean is read, giving the value it looks at.
+// An expression in a value context: one whose type is a view of a number, a
+// boolean, or a vector is read, giving the value it looks at.
 function lowerValueExpression(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -19101,6 +19127,95 @@ function resolvedLocalTypeAlias(in program: Program, in typeName: String): Strin
 // A value passed where a Slice is expected: a stored Array, fixed array, or
 // embedded bytes of the same element type is borrowed as a Slice for the
 // call. Any other value is returned unchanged.
+// The vector type of an operand, or of the type a static member is read from,
+// or "" for anything else. The checker records it under the operand's own key.
+function operandVectorType(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, operand: usize): String {
+  const checked = evidenceResolutionAt(evidence, vectorOperandKey(tree, operand));
+  if (checked >= evidence.expressionResolutions.length) return "";
+  const recorded = view evidence.expressionResolutions[checked].typeName;
+  if (isVectorTypeName(recorded)) return copy recorded;
+  return "";
+}
+
+function lowerVectorOperator(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  in vector: String,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const node = view tree.nodes[index];
+  const left = try lowerExpressionExpected(program, importedTypes, evidence, tree, node.children[0], vector,
+    inout output);
+  const right = try lowerExpressionExpected(program, importedTypes, evidence, tree, node.children[1], vector,
+    inout output);
+  let name = "divide";
+  if (node.value == "+") name = "add";
+  else if (node.value == "-") name = "subtract";
+  else if (node.value == "*") name = "multiply";
+  else if (node.value == "==") name = "equal";
+  else if (node.value == "!=") name = "not_equal";
+  else if (node.value == "<") name = "less";
+  else if (node.value == "<=") name = "less_equal";
+  else if (node.value == ">") name = "greater";
+  else if (node.value == ">=") name = "greater_equal";
+  return pushExpression(inout output, LoweredExpressionKind.vectorOperation, `${name}_${vectorIdentity(vector)}`,
+    Array<usize>(left, right), Array<String>());
+}
+
+// A call on a vector or on its type. `vector` is what the call is made on.
+function lowerVectorCall(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  in vector: String,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const node = view tree.nodes[index];
+  const callee = node.children[0];
+  const receiver = tree.nodes[callee].children[0];
+  const name = view tree.nodes[callee].value;
+  const element = vectorElementType(vector);
+  let operated = copy vector;
+  // `select` works on vectors of its arguments' type, which the mask only
+  // gives the length of.
+  if (name == "select" && node.children.length == 3) {
+    const chosen = operandVectorType(evidence, tree, node.children[1]);
+    if (chosen.byteLength > 0) operated = copy chosen;
+  }
+  let children = Array<usize>();
+  if (name != "load" && name != "fill") {
+    children.push(try lowerExpressionExpected(program, importedTypes, evidence, tree, receiver, vector,
+      inout output));
+  }
+  let position: usize = 1;
+  while (position < node.children.length) {
+    let argument = node.children[position];
+    if (tree.nodes[argument].kind == ExpressionKind.argumentReferenceExpression) {
+      argument = tree.nodes[argument].children[0];
+    }
+    const memory = name == "load" || name == "store";
+    if (memory && position == 1) {
+      const items = try lowerExpression(program, importedTypes, evidence, tree, argument, inout output);
+      children.push(try lowerSliceArgument(program, importedTypes, evidence, tree, argument, `Slice<${element}>`,
+        items, inout output));
+    } else {
+      let expected = copy operated;
+      if (memory) expected = "usize";
+      else if (name == "fill") expected = copy element;
+      children.push(try lowerExpressionExpected(program, importedTypes, evidence, tree, argument, expected,
+        inout output));
+    }
+    position = position + 1;
+  }
+  return pushExpression(inout output, LoweredExpressionKind.vectorOperation, `${name}_${vectorIdentity(operated)}`,
+    children, Array<String>());
+}
+
 function lowerSliceArgument(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -20925,6 +21040,7 @@ function lowerExpressionNode(
         || operandType.kind == LoweredTypeKind.usizeType
         || operandType.kind == LoweredTypeKind.f32Type
         || operandType.kind == LoweredTypeKind.f64Type
+        || operandType.kind == LoweredTypeKind.vectorType
         || operandType.kind == LoweredTypeKind.cstringType
         || operandType.kind == LoweredTypeKind.foreignHandleType
         || (
@@ -20978,6 +21094,7 @@ function lowerExpressionNode(
         && operandType.kind != LoweredTypeKind.usizeType
         && operandType.kind != LoweredTypeKind.f32Type
         && operandType.kind != LoweredTypeKind.f64Type
+        && operandType.kind != LoweredTypeKind.vectorType
         && operandType.kind != LoweredTypeKind.booleanType
       ) {
         throw `native view lowering currently supports primitive, value-struct, enum, fixed-array, Array, Slice, and String projections, found ${operandTypeName}`;
@@ -21096,6 +21213,10 @@ function lowerExpressionNode(
         Array<String>()
       );
     }
+    const vector = operandVectorType(evidence, tree, leftInput);
+    if (vector.byteLength > 0) return try lowerVectorOperator(
+      program, importedTypes, evidence, tree, index, vector, inout output
+    );
     let leftType = loweringExpressionTypeName(
       program,
       evidence,
@@ -21879,6 +22000,13 @@ function lowerExpressionNode(
       throw "native lowering received a malformed call expression";
     }
     const calleeInput = tree.nodes[index].children[0];
+    if (tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
+      && tree.nodes[calleeInput].children.length == 1) {
+      const vector = operandVectorType(evidence, tree, tree.nodes[calleeInput].children[0]);
+      if (vector.byteLength > 0) return try lowerVectorCall(
+        program, importedTypes, evidence, tree, index, vector, inout output
+      );
+    }
     if (tree.nodes[calleeInput].kind == ExpressionKind.memberExpression
       && tree.nodes[calleeInput].children.length == 1
       && tree.nodes[calleeInput].value == "optionalCall"
@@ -26664,6 +26792,11 @@ function lowerExpressionNode(
       throw "native lowering received a malformed member expression";
     }
     const receiverInput = tree.nodes[index].children[0];
+    // `Vector<f32, 4>.zero`, the only member a vector type has.
+    const vectorOwner = operandVectorType(evidence, tree, receiverInput);
+    const vector = vectorIdentity(vectorOwner);
+    if (vector.byteLength > 0) return pushExpression(inout output, LoweredExpressionKind.vectorOperation,
+      `zero_${vector}`, Array<usize>(), Array<String>());
     const classOwnerTypeName = typeExpressionName(tree, receiverInput);
     if (classOwnerTypeName.byteLength > 0) {
       match (objectiveCClassPropertyGetterForOwner(
@@ -27727,8 +27860,7 @@ function lowerExpressionExpected(
     return pushExpression(inout output, LoweredExpressionKind.cstringProjection, "cstring", projected,
       Array<String>());
   }
-  if (isIntegerTypeName(expectedTypeName) || expectedTypeName == "f32"
-    || expectedTypeName == "f64" || expectedTypeName == "boolean") {
+  if (isPlainValueTypeName(expectedTypeName)) {
     match (loweringExpressionTypeName(program, evidence, tree, index)) {
       some(actualType) => {
         if (stringStartsWith(actualType, "view ")) {
@@ -36381,7 +36513,7 @@ function appendSpilledOperand(
       || type.kind == LoweredTypeKind.u16Type || type.kind == LoweredTypeKind.u32Type
       || type.kind == LoweredTypeKind.u64Type || type.kind == LoweredTypeKind.isizeType
       || type.kind == LoweredTypeKind.usizeType || type.kind == LoweredTypeKind.f32Type
-      || type.kind == LoweredTypeKind.f64Type
+      || type.kind == LoweredTypeKind.f64Type || type.kind == LoweredTypeKind.vectorType
       || (type.kind == LoweredTypeKind.enumType && !moduleTypeNeedsCleanup(program, importedTypes, type));
     if (!scalar) return;
   }
@@ -43426,6 +43558,14 @@ function collectIntrinsicTypeName(
     }
     none => {}
   }
+  // `load` and `store` take a Slice, which nothing else may mention.
+  const vectorElement = vectorElementType(name);
+  if (vectorElement.byteLength > 0) {
+    if (vectorElement == "boolean") return;
+    try collectIntrinsicTypeName(program, importedTypes, `Slice<${vectorElement}>`,
+      inout fixedArrays, inout arrays, inout slices, inout maps, inout sets, inout enums, inout structs);
+    return;
+  }
   if (stringStartsWith(name, "readonly ")) {
     const target = name.copyBytes(9, name.byteLength);
     try collectIntrinsicTypeName(
@@ -49770,6 +49910,7 @@ function lowerProgramUnchecked(
     functions,
     cxxValueTypes: cxxValueNames,
     traits,
+    usesVectors: importsVectors(program),
   });
 }
 
@@ -51416,7 +51557,12 @@ function lowerModulesIncludingTests(
   dropCounterChecks(inout functions);
   try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
   appendClassBodyCopies(structs, inout functions);
+  let usesVectors = false;
+  for (const module of parsed) {
+    if (importsVectors(module.program)) usesVectors = true;
+  }
   return LoweredProgram({
+    usesVectors,
     traits,
     foreignHeaders,
     foreignFunctions,

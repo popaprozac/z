@@ -140,6 +140,50 @@ export function isNumericTypeName(in name: String): boolean {
   return isIntegerTypeName(name) || isFloatTypeName(name);
 }
 
+// The item type of a std/simd `Vector` type, or "". Every one fills 16 bytes.
+// A comparison gives a mask, `Vector<boolean, N>`, with as many items as the
+// vectors it compared.
+export function vectorElementType(in name: String): String {
+  if (name.byteLength < 14 || !stringStartsWith(name, "Vector<")) return "";
+  if (name == "Vector<f32, 4>") return "f32";
+  if (name == "Vector<f64, 2>") return "f64";
+  if (name == "Vector<i32, 4>") return "i32";
+  if (name == "Vector<u8, 16>") return "u8";
+  if (name == "Vector<boolean, 2>" || name == "Vector<boolean, 4>" || name == "Vector<boolean, 16>") return "boolean";
+  return "";
+}
+
+export function isVectorTypeName(in name: String): boolean {
+  const element = vectorElementType(name);
+  return element.byteLength > 0;
+}
+
+// The name a vector type has after lowering: `__z_Vector_f32_4`. No source
+// type can be called that.
+export function vectorIdentity(in name: String): String {
+  if (stringStartsWith(name, "__z_Vector_")) return copy name;
+  const element = vectorElementType(name);
+  if (element.byteLength == 0) return "";
+  const count = name.copyBytes(element.byteLength + 9, name.byteLength - 1);
+  return `__z_Vector_${element}_${count}`;
+}
+
+// The mask a comparison of two vectors gives, or "" for a type that is no
+// vector of numbers.
+export function vectorMaskType(in name: String): String {
+  const element = vectorElementType(name);
+  if (element == "f32" || element == "i32") return "Vector<boolean, 4>";
+  if (element == "f64") return "Vector<boolean, 2>";
+  if (element == "u8") return "Vector<boolean, 16>";
+  return "";
+}
+
+// A number, a boolean, or a vector of them: a plain value, copied like a
+// number, with nothing to release.
+export function isPlainValueTypeName(in name: String): boolean {
+  return name == "boolean" || isNumericTypeName(name) || isVectorTypeName(name);
+}
+
 export function stringEndsWith(in value: String, in suffix: String): boolean {
   if (suffix.byteLength > value.byteLength) return false;
   const start = value.byteLength - suffix.byteLength;

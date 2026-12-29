@@ -7,9 +7,11 @@ import {
   fixedArrayShape,
   genericTypeShape,
   isIntegerTypeName,
+  isVectorTypeName,
   nativeFunctionSignature,
   nativeFunctionTypeName,
   stringStartsWith,
+  vectorElementType,
 } from "./semantic-type-shapes.zs";
 import {
   ModuleFunctionSignature,
@@ -319,6 +321,62 @@ export function nativeHandleAddressSignature(in handleType: String): ModuleFunct
   });
 }
 
+function vectorSignature(
+  in parameterModes: Array<String>, in parameterTypes: Array<String>, in returnType: String
+): Option<ModuleFunctionSignature> {
+  return Option.some(ModuleFunctionSignature({
+    asynchronous: false,
+    executorAffinity: "",
+    threadContract: "",
+    typeParameters: Array<String>(),
+    typeParameterConstraints: Array<ModuleTypeParameterConstraint>(),
+    parameterModes: copy parameterModes,
+    parameterTypes: copy parameterTypes,
+    viewParameter: Option<usize>.none,
+    invalidatesParameters: Array<usize>(),
+    invalidatesLifetimes: Array<String>(),
+    returnType: copy returnType,
+    errorType: "",
+  }));
+}
+
+// What is called on a std/simd vector type: `Vector<f32, 4>.load(values, i)`.
+export function vectorStaticSignature(in vector: String, in methodName: String): Option<ModuleFunctionSignature> {
+  const element = vectorElementType(vector);
+  if (element.byteLength == 0 || element == "boolean") return Option<ModuleFunctionSignature>.none;
+  if (methodName == "load") {
+    const modes = Array<String>("value", "value");
+    const types = Array<String>(`Slice<${element}>`, "usize");
+    return vectorSignature(modes, types, vector);
+  }
+  if (methodName != "fill") return Option<ModuleFunctionSignature>.none;
+  const modes = Array<String>("value");
+  const types = Array<String>(copy element);
+  return vectorSignature(modes, types, vector);
+}
+
+// What is called on a vector itself. A mask's `select` takes its type from
+// its arguments, so the call is checked where it is made.
+function vectorMethodSignature(in vector: String, in methodName: String): Option<ModuleFunctionSignature> {
+  const element = vectorElementType(vector);
+  const none = Array<String>();
+  if (element == "boolean") {
+    if (methodName != "any" && methodName != "all") return Option<ModuleFunctionSignature>.none;
+    return vectorSignature(none, none, element);
+  }
+  if (methodName == "sum") return vectorSignature(none, none, element);
+  if (methodName == "store") {
+    const modes = Array<String>("inout", "value");
+    const types = Array<String>(`Slice<${element}>`, "usize");
+    return vectorSignature(modes, types, "void");
+  }
+  const wraps = methodName == "wrappingAdd" || methodName == "wrappingSubtract" || methodName == "wrappingMultiply";
+  if (!wraps || !isIntegerTypeName(element)) return Option<ModuleFunctionSignature>.none;
+  const modes = Array<String>("value");
+  const types = Array<String>(copy vector);
+  return vectorSignature(modes, types, vector);
+}
+
 // What each search method of a String gives, or "" for any other name.
 function stringSearchResult(in methodName: String): String {
   if (methodName == "contains") return "boolean";
@@ -342,6 +400,7 @@ export function collectionMethodSignature(
   if (sourceOwnerType != ownerType) {
     return collectionMethodSignature(sourceOwnerType, methodName);
   }
+  if (isVectorTypeName(ownerType)) return vectorMethodSignature(ownerType, methodName);
   if (methodName == "toBits") {
     const bitsType = numericBitsType(ownerType);
     if (bitsType.byteLength > 0) return Option.some(numericBitsSignature(ownerType, false));

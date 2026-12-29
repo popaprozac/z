@@ -736,6 +736,30 @@ export function operandTypeKey(expressionOffset: usize, node: usize): usize {
   return 6755399441055744 + expressionOffset * 65536 + node;
 }
 
+// Where a vector's type is recorded for the operator or call that works on it.
+// Lowering may copy a part of an expression out, the condition of an `if`
+// value say, which numbers its nodes again, so this key is made of what the
+// copy keeps: where the operand starts, and how many operands inside it start
+// there too.
+export function vectorOperandKey(in tree: ExpressionTree, operand: usize): usize {
+  const offset = tree.nodes[operand].offset;
+  let inside: usize = 0;
+  let current = operand;
+  let searching = true;
+  while (searching) {
+    searching = false;
+    for (const child of tree.nodes[current].children) {
+      if (tree.nodes[child].offset == offset) {
+        inside = inside + 1;
+        current = child;
+        searching = true;
+        break;
+      }
+    }
+  }
+  return 4611686018427387904 + offset * 65536 + inside;
+}
+
 // Where a `for` loop over an `Iterator<T>` records the type its `next`
 // gives, `Option<T>`: the statement's offset, lifted above any source offset
 // and below the operand keys. Lowering takes its presence to mean the loop

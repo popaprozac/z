@@ -14,7 +14,7 @@ import {
   aggregateFieldShape,
   hasKnownAggregate,
 } from "./semantic-member-lookups.zs";
-import { transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
+import { transparentTypeName, typeSymbolLocation, viewTypeName } from "./semantic-type-identities.zs";
 import {
   typeContainsOpaqueCleanupStorage,
   typeContainsStoredView,
@@ -23,6 +23,7 @@ import {
 import {
   arrayElementType,
   isNumericTypeName,
+  isPlainValueTypeName,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import {
@@ -209,13 +210,13 @@ export struct LookedUpPlace {
   path: String;
 }
 
-// Whether a type is a view of a number, a boolean, or a header's name for a
-// number. A match arm reads one as it starts, and a closure keeps a copy of one.
+// Whether a type is a view of a number, a boolean, a vector, or a header's name
+// for a number. A match arm reads one as it starts, and a closure keeps a copy.
 export function viewsNumber(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
   if (!stringStartsWith(typeName, "view ")) return false;
   const viewed = typeName.copyBytes(5, typeName.byteLength);
   const target = transparentTypeName(modules, moduleIndex, viewed);
-  if (target == "boolean" || isNumericTypeName(target)) return true;
+  if (isPlainValueTypeName(target)) return true;
   return match (typeSymbolLocation(modules, moduleIndex, target)) {
     some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
       some(signature) => signature.foreignKind == "enum" || signature.foreignKind == "scalar";
@@ -261,18 +262,23 @@ export function addMatchArmValueBindings(
   if (!hasPattern) return;
   const patterns = copyIndices(tree.nodes[armIndex].children);
   if (patternKind == "binding" && patterns.length == 1) {
+    let payload = copy variant.payloadType;
+    if (stringStartsWith(payload, "view ")) {
+      const viewed = payload.copyBytes(5, payload.byteLength);
+      payload = viewTypeName(modules, moduleIndex, viewed);
+    }
     let visiting = Array<String>();
     const storedViewPayload = typeContainsStoredView(
       modules,
       moduleIndex,
-      variant.payloadType,
+      payload,
       visiting
     );
-    if (lookup.owner.byteLength > 0 && stringStartsWith(variant.payloadType, "view ")) {
+    if (lookup.owner.byteLength > 0 && stringStartsWith(payload, "view ")) {
       // The arm has the number itself: what it was read from can change.
-      const owner = viewsNumber(modules, moduleIndex, variant.payloadType) ? ownerlessViewOwner() : copy lookup.owner;
-      addViewValueBinding(inout bindings, tree.nodes[patterns[0]].value, variant.payloadType, owner, lookup.path);
-    } else if (stringStartsWith(variant.payloadType, "view ")) {
+      const owner = viewsNumber(modules, moduleIndex, payload) ? ownerlessViewOwner() : copy lookup.owner;
+      addViewValueBinding(inout bindings, tree.nodes[patterns[0]].value, payload, owner, lookup.path);
+    } else if (stringStartsWith(payload, "view ")) {
       let payloadOwner = valueBindingViewOwner(bindings, subjectRoot);
       if (payloadOwner.byteLength == 0 || viewOwnerIsOwnerless(payloadOwner)) {
         payloadOwner = subjectRoot.copyBytes(0, subjectRoot.byteLength);
@@ -280,7 +286,7 @@ export function addMatchArmValueBindings(
       addViewValueBinding(
         inout bindings,
         tree.nodes[patterns[0]].value,
-        variant.payloadType,
+        payload,
         payloadOwner,
         ""
       );
@@ -292,7 +298,7 @@ export function addMatchArmValueBindings(
       addViewValueBinding(
         inout bindings,
         tree.nodes[patterns[0]].value,
-        variant.payloadType,
+        payload,
         payloadOwner,
         ""
       );
@@ -300,19 +306,19 @@ export function addMatchArmValueBindings(
       bindings[bindings.length - 1].matchBorrowedBinding = true;
     } else if (
       borrowedMatch
-      && typeHasCleanup(modules, moduleIndex, variant.payloadType, visiting)
+      && typeHasCleanup(modules, moduleIndex, payload, visiting)
     ) {
       addMatchBorrowedValueBinding(
         inout bindings,
         tree.nodes[patterns[0]].value,
-        variant.payloadType,
+        payload,
         subjectRoot
       );
     } else {
       addValueBinding(
         inout bindings,
         tree.nodes[patterns[0]].value,
-        variant.payloadType
+        payload
       );
     }
     const bindingOffset = tree.nodes[patterns[0]].offset;
@@ -330,7 +336,7 @@ export function addMatchArmValueBindings(
       bindingColumn,
       bindingName,
       false,
-      variant.payloadType,
+      payload,
       inout evidence
     );
     return;

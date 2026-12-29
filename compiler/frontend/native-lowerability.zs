@@ -23,6 +23,7 @@ import {
   fixedArrayShape,
   genericTypeShape,
   isIntegerTypeName,
+  isPlainValueTypeName,
   nativeFunctionSignature,
   nullableTargetType,
   stringStartsWith,
@@ -177,12 +178,11 @@ function nativeExplicitCopyTypeSupported(
     return nativeExplicitCopyTypeSupported(graph, moduleIndex, target);
   }
   // A view of a value that owns storage copies what it looks at. A view of a
-  // number or boolean has no copy lowering yet.
+  // number, boolean, or vector has no copy lowering yet.
   if (stringStartsWith(name, "view ") && name.byteLength > 5) {
     const viewedSource = name.copyBytes(5, name.byteLength);
     const viewed = transparentTypeName(graph.modules, moduleIndex, viewedSource);
-    if (viewed == "cstring" || viewed == "boolean" || viewed == "f32" || viewed == "f64"
-      || isIntegerTypeName(viewed)) return false;
+    if (viewed == "cstring" || isPlainValueTypeName(viewed)) return false;
     return nativeExplicitCopyTypeSupported(graph, moduleIndex, viewed);
   }
   const actual = transparentTypeName(graph.modules, moduleIndex, name);
@@ -198,10 +198,7 @@ function nativeExplicitCopyTypeSupported(
   if (
     name == "String"
     || name == "cstring"
-    || name == "boolean"
-    || name == "f32"
-    || name == "f64"
-    || isIntegerTypeName(name)
+    || isPlainValueTypeName(name)
   ) return true;
   // A shared value copies by retaining it.
   if (
@@ -3933,8 +3930,7 @@ function nativeYieldFrameStorageSupported(
   in modules: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in name: String,
   in visiting: Array<String>
 ): boolean {
-  if (name == "String" || name == "cstring" || name == "boolean"
-    || name == "f32" || name == "f64" || isIntegerTypeName(name)
+  if (name == "String" || name == "cstring" || isPlainValueTypeName(name)
     || name == "__z_std_text_Utf8Error"
     || name == "TaskScope" || name == "TaskControl") return true;
   const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);

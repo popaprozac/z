@@ -1,0 +1,17 @@
+dot 30 find 21 39 40
+0 -57 -160 195
+0 10 -1 20
+wraps true 16
+compares true false 0 true false
+halves 3.5 true
+struct 2.5 2.5 p7
+class 80 5 122
+list 2 182 120 62
+map 62 120
+enum 62
+option 70 58
+too low
+generic 62 58
+calls 174 62 120 58 174 0
+fixed 2 5 5
+true
