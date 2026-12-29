@@ -774,6 +774,6 @@ adapter/lifetime state required to make the native convention safe.
 Runnable examples:
 [native window](https://github.com/popaprozac/z/blob/main/examples/interop/objc/nswindow.zs),
 [target/action](https://github.com/popaprozac/z/blob/main/examples/interop/objc/target-action.zs),
-and [protocol conformance](https://github.com/popaprozac/z/blob/main/examples/interop/objc/protocol-conformance.zs).
+and [protocol adapter](https://github.com/popaprozac/z/blob/main/examples/interop/objc/protocol-adapter.zs).
 
 Next: [Windows and COM](/interop/windows-and-com/).

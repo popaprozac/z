@@ -118,7 +118,7 @@ their C++ implementations cost.
 :::
 
 Runnable examples:
-[C++ basics](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-interop.zs),
+[references](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-references.zs),
 [selective namespaces](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-selective-interop.zs),
 and [move-only values](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-move-only.zs).
 

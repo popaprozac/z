@@ -193,8 +193,7 @@ lookup are compile-time structure—not runtime wrappers.
 
 Runnable examples:
 [AppKit window](https://github.com/popaprozac/z/blob/main/examples/interop/objc/nswindow.zs),
-[curl](https://github.com/popaprozac/z/tree/main/examples/applications/z-curl),
 [raylib](https://github.com/popaprozac/z/tree/main/examples/applications/z-raylib),
-and [SDL3](https://github.com/popaprozac/z/tree/main/examples/applications/z-sdl3).
+and [Z Notes](https://github.com/popaprozac/z/tree/main/examples/applications/z-notes), which uses AppKit and SQLite.
 
 Next: [Z declaration contracts](/interop/z-declaration-contracts/).

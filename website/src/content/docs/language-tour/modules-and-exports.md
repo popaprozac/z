@@ -245,8 +245,28 @@ their public source surface:
 
 Those paths resolve from the package's own manifest and compose transitively
 with the consumer target. Applications select deployment policy; they do not
-repeat a dependency's headers, native libraries, or frameworks. A package's
-native requirements apply on every platform; they can't depend on the target yet.
+repeat a dependency's headers, native libraries, or frameworks.
+
+Put a requirement that differs by platform under `platforms`:
+
+```json
+{
+  "library": {
+    "entry": "src/host.zs",
+    "native": {
+      "platforms": {
+        "macos": { "link": { "frameworks": ["AppKit", "WebKit"] } },
+        "linux": { "pkgConfig": ["gtk4", "webkitgtk-6.0"] },
+        "windows": { "link": { "libraries": ["ole32", "user32"] } }
+      }
+    }
+  }
+}
+```
+
+The entry for the platform being built is added to the common requirements.
+`pkgConfig` names system packages, which `pkg-config` looks up. An application's
+`target` accepts `platforms` too.
 
 A native import does not introduce an automatic wrapper call. See
 [Native interop](/interop/) for header and `.zd` behavior.
