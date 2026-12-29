@@ -1,0 +1,19 @@
+Größe 😀
+stored 6
+made 6
+long
+"" 0 ""
+refused -2147024809
+a note 1
+a-b-c2
+7 7 true
+7 true
+head tail
+-2147483637 "headtail" ""
+first to second ""
+second to "" "noted"
+drew 20 live 1
+drew 30 live 1
+-2147024809 true live 0
+pressed 7 live 1
+left 0 0 0

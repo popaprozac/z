@@ -4376,17 +4376,26 @@ function appendOwnedHandleType(
   ) {
     throw `owned native handle ${nativeType} requires a pointer to a C struct`;
   }
+  let known = types.length;
   match (normalizedHandleTypeIndex(types, nativeType, canonicalNativeType)) {
     some(index) => {
-      if (types[index].resourceRelease != release) {
-        throw `native handle ${nativeType} has conflicting cleanup functions`;
-      }
-      return;
+      if (types[index].resourceRelease == release) return;
+      // A COM method that only borrows the handle recorded it first.
+      const borrowed = types[index].resourceRelease.byteLength == 0
+        && types[index].resourceShare.byteLength == 0
+        && types[index].parent.byteLength == 0;
+      if (!borrowed) throw `native handle ${nativeType} has conflicting cleanup functions`;
+      known = index;
     }
     none => {}
   }
   try validateHandleRelease(declarations, nativeType, canonicalNativeType, release, "deinit");
   const arguments = try fixedReleaseArguments(contracts, declarations, release);
+  if (known < types.length) {
+    types[known].resourceRelease = copy release;
+    types[known].releaseArguments = arguments;
+    return;
+  }
   try recordHandleType(nativeType, canonicalNativeType, release, arguments, inout types);
 }
 
@@ -4892,6 +4901,43 @@ function spellOutNamedOutput(
   canonicalNativeType = resolved;
 }
 
+// Records the type of the handle that an owned output gives. Its C type is left
+// in `producedType`.
+function recordOwnedOutput(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  in called: String,
+  in parameter: RawForeignContractParameter,
+  in raw: RawForeignParameter,
+  inout producedType: String,
+  inout producedCanonical: String,
+  inout types: Array<NativeForeignTypeContract>
+): void throws String {
+  if (parameter.capability != "out") {
+    throw `owned native handle output "${parameter.name}" requires the out capability`;
+  }
+  let rawType = copy raw.nativeType;
+  let rawCanonical = optionalNativeType(raw.canonicalNativeType);
+  spellOutNamedOutput(raw, inout rawType, inout rawCanonical);
+  const typedefOutput = pointerStarCount(rawType) == 1
+    && pointerStarCount(rawCanonical) == 2;
+  if (pointerStarCount(rawType) != 2 && !typedefOutput) {
+    throw `owned native handle output "${parameter.name}" requires a C pointer-to-pointer`;
+  }
+  producedType = try removeTrailingPointer(rawType);
+  producedCanonical = "";
+  if (rawCanonical.byteLength > 0) producedCanonical = try removeTrailingPointer(rawCanonical);
+  match (sharedHandleTypeIndex(types, producedType, producedCanonical)) {
+    some(index) => throw types[index].resourceRelease == comRelease
+      ? `output "${parameter.name}" of "${called}" is a COM object, which Z releases itself; leave deinit off`
+      : `owned native handle output "${parameter.name}" of "${called}" produces shared ${types[index].name}, which outputs cannot produce in this tier; return it instead`;
+    none => {}
+  }
+  releasedHandleSpelling(contracts, declarations, inout producedType, inout producedCanonical);
+  try appendOwnedHandleType(contracts, declarations, producedType, producedCanonical, parameter.release, inout types);
+  try validateReleaseConsumes(contracts, declarations, called, producedType, parameter.release, false);
+}
+
 function collectOwnedHandleTypes(
   in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
@@ -4938,49 +4984,14 @@ function collectOwnedHandleTypes(
     while (parameterIndex < contract.parameters.length) {
       const parameter = view contract.parameters[parameterIndex];
       if (parameter.release.byteLength > 0) {
-        if (parameter.capability != "out") {
-          throw `owned native handle output "${parameter.name}" requires the out capability`;
-        }
         if (parameterIndex >= overload.parameterCount) {
           throw `owned native handle output "${parameter.name}" has no matching C parameter`;
         }
-        const raw = view declarations.parameters[
-          overload.parameterStart + parameterIndex
-        ];
-        let rawType = copy raw.nativeType;
-        let rawCanonical = optionalNativeType(raw.canonicalNativeType);
-        spellOutNamedOutput(raw, inout rawType, inout rawCanonical);
-        const typedefOutput = pointerStarCount(rawType) == 1
-          && pointerStarCount(rawCanonical) == 2;
-        if (pointerStarCount(rawType) != 2 && !typedefOutput) {
-          throw `owned native handle output "${parameter.name}" requires a C pointer-to-pointer`;
-        }
-        let producedType = try removeTrailingPointer(rawType);
+        let producedType = "";
         let producedCanonical = "";
-        if (rawCanonical.byteLength > 0) {
-          producedCanonical = try removeTrailingPointer(rawCanonical);
-        }
-        match (sharedHandleTypeIndex(types, producedType, producedCanonical)) {
-          some(index) => throw `owned native handle output "${parameter.name}" of "${contract.name}" produces shared ${types[index].name}, which outputs cannot produce in this tier; return it instead`;
-          none => {}
-        }
-        releasedHandleSpelling(contracts, declarations, inout producedType, inout producedCanonical);
-        try appendOwnedHandleType(
-          contracts,
-          declarations,
-          producedType,
-          producedCanonical,
-          parameter.release,
-          inout types
-        );
-        try validateReleaseConsumes(
-          contracts,
-          declarations,
-          contract.name,
-          producedType,
-          parameter.release,
-          false
-        );
+        const raw = view declarations.parameters[overload.parameterStart + parameterIndex];
+        try recordOwnedOutput(contracts, declarations, contract.name, parameter, raw,
+          inout producedType, inout producedCanonical, inout types);
       }
       parameterIndex = parameterIndex + 1;
     }
@@ -6634,6 +6645,44 @@ function takeComLines(
   return methods;
 }
 
+// Windows' two counted texts, which Z passes as a String: "hstring", "bstr", or
+// "" for any other type.
+function countedText(in nativeType: String, in resolved: String): String {
+  const name = withoutLeadingConst(nativeType);
+  if (name == "HSTRING" && pointerStarCount(resolved) == 1) return "hstring";
+  const characters = withoutLeadingConst(resolved);
+  if (name == "BSTR" && compactNativeType(characters) == "wchar_t*") return "bstr";
+  return "";
+}
+
+// The counted text that an output of this type gives back.
+function givenText(in nativeType: String, in resolved: String): String {
+  const text = withoutPointer(nativeType);
+  const characters = withoutPointer(resolved);
+  return countedText(text, characters);
+}
+
+// It would drop the text that Z passes, and Z drops that itself.
+const stringIsDropped = "an HSTRING is a String in Z, which drops it; WindowsDeleteString cannot be called";
+
+// Z makes, reads, and drops a counted text with Windows' own functions, by the
+// names that the header declares.
+function requireTextFunctions(in declarations: RawForeignModuleDeclarations, in kind: String): void throws String {
+  const hstring = kind == "hstring";
+  const type = hstring ? "HSTRING" : "BSTR";
+  const make = hstring ? "WindowsCreateString" : "SysAllocStringLen";
+  const read = hstring ? "WindowsGetStringRawBuffer" : "SysStringLen";
+  const drop = hstring ? "WindowsDeleteString" : "SysFreeString";
+  let declared: usize = 0;
+  for (const function_ of declarations.functions) {
+    if (function_.qualifiedName == make || function_.qualifiedName == read || function_.qualifiedName == drop) {
+      declared = declared + 1;
+    }
+  }
+  if (declared == 3) return;
+  throw `its ${type} is a String in Z, which needs ${make}, ${read}, and ${drop}, and the header does not declare them all`;
+}
+
 // The interface a resolved type points to, or "".
 function pointedInterface(in types: Array<NativeForeignTypeContract>, in interfaces: Map<String, usize>, in resolved: String): String {
   const pointed = withoutPointer(resolved);
@@ -6696,9 +6745,17 @@ function comResult(
   const nativeType = written.byteLength > 0 ? copy written : copy output;
   // One character or byte is the start of a buffer that the caller owns.
   if (output == "wchar_t" || output == "char" || output == "signed char" || output == "unsigned char") return Option.none;
+  const counted = countedText(nativeType, output);
+  if (counted.byteLength > 0) {
+    const callable = attempt requireTextFunctions(declarations, counted);
+    return match (callable) {
+      success => Option.some(ComResult({ typeName: "String", kind: counted, nativeType }));
+      failure(_) => Option<ComResult>.none;
+    };
+  }
   if (compactNativeType(output) == "wchar_t*") {
-    // A BSTR is freed another way.
-    if (written.byteLength == 0 || written == "BSTR") return Option.none;
+    // It may be a BSTR, which is freed another way.
+    if (written.byteLength == 0) return Option.none;
     return Option.some(ComResult({ typeName: "String", kind: "text", nativeType }));
   }
   if (isWindowsBoolean(nativeType)) return Option.some(ComResult({ typeName: "boolean", kind: "boolean", nativeType }));
@@ -6758,7 +6815,8 @@ function handlerArgumentKinds(
     const resolved = resolvedParameterType(parameter);
     const object = pointedInterface(types, interfaces, resolved);
     let pointer = object.byteLength > 0;
-    if (!pointer) {
+    const counted = countedText(parameter.nativeType, resolved);
+    if (!pointer && counted.byteLength == 0) {
       const handle = passedHandleName(parameter.nativeType, resolved, inout types);
       pointer = handle.byteLength > 0;
     }
@@ -6820,7 +6878,12 @@ function comHandlerType(
     const object = pointedInterface(types, interfaces, resolved);
     let typeName = "";
     let kind = "value";
-    if (compactNativeType(resolved) == "constwchar_t*") {
+    const counted = countedText(parameter.nativeType, resolved);
+    if (counted.byteLength > 0) {
+      try requireTextFunctions(declarations, counted);
+      typeName = "String";
+      kind = counted;
+    } else if (compactNativeType(resolved) == "constwchar_t*") {
       typeName = "String";
       kind = "text";
     } else if (isWindowsBoolean(parameter.nativeType)) {
@@ -6885,7 +6948,12 @@ function comParameter(
   let typeName = "";
   let capability = "value";
   let kind = "value";
-  if (compactNativeType(resolved) == "constwchar_t*") {
+  const counted = countedText(parameter.nativeType, resolved);
+  if (counted.byteLength > 0) {
+    try requireTextFunctions(declarations, counted);
+    typeName = "cstring";
+    kind = counted;
+  } else if (compactNativeType(resolved) == "constwchar_t*") {
     typeName = "cstring";
     kind = "text";
   } else if (isWindowsBoolean(parameter.nativeType)) typeName = "boolean";
@@ -6900,13 +6968,24 @@ function comParameter(
       call.handlers.push(handler);
     } else if (object.byteLength > 0) typeName = object;
     else typeName = passedHandleName(parameter.nativeType, resolved, inout types);
+    // Any other pointer is a handle once a declaration owns one.
+    if (typeName.byteLength == 0) {
+      const pointer = withoutLeadingConst(parameter.nativeType);
+      const plain = withoutLeadingConst(resolved);
+      typeName = handleSourceTypeName(types, pointer, plain, false);
+    }
     if (typeName.byteLength > 0 && kind != "handler") capability = "in";
     else if (kind == "handler") capability = "move";
     else {
       const value = attempt foreignValueTypeName(declarations, types, parameter.nativeType, parameter.canonicalNativeType);
       match (value) {
         success(mapped) => { typeName = mapped; }
-        failure(_) => throw `its ${untypedArgument(parameter, position)}`;
+        failure(_) => {
+          // A text that the method gives back, which nothing here can drop.
+          const given = givenText(parameter.nativeType, resolved);
+          if (given.byteLength > 0) try requireTextFunctions(declarations, given);
+          throw `its ${untypedArgument(parameter, position)}`;
+        }
       }
     }
   }
@@ -6922,7 +7001,43 @@ function comParameter(
 }
 
 // A parameter of a COM call that a contract line describes.
+// An output whose handle the program owns: `out made: _ | null { deinit drop; }`.
+function ownedComOutput(
+  in contracts: RawForeignContractSet,
+  in declarations: RawForeignModuleDeclarations,
+  in called: String,
+  in declared: RawForeignContractParameter,
+  in parameter: RawForeignParameter,
+  position: usize,
+  inout types: Array<NativeForeignTypeContract>,
+  inout call: ModuleComCall
+): NativeForeignParameterContract throws String {
+  const resolved = resolvedParameterType(parameter);
+  const text = givenText(parameter.nativeType, resolved);
+  if (text.byteLength > 0) {
+    throw `output "${declared.name}" of "${called}" is a String, which Z already drops; leave deinit off`;
+  }
+  if (declared.capability == "out" && !declared.nullable) {
+    throw `output "${declared.name}" is missing when the call fails; write out ${declared.name}: _ | null { deinit ${declared.release}; }`;
+  }
+  // A method's parameter has only its resolved type.
+  let raw = copy parameter;
+  const known = optionalNativeType(raw.canonicalNativeType);
+  if (known.byteLength == 0) raw.canonicalNativeType = Option.some(resolved);
+  let nativeType = "";
+  let canonical = "";
+  try recordOwnedOutput(contracts, declarations, called, declared, raw, inout nativeType, inout canonical, inout types);
+  const typeName = handleSourceTypeName(types, nativeType, canonical, true);
+  call.arguments.push("output");
+  call.outputs.push(ModuleComOutput({ argument: position, kind: "object", nativeType }));
+  return NativeForeignParameterContract({
+    name: copy declared.name, capability: "out", abiMode: "out", typeName, nullOnly: false, fixedValue: "",
+  });
+}
+
 function describedComParameter(
+  in contracts: RawForeignContractSet,
+  in called: String,
   in declared: RawForeignContractParameter,
   in declarations: RawForeignModuleDeclarations,
   in interfaces: Map<String, usize>,
@@ -6939,9 +7054,12 @@ function describedComParameter(
     }
     none => {}
   }
-  if (declared.fixedValue.byteLength > 0 || declared.release.byteLength > 0
+  if (declared.release.byteLength > 0) {
+    return try ownedComOutput(contracts, declarations, called, declared, parameter, position, inout types, inout call);
+  }
+  if (declared.fixedValue.byteLength > 0
     || declared.literal.byteLength > 0 || declared.handleType.byteLength > 0) {
-    throw `parameter "${declared.name}" of a COM call is written with _, null, | null, in, out, or move, and nothing else yet`;
+    throw `parameter "${declared.name}" of a COM call is written with _, null, | null, in, out, move, or deinit on an output, and nothing else yet`;
   }
   if (declared.nullOnly) {
     const resolved = resolvedParameterType(parameter);
@@ -6995,6 +7113,7 @@ function describedComParameter(
 // keeps what Z makes of it. One that names it with `out` describes C's own
 // function, whose result is the code.
 function describedComFunction(
+  in contracts: RawForeignContractSet,
   in contract: RawForeignFunctionContract,
   in declarations: RawForeignModuleDeclarations,
   in interfaces: Map<String, usize>,
@@ -7008,6 +7127,7 @@ function describedComFunction(
   in parameters: Array<RawForeignParameter>,
   inout types: Array<NativeForeignTypeContract>
 ): NativeForeignFunctionContract throws String {
+  if (nativeName == "WindowsDeleteString") throw copy stringIsDropped;
   if (contract.callbacks.length > 0 || contract.buffers.length > 0 || contract.resultOwnership.byteLength > 0
     || contract.resultRelease.byteLength > 0 || contract.invalidates.length > 0) {
     throw `a line for the COM call "${contract.name}" has no block: COM's rules say who owns an object, and what a handler or an array needs cannot be written yet`;
@@ -7071,7 +7191,7 @@ function describedComFunction(
   let mapped = Array<NativeForeignParameterContract>();
   let index: usize = 0;
   while (index < listed) {
-    mapped.push(try describedComParameter(contract.parameters[index], declarations, interfaces,
+    mapped.push(try describedComParameter(contracts, contract.name, contract.parameters[index], declarations, interfaces,
       parameters[parameterStart + index], index, inout types, inout call));
     index = index + 1;
   }
@@ -7138,6 +7258,7 @@ function comFunction(
   in parameters: Array<RawForeignParameter>,
   inout types: Array<NativeForeignTypeContract>
 ): NativeForeignFunctionContract throws String {
+  if (nativeName == "WindowsDeleteString") throw copy stringIsDropped;
   const status = returned == "HRESULT";
   let call = ModuleComCall({ slot: copy slot, status });
   let count = parameterCount;
@@ -7209,6 +7330,7 @@ function comLineFor(
 // The methods of each interface, its parents' included. One that takes or
 // gives something Z has no type for is left out, unless a line describes it.
 function collectInterfaceMethods(
+  in contracts: RawForeignContractSet,
   in declarations: RawForeignModuleDeclarations,
   in interfaces: Map<String, usize>,
   in lines: Array<RawForeignFunctionContract>,
@@ -7250,7 +7372,7 @@ function collectInterfaceMethods(
         named[line] = true;
         place = ContractPlace({ line: lines[line].line, column: lines[line].column });
         if (member.variadic) throw `"${lines[line].name}" takes any number of C arguments, which a COM line cannot describe`;
-        methods.push(try describedComFunction(lines[line], declarations, interfaces, member.name, member.nativeName,
+        methods.push(try describedComFunction(contracts, lines[line], declarations, interfaces, member.name, member.nativeName,
           member.nativeName, member.returnNativeType, member.returnCanonicalNativeType, member.parameterStart,
           member.parameterCount, declarations.cxxMemberParameters, inout types));
         continue;
@@ -7414,7 +7536,7 @@ export function normalizeForeignContractsAt(
   }
   const interfaces = collectInterfaceTypes(declarations, inout types);
   try refuseInterfaceContracts(contracts, interfaces, inout place);
-  try collectInterfaceMethods(declarations, interfaces, comLines, inout types, inout place);
+  try collectInterfaceMethods(contracts, declarations, interfaces, comLines, inout types, inout place);
   place = ContractPlace({});
   try validateValueLifecycleContracts(contracts, declarations, inout place);
   try validateResourceContracts(contracts, declarations, types, inout place);
@@ -7525,7 +7647,7 @@ export function normalizeForeignContractsAt(
     const overloadIndex = declarations.functions[functionIndex].overloadStart;
     if (isComLine(contract, declarations, interfaces, overloadIndex, inout types)) {
       const called = view declarations.overloads[overloadIndex];
-      functions.push(try describedComFunction(contract, declarations, interfaces, contract.name, called.nativeName, "",
+      functions.push(try describedComFunction(contracts, contract, declarations, interfaces, contract.name, called.nativeName, "",
         called.returnNativeType, called.returnCanonicalNativeType, called.parameterStart, called.parameterCount,
         declarations.parameters, inout types));
       continue;

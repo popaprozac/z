@@ -52,11 +52,14 @@ import {
   followsComRules,
 } from "./semantic-model.zs";
 import {
+  appendComBstr,
   appendComFunction,
+  appendComHString,
   appendComHandler,
   appendComLifecycle,
   appendComQuery,
   appendComText,
+  comCallsPassText,
   comCallsUseHandlers,
   comCallsUseText,
   comHandlerName,
@@ -6232,7 +6235,21 @@ function appendExpression(
     if (declaration.expressions[index].children.length != 1) {
       throw "native C emission received a malformed cstring projection";
     }
-    const projected = declaration.expressions[index].children[0];
+    let projected = declaration.expressions[index].children[0];
+    if (declaration.expressions[index].labels.length > 0) {
+      if (declaration.expressions[index].labels[0] == "measured") {
+        output.append("z_com_measured(");
+        try appendExpression(inout output, declaration, projected);
+        output.append(")");
+        return;
+      }
+      // The whole text, with its length.
+      if (declaration.expressions[projected].kind == LoweredExpressionKind.cstringProjection) {
+        projected = declaration.expressions[projected].children[0];
+      }
+      try appendExpression(inout output, declaration, projected);
+      return;
+    }
     // Already C text: a literal lowered where C text was expected.
     if (declaration.expressions[projected].kind == LoweredExpressionKind.cstringProjection) {
       try appendExpression(inout output, declaration, projected);
@@ -34961,6 +34978,8 @@ function emitLoweredC(
   appendEmbeddedBytesDefinitions(inout output, program);
   try appendModuleConstants(inout output, program);
   if (comCallsUseText(program.foreignFunctions)) appendComText(inout output);
+  if (comCallsPassText(program.foreignFunctions, "hstring")) appendComHString(inout output);
+  if (comCallsPassText(program.foreignFunctions, "bstr")) appendComBstr(inout output);
   else if (programUsesWindowsText(program)) {
     output.append("#if defined(_WIN32)\n");
     appendComText(inout output);

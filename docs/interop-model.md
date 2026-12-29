@@ -1078,6 +1078,14 @@ function openStart(in web: WebView2.ICoreWebView2): String throws WebView2.HRESU
 - **Text.** An `LPCWSTR` parameter takes a `String`, converted to UTF-16 for the
   call. An `LPWSTR *` result becomes a `String`, and `CoTaskMemFree` frees C's
   copy.
+- **Text with a length.** An `HSTRING`, the text of every Windows Runtime API,
+  and a `BSTR` are a `String` as well: `try button.put_Text("Save")`. Z makes one
+  for the call and drops it afterward, and drops each one that a call gives. A
+  null one is an empty text, and a zero inside a text survives. Z calls
+  `WindowsCreateString`, `WindowsGetStringRawBuffer` and `WindowsDeleteString`,
+  or `SysAllocStringLen`, `SysStringLen` and `SysFreeString`, by those names. The
+  header must declare them, and it may define its own. Outside COM's rules, in a
+  function that doesn't return `HRESULT`, both types stay handles.
 - **`BOOL`** is `boolean`.
 
 A function that returns `HRESULT`, such as `CreateItemMoniker`, follows the same
@@ -1155,6 +1163,9 @@ declare module "WebView2.h" {
   empty, and an object is null. So an object is written `out item: _ | null`.
 - **Modes.** An object or a handle is `in`, a handler is `move`, and text and
   numbers have no mode.
+- **A handle that the program must drop** has `deinit` on its output, as for any
+  C function: `out thumbnail: _ | null { deinit CloseThumbnail; }`. Without it
+  the handle is a view. Objects and text need none, for Z drops them.
 - **Text** can't be null some of the time. `folder: null` passes null every
   time, and the caller writes `null` there.
 - **A line for a handler's `Invoke`** says what the closure gets.
@@ -1177,10 +1188,10 @@ What Z can't do yet:
 
 - Z leaves out a method it can't call safely, and the rest of the interface
   stays usable. A call to one says which argument is the reason. That covers
-  buffers of characters or bytes, `BSTR` and `VARIANT`, and, without a line,
-  more than one output.
-- A header doesn't tell an array of numbers or structs from a single one, and a
-  line can't say so either. Don't call a method whose last parameter is such an
+  buffers of characters or bytes, `VARIANT`, and, without a line, more than one
+  output.
+- A header doesn't tell an array of numbers, structs or texts from a single one,
+  and a line can't say so either. Don't call a method whose last parameter is such an
   array: Z passes room for one.
 - A handler can't be left out some of the time, or allow other threads.
 - An object can't be sent to another thread, or held by an `async` function

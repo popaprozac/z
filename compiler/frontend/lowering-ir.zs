@@ -82,6 +82,7 @@ import {
   parameterDefaultHelperName,
   comRelease,
   followsComRules,
+  isCountedText,
 } from "./semantic-model.zs";
 import {
   arrayElementType,
@@ -10557,6 +10558,22 @@ function resolvedCallResolutionIndex(
     && resolution.column == tree.nodes[index].column
   ) return resolutionIndex;
   return evidence.callResolutions.length;
+}
+
+// Whether a COM call takes this argument with its length, so that a zero inside
+// the text survives. A method's first argument is the object.
+function takesCountedText(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  argument: usize
+): boolean {
+  const resolution = resolvedCallResolutionIndex(evidence, tree, index);
+  if (resolution >= evidence.callResolutions.length) return false;
+  const call = view evidence.callResolutions[resolution].comCall;
+  const first: usize = call.slot.byteLength > 0 ? 2 : 1;
+  return argument >= first && argument - first < call.arguments.length
+    && isCountedText(call.arguments[argument - first]);
 }
 
 function resolvedCallKind(
@@ -22317,13 +22334,18 @@ function lowerExpressionNode(
           value = lendReturnedText(tree, argumentInput, value, inout output);
           let projectionChildren = Array<usize>();
           projectionChildren.push(value);
+          let projectionLabels = Array<String>();
+          if (takesCountedText(evidence, tree, index, argument)) projectionLabels.push("counted");
           value = pushExpression(
             inout output,
             LoweredExpressionKind.cstringProjection,
             "cstring",
             projectionChildren,
-            Array<String>()
+            projectionLabels
           );
+        } else if (takesCountedText(evidence, tree, index, argument)) {
+          value = pushExpression(inout output, LoweredExpressionKind.cstringProjection, "cstring",
+            Array<usize>(value), Array<String>("measured"));
         }
         callLabels[argument - 1] = "value";
       }

@@ -2,7 +2,7 @@
 // COM's own reference counting, its text, and its status codes.
 
 import { LoweredForeignFunction } from "./lowering-ir.zs";
-import { ModuleComHandler } from "./semantic-model.zs";
+import { ModuleComHandler, isCountedText } from "./semantic-model.zs";
 import { TextBuffer } from "std/text";
 
 // What an interface's release, share and calls need. The macros work on every
@@ -51,8 +51,7 @@ static inline __attribute__((unused)) ${storage} Z_${storage}_take(${storage} *s
 // Text to and from UTF-16, or UTF-32 where that is what wchar_t holds. Half a
 // surrogate pair becomes U+FFFD, for a String holds only whole characters.
 export function appendComText(inout output: TextBuffer): void {
-  output.append(`static __attribute__((unused)) wchar_t *z_com_wide(const char *text) {
-  const size_t length = strlen(text);
+  output.append(`static __attribute__((unused)) wchar_t *z_com_wide_counted(const char *text, size_t length, size_t *counted) {
   wchar_t *wide = (wchar_t *)malloc((length + 1) * sizeof(wchar_t));
   if (wide == NULL) abort();
   size_t count = 0;
@@ -73,14 +72,20 @@ export function appendComText(inout output: TextBuffer): void {
     }
   }
   wide[count] = 0;
+  *counted = count;
   return wide;
 }
 
-static __attribute__((unused)) Z_String z_com_string(const wchar_t *wide) {
+static __attribute__((unused)) wchar_t *z_com_wide(const char *text) {
+  size_t counted = 0;
+  return z_com_wide_counted(text, strlen(text), &counted);
+}
+
+static __attribute__((unused)) Z_String z_com_string_counted(const wchar_t *wide, size_t length) {
   Z_String result = { NULL, 0, 0 };
-  for (size_t index = 0; wide[index] != 0; index++) {
+  for (size_t index = 0; index < length; index++) {
     uint32_t point = sizeof(wchar_t) == 2 ? (uint32_t)wide[index] & 0xFFFFu : (uint32_t)wide[index];
-    if (sizeof(wchar_t) == 2 && point >= 0xD800u && point < 0xDC00u) {
+    if (sizeof(wchar_t) == 2 && point >= 0xD800u && point < 0xDC00u && index + 1 < length) {
       const uint32_t low = (uint32_t)wide[index + 1] & 0xFFFFu;
       if (low >= 0xDC00u && low < 0xE000u) {
         point = 0x10000u + ((point - 0xD800u) << 10) + (low - 0xDC00u);
@@ -110,25 +115,90 @@ static __attribute__((unused)) Z_String z_com_string(const wchar_t *wide) {
   return result;
 }
 
+static __attribute__((unused)) Z_String z_com_string(const wchar_t *wide) {
+  size_t length = 0;
+  while (wide[length] != 0) length++;
+  return z_com_string_counted(wide, length);
+}
+
+static __attribute__((unused)) Z_String z_com_measured(const char *text) {
+  return (Z_String){ (char *)(uintptr_t)text, strlen(text), 0 };
+}
+
 `);
 }
 
-export function comCallsUseText(in functions: Array<LoweredForeignFunction>): boolean {
+// The header declares these functions, or names others so with a macro: only a
+// call by the plain name reaches both.
+export function appendComHString(inout output: TextBuffer): void {
+  output.append(`static __attribute__((unused)) HSTRING z_com_hstring(Z_String text) {
+  size_t length = 0;
+  wchar_t *wide = z_com_wide_counted(text.data, text.length, &length);
+  HSTRING made = NULL;
+  if (length > UINT32_MAX || WindowsCreateString(wide, (uint32_t)length, &made) < 0) abort();
+  free(wide);
+  return made;
+}
+
+static __attribute__((unused)) void z_com_hstring_drop(HSTRING text) {
+  (void)WindowsDeleteString(text);
+}
+
+static __attribute__((unused)) Z_String z_com_hstring_text(HSTRING text) {
+  uint32_t length = 0;
+  const wchar_t *wide = WindowsGetStringRawBuffer(text, &length);
+  return z_com_string_counted(wide, length);
+}
+
+`);
+}
+
+export function appendComBstr(inout output: TextBuffer): void {
+  output.append(`static __attribute__((unused)) BSTR z_com_bstr(Z_String text) {
+  size_t length = 0;
+  wchar_t *wide = z_com_wide_counted(text.data, text.length, &length);
+  BSTR made = length > UINT32_MAX ? NULL : SysAllocStringLen(wide, (uint32_t)length);
+  if (made == NULL) abort();
+  free(wide);
+  return made;
+}
+
+static __attribute__((unused)) void z_com_bstr_drop(BSTR text) {
+  SysFreeString(text);
+}
+
+static __attribute__((unused)) Z_String z_com_bstr_text(BSTR text) {
+  return z_com_string_counted(text, text == NULL ? 0 : SysStringLen(text));
+}
+
+`);
+}
+
+// Whether any call passes a text of this kind, either way.
+export function comCallsPassText(in functions: Array<LoweredForeignFunction>, in kind: String): boolean {
   for (const function_ of functions) {
-    if (function_.comCall.result == "text") return true;
+    if (function_.comCall.result == kind) return true;
     for (const filled of function_.comCall.outputs) {
-      if (filled.kind == "text") return true;
+      if (filled.kind == kind) return true;
     }
-    for (const argument of function_.arguments) {
-      if (argument.kind == "wideText") return true;
-    }
-    for (const kind of function_.comCall.arguments) {
-      if (kind == "text") return true;
+    for (const passed of function_.comCall.arguments) {
+      if (passed == kind) return true;
     }
     for (const handler of function_.comCall.handlers) {
       for (const parameter of handler.parameters) {
-        if (parameterKind(parameter) == "text") return true;
+        if (parameterKind(parameter) == kind) return true;
       }
+    }
+  }
+  return false;
+}
+
+export function comCallsUseText(in functions: Array<LoweredForeignFunction>): boolean {
+  if (comCallsPassText(functions, "text") || comCallsPassText(functions, "hstring")) return true;
+  if (comCallsPassText(functions, "bstr")) return true;
+  for (const function_ of functions) {
+    for (const argument of function_.arguments) {
+      if (argument.kind == "wideText") return true;
     }
   }
   return false;
@@ -241,6 +311,7 @@ static __attribute__((unused)) HRESULT ${name}_invoke(${object} *object`);
   while (index < handler.parameters.length) {
     const kind = parameterKind(handler.parameters[index]);
     if (kind == "text") output.append(`, z_com_string(argument_${index} == NULL ? L"" : argument_${index})`);
+    else if (isCountedText(kind)) output.append(`, z_com_${kind}_text(argument_${index})`);
     else if (kind == "boolean") output.append(`, argument_${index} != 0`);
     else output.append(`, argument_${index}`);
     index = index + 1;
@@ -282,7 +353,11 @@ export function appendComFunction(
   while (index < parameterTypes.length) {
     if (index > 0) output.append(", ");
     const filled = foreign.parameterModes[index] == "out";
-    output.append(filled ? `${parameterTypes[index]} *parameter_${index}` : `${parameterTypes[index]} parameter_${index}`);
+    const place = index + call.arguments.length;
+    const whole = place >= parameterTypes.length
+      && isCountedText(call.arguments[place - parameterTypes.length]);
+    if (whole) output.append(`Z_String parameter_${index}`);
+    else output.append(filled ? `${parameterTypes[index]} *parameter_${index}` : `${parameterTypes[index]} parameter_${index}`);
     index = index + 1;
   }
   if (parameterTypes.length == 0) output.append("void");
@@ -294,6 +369,12 @@ export function appendComFunction(
     if (call.arguments[index] == "text") {
       hasText = true;
       output.append(`  wchar_t *text_${index + first} = z_com_wide(parameter_${index + first});\n`);
+    }
+    if (isCountedText(call.arguments[index])) {
+      hasText = true;
+      const place = index + first;
+      const type = call.arguments[index] == "hstring" ? "HSTRING" : "BSTR";
+      output.append(`  ${type} text_${place} = z_com_${call.arguments[index]}(parameter_${place});\n`);
     }
     if (call.arguments[index] == "null") output.append(`  (void)parameter_${index + first};\n`);
     index = index + 1;
@@ -322,7 +403,7 @@ export function appendComFunction(
     if (index + first > 0) output.append(", ");
     const kind = view call.arguments[index];
     if (kind == "null") output.append("NULL");
-    else if (kind == "text") output.append(`text_${index + first}`);
+    else if (kind == "text" || isCountedText(kind)) output.append(`text_${index + first}`);
     else if (kind == "handler") output.append(`handler_${index + first}`);
     else output.append(kind == "output" ? `&output_${index + first}` : `parameter_${index + first}`);
     index = index + 1;
@@ -334,6 +415,9 @@ export function appendComFunction(
   index = 0;
   while (index < call.arguments.length) {
     if (call.arguments[index] == "text") output.append(`  free(text_${index + first});\n`);
+    if (isCountedText(call.arguments[index])) {
+      output.append(`  z_com_${call.arguments[index]}_drop(text_${index + first});\n`);
+    }
     if (call.arguments[index] == "handler") output.append(`  (void)z_com_release(handler_${index + first});\n`);
     index = index + 1;
   }
@@ -343,6 +427,8 @@ export function appendComFunction(
     output.append(`  *parameter_${place} = `);
     if (filled.kind == "text") {
       output.append(`z_com_string(output_${place} == NULL ? L"" : output_${place});\n  CoTaskMemFree(output_${place});\n`);
+    } else if (isCountedText(filled.kind)) {
+      output.append(`z_com_${filled.kind}_text(output_${place});\n  z_com_${filled.kind}_drop(output_${place});\n`);
     } else output.append(filled.kind == "boolean" ? `output_${place} != 0;\n` : `output_${place};\n`);
   }
   if (!call.status) {
@@ -360,9 +446,11 @@ export function appendComFunction(
   if (call.result == "text" || call.result == "object") {
     output.append(`  if (result == NULL) ${failure}(HRESULT)0x80004003u } };\n`);
   }
+  const counted = isCountedText(call.result);
   if (call.result == "text") output.append("  Z_String text = z_com_string(result);\n  CoTaskMemFree(result);\n");
+  if (counted) output.append(`  Z_String text = z_com_${call.result}_text(result);\n  z_com_${call.result}_drop(result);\n`);
   output.append(`  return (${returned}){ .tag = ${returned}Tag_success, .payload = { .success = `);
-  if (call.result == "text") output.append("text");
+  if (counted || call.result == "text") output.append("text");
   else output.append(call.result == "boolean" ? "result != 0" : "result");
   output.append(" } };\n}\n\n");
 }

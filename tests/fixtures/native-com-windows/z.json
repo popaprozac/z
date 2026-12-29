@@ -3,7 +3,7 @@
     "name": "com-windows",
     "entry": "main.zs",
     "platforms": {
-      "windows": { "link": { "libraries": ["ole32", "uuid"] } }
+      "windows": { "link": { "libraries": ["ole32", "uuid", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"] } }
     }
   }
 }
