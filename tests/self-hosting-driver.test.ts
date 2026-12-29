@@ -4990,6 +4990,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(qualifiedMethodsRun.status, 0, qualifiedMethodsRun.stderr);
   assert.equal(qualifiedMethodsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     '{"value":{"value":1}}\n{"value":{"value":2}}\n{"value":{"value":3}}\n{"value":{"other":4}}\n');
+  // Text was read as if it named a type: some of it stopped the compiler.
+  const textLikeTypesRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-text-like-types.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(textLikeTypesRun.status, 0, textLikeTypesRun.stderr);
+  assert.equal(textLikeTypesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "日本語のテキスト x[3] Map<String, Missing> 2", "héllo 日本 😀! x[3] 2 Set<Missing>",
+    "Missing[4]日本語のテキスト", "",
+  ].join("\n"));
   // math.toF32 rounds an f64 to the nearest f32, where f32(x) stops the
   // program on an inexact one: Stage 0 is frozen without it.
   const mathToF32Run = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-math-to-f32.zs")], {
