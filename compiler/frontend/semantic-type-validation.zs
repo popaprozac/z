@@ -971,6 +971,9 @@ function validateViewReturn(
   }
   if (!stringStartsWith(returned, "view ")) return;
   const target = returned.copyBytes(5, returned.byteLength);
+  // A returned text carries its address and length. In an Option it is still a
+  // pointer to the text's own storage, which a part of a text doesn't have.
+  const textTarget = declaration.returnType.name == "view String";
   let structTarget = false;
   let borrowedHandle = false;
   match (typeSymbolLocation(modules, moduleIndex, target)) {
@@ -1003,7 +1006,7 @@ function validateViewReturn(
       || throwing
     ) {
       message = "a view return requires a synchronous, non-throwing borrowed instance method";
-    } else if (!structTarget) {
+    } else if (!structTarget && !textTarget) {
       message = "the first view tier requires a concrete Z struct target";
     }
   } else if (
@@ -1012,7 +1015,7 @@ function validateViewReturn(
     || declaration.rawLanguage.byteLength > 0
   ) {
     message = "a parameter-provenanced view result requires a synchronous, non-throwing Z function";
-  } else if (!structTarget && !borrowedHandle) {
+  } else if (!structTarget && !borrowedHandle && !textTarget) {
     message = "the first parameter-view tier requires a concrete Z struct or borrowed native handle target";
   }
   if (message.byteLength > 0) throw codedModuleResolutionError(

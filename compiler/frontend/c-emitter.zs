@@ -4503,6 +4503,26 @@ function programUsesArena(in program: LoweredProgram): boolean {
   return false;
 }
 
+function programUsesTextParts(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (expression.kind == LoweredExpressionKind.stringViewBytes) return true;
+    }
+  }
+  return false;
+}
+
+function programEndsTexts(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    let index: usize = 0;
+    while (index < declaration.expressions.length) {
+      if (isKeptText(declaration, index) || isLentEndedText(declaration, index)) return true;
+      index = index + 1;
+    }
+  }
+  return false;
+}
+
 function programUsesStringSearch(in program: LoweredProgram, in helper: String): boolean {
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
@@ -6467,6 +6487,28 @@ function appendExpressionItself(
     output.append(")");
     return;
   }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.returnedTextView) {
+    output.append(`(_z_stage1_part_${index} = `);
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append(`, (const Z_String *)&_z_stage1_part_${index})`);
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.textViewValue) {
+    output.append("(*(");
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    output.append("))");
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.zeroEndedText) {
+    const copied = zeroEndedTextMayCopy(declaration, index);
+    const viewed = labelsContain(declaration.expressions[index].labels, "view");
+    if (copied) output.append(`(*(_z_stage1_ended_${index} = z_string_ended(`);
+    if (viewed) output.append("(*(");
+    try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+    if (viewed) output.append("))");
+    if (copied) output.append(`), &_z_stage1_ended_${index}))`);
+    return;
+  }
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.cstringProjection
@@ -7865,11 +7907,14 @@ function appendExpressionItself(
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.stringCopyBytes
+    || declaration.expressions[index].kind == LoweredExpressionKind.stringViewBytes
   ) {
     if (declaration.expressions[index].children.length != 3) {
-      throw "native C emission received a malformed String.copyBytes call";
+      throw "native C emission received a malformed call for part of a String";
     }
-    output.append("z_string_copy_bytes(");
+    const viewed = declaration.expressions[index].kind == LoweredExpressionKind.stringViewBytes;
+    if (viewed) output.append(`(_z_stage1_part_${index} = z_string_view_bytes(`);
+    else output.append("z_string_copy_bytes(");
     let child: usize = 0;
     while (child < declaration.expressions[index].children.length) {
       if (child > 0) output.append(", ");
@@ -7887,7 +7932,7 @@ function appendExpressionItself(
       if (viewReceiver) output.append("))");
       child = child + 1;
     }
-    output.append(")");
+    output.append(viewed ? `), (const Z_String *)&_z_stage1_part_${index})` : ")");
     return;
   }
   if (
@@ -9274,6 +9319,7 @@ function containsBorrowedTemporary(
   if (
     declaration.expressions[index].kind
       == LoweredExpressionKind.borrowedTemporary
+    || isLentEndedText(declaration, index)
   ) return true;
   const separate = separateBodyChild(declaration.expressions[index]);
   let child: usize = 0;
@@ -9284,7 +9330,83 @@ function containsBorrowedTemporary(
   return false;
 }
 
+// Whether a text given to C could be part of a longer one: a view, or a
+// parameter the caller lends. A String kept in a local, a field or an element
+// is whole, and so is a text made for the statement.
+function zeroEndedTextMayCopy(in declaration: LoweredFunction, index: usize): boolean {
+  if (labelsContain(declaration.expressions[index].labels, "view")) return true;
+  const kind = declaration.expressions[declaration.expressions[index].children[0]].kind;
+  return kind == LoweredExpressionKind.parameterValue || kind == LoweredExpressionKind.closureCaptureValue;
+}
+
+function isKeptText(in declaration: LoweredFunction, index: usize): boolean {
+  return declaration.expressions[index].kind == LoweredExpressionKind.zeroEndedText
+    && labelsContain(declaration.expressions[index].labels, "kept")
+    && zeroEndedTextMayCopy(declaration, index);
+}
+
+function isLentEndedText(in declaration: LoweredFunction, index: usize): boolean {
+  return declaration.expressions[index].kind == LoweredExpressionKind.zeroEndedText
+    && !labelsContain(declaration.expressions[index].labels, "kept")
+    && zeroEndedTextMayCopy(declaration, index);
+}
+
+function containsTextPart(in declaration: LoweredFunction, index: usize): boolean {
+  const kind = declaration.expressions[index].kind;
+  if (kind == LoweredExpressionKind.stringViewBytes || kind == LoweredExpressionKind.returnedTextView
+    || isKeptText(declaration, index)) return true;
+  if (kind == LoweredExpressionKind.closureValue) return false;
+  if (kind == LoweredExpressionKind.optionalChain) {
+    return containsTextPart(declaration, declaration.expressions[index].children[0]);
+  }
+  for (const child of declaration.expressions[index].children) {
+    if (containsTextPart(declaration, child)) return true;
+  }
+  return false;
+}
+
+// Room for what each `viewBytes` in a statement finds, and each call that
+// returns a text view. A part owns nothing,
+// so its room is the statement's even inside an operand that may not run: the
+// name the statement gives the part is read after the operand has ended. The
+// copy behind a C call's pointer is the block's for the same reason. A
+// closure and the member of an optional access have statements of their own.
+function appendTextPartStorage(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize,
+  depth: usize
+): void {
+  if (!containsTextPart(declaration, index)) return;
+  const kind = declaration.expressions[index].kind;
+  if (kind == LoweredExpressionKind.stringViewBytes || kind == LoweredExpressionKind.returnedTextView) {
+    appendIndent(inout output, depth);
+    output.append(`Z_String _z_stage1_part_${index};\n`);
+  }
+  if (isKeptText(declaration, index)) {
+    appendIndent(inout output, depth);
+    output.append(`Z_String _z_stage1_ended_${index} __attribute__((cleanup(Z_String_deinit))) = {};\n`);
+  }
+  if (kind == LoweredExpressionKind.optionalChain) {
+    appendTextPartStorage(inout output, declaration, declaration.expressions[index].children[0], depth);
+    return;
+  }
+  for (const child of declaration.expressions[index].children) {
+    appendTextPartStorage(inout output, declaration, child, depth);
+  }
+}
+
 function appendBorrowedTemporaryInitializers(
+  inout output: TextBuffer,
+  in declaration: LoweredFunction,
+  index: usize,
+  depth: usize
+): void throws String {
+  appendTextPartStorage(inout output, declaration, index, depth);
+  try appendHeldTemporaryStorage(inout output, declaration, index, depth);
+}
+
+function appendHeldTemporaryStorage(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   index: usize,
@@ -9297,7 +9419,7 @@ function appendBorrowedTemporaryInitializers(
   if (isLazyOperation(declaration, index)) return;
   if (declaration.expressions[index].kind == LoweredExpressionKind.optionalChain
     || declaration.expressions[index].kind == LoweredExpressionKind.optionalFallback) {
-    try appendBorrowedTemporaryInitializers(inout output, declaration, declaration.expressions[index].children[0], depth);
+    try appendHeldTemporaryStorage(inout output, declaration, declaration.expressions[index].children[0], depth);
     return;
   }
   if (
@@ -9311,9 +9433,14 @@ function appendBorrowedTemporaryInitializers(
   let child: usize = 0;
   while (child < declaration.expressions[index].children.length) {
     if (child != separate) {
-      try appendBorrowedTemporaryInitializers(inout output, declaration, declaration.expressions[index].children[child], depth);
+      try appendHeldTemporaryStorage(inout output, declaration, declaration.expressions[index].children[child], depth);
     }
     child = child + 1;
+  }
+  if (isLentEndedText(declaration, index)) {
+    appendIndent(inout output, depth);
+    output.append(`Z_String _z_stage1_ended_${index};\n`);
+    return;
   }
   if (
     declaration.expressions[index].kind
@@ -9393,6 +9520,10 @@ function appendBorrowedTemporaryCleanups(
     output.append(`_z_stage1_borrow_${index}`);
     if (declaration.expressions[index].cxxStorage) output.append(".get()");
     output.append(");\n");
+  }
+  if (isLentEndedText(declaration, index)) {
+    appendIndent(inout output, depth);
+    output.append(`Z_String_deinit(&_z_stage1_ended_${index});\n`);
   }
   const separate = separateBodyChild(declaration.expressions[index]);
   let child = declaration.expressions[index].children.length;
@@ -9621,7 +9752,7 @@ function appendScopedValue(
     return;
   }
   output.append("({\n");
-  try appendBorrowedTemporaryInitializers(inout output, declaration, index, 1);
+  try appendHeldTemporaryStorage(inout output, declaration, index, 1);
   output.append(`  ${valueType} _z_stage1_scoped_${index} = `);
   try appendExpression(inout output, declaration, index);
   output.append(";\n");
@@ -9656,6 +9787,14 @@ function appendCondition(
   in declaration: LoweredFunction,
   index: usize
 ): void throws String {
+  if (containsTextPart(declaration, index)) {
+    output.append("(({\n");
+    appendTextPartStorage(inout output, declaration, index, 1);
+    output.append("  ");
+    try appendScopedBoolean(inout output, declaration, index);
+    output.append(";\n}))");
+    return;
+  }
   if (containsBorrowedTemporary(declaration, index)) {
     output.append("(");
     try appendScopedBoolean(inout output, declaration, index);
@@ -11348,6 +11487,7 @@ function appendStatementItself(
           // An optional access whose value the statement does not use.
           || (declaration.expressions[expression].kind == LoweredExpressionKind.optionalChain
             && declaration.expressions[expression].value.byteLength > 0)
+          || declaration.expressions[expression].kind == LoweredExpressionKind.returnedTextView
           || declaration.expressions[expression].kind == LoweredExpressionKind.optionalFallback) output.append("(void)");
         try appendExpression(inout output, declaration, expression);
       }
@@ -20732,7 +20872,7 @@ function appendCallableOwnerHelpers(
         borrowedExpressionBody = containsBorrowedTemporary(
           owner,
           borrowedBody
-        ) || expression.closureParameterLiveFlags.length > 0;
+        ) || containsTextPart(owner, borrowedBody) || expression.closureParameterLiveFlags.length > 0;
       }
       if (borrowedExpressionBody) {
         for (const flag of expression.closureParameterLiveFlags) {
@@ -36035,6 +36175,29 @@ function emitLoweredC(
   }
   appendSystemStandardRuntime(inout output, program);
   appendStringSearchRuntime(inout output, program);
+  if (programEndsTexts(program)) {
+    // The byte after a text is always readable: a String's own zero, or the
+    // next byte of the longer text. A text that is lent on has no capacity, so
+    // releasing it afterward frees only a copy.
+    output.append(`static inline __attribute__((unused)) Z_String z_string_ended(Z_String value) {
+  if (value.data != NULL && value.data[value.length] != '\\0') return z_string_copy(value);
+  value.capacity = 0;
+  return value;
+}
+
+`);
+  }
+  if (programUsesTextParts(program)) {
+    // The checks are z_string_copy_bytes's. No capacity: nothing to release.
+    output.append(`static inline __attribute__((unused)) Z_String z_string_view_bytes(Z_String value, size_t start, size_t end) {
+  if (start > end || end > value.length) abort();
+  if (!z_string_is_utf8_boundary(value, start) || !z_string_is_utf8_boundary(value, end)) abort();
+  Z_String part = { value.data != NULL ? value.data + start : NULL, end - start, 0 };
+  return part;
+}
+
+`);
+  }
   // Custom class constructors execute before ordinary function definitions
   // in the generated translation unit. Make every Z callable visible first
   // so constructor bodies can use the same direct calls as ordinary code.

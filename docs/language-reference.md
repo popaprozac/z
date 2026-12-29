@@ -2300,11 +2300,16 @@ A local `view Array<T>` supports checked indexing, `length`, and `for...of`
 iteration without copying the growable buffer. A `view String` supports
 comparison, interpolation and typed console formatting, `byteLength`,
 `isEmpty`, `byteAt`, `startsWith`, `endsWith`, `contains`, `byteIndexOf`,
-`lastByteIndexOf` and `split` (native compiler only), and
-the explicit owned `copyBytes` operation. These
+`lastByteIndexOf` and `split` (native compiler only), the explicit owned
+`copyBytes` operation, and `viewBytes`, which looks at a part of it. These
 operations do not create a second lifetime:
 the container or string view remains tied to the original named owner until its
 last use, and mutation through the view remains invalid.
+
+A value that holds a view, such as a struct with a `view` field, is tied to the
+same owner, also inside an `Option`. It can't be assigned to a variable that
+exists already, unless both look into the same owner, and a `move` closure can't
+capture it: either could outlive what the view looks into.
 
 A narrow `view T` method result may provide the same read-only projection
 through owner behavior:
@@ -2342,6 +2347,9 @@ console.log(selected.title);
 The runtime result is still one `const Document *`. Because either input may
 own that pointer, the compiler conservatively keeps both stores under immutable
 loans until `selected` is last used. Hover reports both possible owners.
+
+A returned `view String` holds the text's address and length instead of a
+pointer to a `String`, so it can look at a part (see `viewBytes`).
 
 The first tier is deliberately owner-tied and zero-overhead. A method producer
 must be synchronous and non-throwing, borrow a value-struct receiver, and return
@@ -4990,6 +4998,41 @@ grapheme-counting text API; it is not implemented by treating UTF-8 bytes or
 JavaScript UTF-16 code units as characters. `byteLength` is constant-time; the
 eventual grapheme-aware `length` may require a text scan.
 
+`viewBytes(start, end)` looks at the same bytes without copying them (native
+compiler only). It takes the same range as `copyBytes`, makes the same checks,
+and gives a `view String`:
+
+```z
+const line = "name=ada".copyBytes(0, 8);
+const name = line.viewBytes(5, 8);     // view String, tied to line
+if (name == "ada") console.log(name);
+const kept = copy name;                // an independent String
+```
+
+While the view is in use, the text it looks into can't be changed, moved, or
+freed. The text needs a name for that: a call result or a template is stored in
+a `const` first. A part of a part is tied to the same text. To keep a part
+longer, in a field, a list, or a `move` closure, copy it. A struct field of type
+`view String` takes a whole text, not a part of one.
+
+A function can return a `view String` when it looks into a text the caller
+lends:
+
+```z
+function scheme(in url: String): view String {
+  if (!url.contains(":")) return "";
+  return url.viewBytes(0, url.byteIndexOf(":") ?? 0);
+}
+```
+
+The caller's text stays as it is for as long as the result is used. When the
+result may look into more than one input, all of them do. The `return` names the
+text itself, or gives a literal, which is never freed; a view kept in a local
+first can't be returned (`Z0206`). The function is synchronous and doesn't
+throw, and a struct's method can return a part of the struct's own text the same
+way. Such a function can't be used as a function value, and an `Option` of a
+part can't be returned yet.
+
 `startsWith(prefix)` and `endsWith(suffix)` report whether a string begins or
 ends with another string's exact UTF-8 bytes (native compiler only). The
 argument is borrowed and nothing is allocated. An empty prefix or suffix always
@@ -6569,6 +6612,12 @@ pass an owned `String` directly: its existing NUL-terminated byte storage is
 projected for that invocation, the native callee receives one `const char *`,
 and ownership plus cleanup remain with the Z caller. Persisting that pointer
 after the call still requires an explicit native lifetime contract.
+
+A part of a text from `viewBytes` can be passed the same way. C text ends at a
+zero byte, and a part usually has more text after it, so Z then passes a
+temporary copy of the part. It frees the copy after the call, or at the end of
+the block when the call gives a pointer back, since that may point into the
+copy. A part that reaches the end of its text needs no copy.
 
 Some native operations keep the owner alive while invalidating storage exposed
 by earlier views. A `.zd` function fact such as `invalidates statement;` makes

@@ -5202,6 +5202,39 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.notEqual(emptySeparatorRun.status, 0);
   assert.match(emptySeparatorRun.stderr, /Z runtime error: split needs a separator that is not empty/);
+  // `viewBytes` looks at part of a text without copying it, and a function can
+  // return such a view: Stage 0 has neither. Its range is checked as the one
+  // of `copyBytes` is.
+  const textViewsFixture = resolve(projectRoot, "tests/fixtures/native-text-views");
+  const textViewsRun = spawnSync(driver, ["run", `${textViewsFixture}.zs`], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(textViewsRun.status, 0, textViewsRun.stderr);
+  assert.equal(textViewsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(`${textViewsFixture}.txt`, "utf8"));
+  const textRange = resolve(directory, "text-range.zs");
+  const textRangeProgram = resolve(directory, "text-range");
+  writeFileSync(textRange, `
+    import console from "std/console";
+    import process from "std/process";
+    function main(): i32 {
+      const text = "café".copyBytes(0, 5);
+      const given = process.args();
+      if (given.length == 1) console.log(text.viewBytes(0, 4));
+      if (given.length == 2) console.log(text.viewBytes(3, 2));
+      if (given.length == 3) console.log(text.viewBytes(0, 6));
+      return 0;
+    }
+  `);
+  const textRangeBuild = spawnSync(driver, ["build", textRange, textRangeProgram], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(textRangeBuild.status, 0, textRangeBuild.stderr);
+  for (const given of [["a"], ["a", "b"], ["a", "b", "c"]]) {
+    const outside = spawnSync(textRangeProgram, given, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.notEqual(outside.status, 0, `${given.length}`);
+    assert.equal(outside.stdout, "", `${given.length}`);
+  }
   // A String a call or a template made, compared or read where it stands or
   // written as a template part, is destroyed once (each leaked before):
   // Stage 0 refuses `made(5).byteAt(2)`. So is one, or a key, made for a
@@ -6947,6 +6980,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     }
   `;
   const escapes = /error\[Z0206\]: an optional view return must preserve direct owner provenance/;
+  const returnsLent = /error\[Z0206\]: a returned view String must look into a text the caller lends, named in the return/;
+  const head = "function head(in text: String): view String { return text.viewBytes(0, 1); }";
+  const token = "struct Token { text: view String; }";
   const viewRejects: [string, string, RegExp][] = [
     ["", "let session = make(); const shown = session.shown(); session = make(); return shown.name.byteLength == 1 ? 0 : 1;",
       /cannot mutate "session" while view "shown" is live/],
@@ -6979,6 +7015,58 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "return 0;", /error\[Z0206\]: a view return requires a synchronous, non-throwing borrowed instance method/],
     ["function pick(in session: Option<Session>): Option<view String> { return session?.screen?.name; }", "return 0;",
       /error\[Z0206\]: the first parameter-view tier requires a concrete Z struct or borrowed native handle target/],
+    // Part of a text is tied to the text it looks into, wherever it came from.
+    ["", 'let text = "ada".copyBytes(0, 3); const part = text.viewBytes(0, 1); text = "x"; return i32(part.byteLength);',
+      /cannot mutate "text" while view "part" is live/],
+    ["", 'const text = "ada".copyBytes(0, 3); const part = text.viewBytes(0, 2); const inner = part.viewBytes(0, 1); const taken = move text; return i32(inner.byteLength + taken.byteLength);',
+      /cannot move "text" while view "inner" is live/],
+    ['function made(): String { return "ada".copyBytes(0, 3); }', "const part = made().viewBytes(0, 1); return i32(part.byteLength);",
+      /viewBytes looks into a text that has a name; store this one in a const first/],
+    [head, 'let text = "ada".copyBytes(0, 3); const part = head(text); text = "x"; return i32(part.byteLength);',
+      /cannot mutate "text" while view "part" is live/],
+    ["function either(first: boolean, in a: String, in b: String): view String { return first ? a : b.viewBytes(0, 1); }",
+      'const a = "ada".copyBytes(0, 3); let b = copy a; const part = either(true, a, b); b = "x"; return i32(part.byteLength);',
+      /cannot mutate "b" while view "part" is live/],
+    ["struct Pair { name: String; function longer(in other: String): view String { return other.byteLength > 3 ? other : this.name; } }",
+      'const pair = Pair({ name: "a" }); let text = "ada".copyBytes(0, 3); const part = pair.longer(text); text = "x"; return i32(part.byteLength);',
+      /cannot mutate "text" while view "part" is live/],
+    // What a function returns looks into a text its caller lends.
+    ["function made(): view String { const text = \"ada\".copyBytes(0, 1); return text; }", "return 0;", returnsLent],
+    ["function made(in text: String): view String { const part = text.viewBytes(0, 1); return part; }", "return 0;", returnsLent],
+    ["function made(in text: String): view String { return `${text}!`; }", "return 0;", returnsLent],
+    ["function made(in text: String): view String throws String { return text; }", "return 0;",
+      /error\[Z0206\]: a parameter-provenanced view result requires a synchronous, non-throwing Z function/],
+    [head, 'const each = head; const text = "ada"; return i32(each(text).byteLength);',
+      /error\[Z0206\]: head returns a view String, so it can't be used as a function value/],
+    ["", 'const each = (in text: String): view String => text; const name = "ada"; return i32(each(name).byteLength);',
+      /error\[Z0206\]: this closure returns a view String, so it can't be used as a function value/],
+    // A field or a result can keep a whole text, which has storage of its own,
+    // but not a part, whose address and length last as long as its block.
+    [token, 'const text = "ada"; const one = Token({ text: text.viewBytes(0, 1) }); return i32(one.text.byteLength);',
+      /error\[Z0206\]: field "text" can't keep part of a text, which lasts only as long as the block that made it/],
+    [token, 'const text = "ada"; const part = text.viewBytes(0, 1); const one = Token({ text: part }); return i32(one.text.byteLength);',
+      /error\[Z0206\]: field "text" can't keep part of a text/],
+    [`${token} function keep(in text: String): Token { return Token({ text: view text }); }`,
+      'const text = "ada"; const one = keep(text.viewBytes(0, 1)); return i32(one.text.byteLength);',
+      /error\[Z0206\]: the result of keep can't keep part of a text/],
+    // A value that looks into another stays tied to it through an Option, a
+    // method's argument, and a view the function was given.
+    [token, 'let text = "ada".copyBytes(0, 3); const one: Option<Token> = Option.some(Token({ text: view text })); text = "x"; return match (in one) { some(token) => i32(token.text.byteLength); none => 0; };',
+      /cannot mutate "text" while view "one" is live/],
+    ["struct Pick { first: Session; function at(first: boolean, in other: Session): view Display { if (first) return this.first.screen; return other.screen; } }",
+      "const first = make(); const pick = Pick({ first: copy first }); let other = make(); const at = pick.at(false, other); other = make(); return i32(at.name.byteLength);",
+      /cannot mutate "other" while view "at" is live/],
+    ["function shownBy(in session: Session): view Display { return session.screen; } struct Room { session: Session; }",
+      "let room = Room({ session: make() }); const lent = view room.session; const at = shownBy(lent); room = Room({ session: make() }); return i32(at.name.byteLength);",
+      /cannot mutate "room" while view "at" is live/],
+    // A closure that outlives the block, or a name from before the text, would
+    // look into a text that is gone.
+    ["", 'const text = "ada".copyBytes(0, 3); const part = text.viewBytes(0, 1); const size = move (): usize => part.byteLength; return i32(size());',
+      /a move closure cannot keep "part", which looks into another value; copy what it needs into a const and use that/],
+    [token, 'const text = "ada".copyBytes(0, 3); const one = Token({ text: view text }); const size = move (): usize => one.text.byteLength; return i32(size());',
+      /a move closure cannot keep "one", which looks into another value/],
+    [token, 'let one: Option<Token> = Option.none; const text = "ada".copyBytes(0, 3); one = Option.some(Token({ text: view text })); return match (in one) { some(token) => i32(token.text.byteLength); none => 0; };',
+      /a value that looks into another can't be assigned; bind it to a const of its own/],
   ];
   // A generator's frame outlives the call, so it holds no borrowed parameter
   // (Stage 0: Z0206), and it has no place yet for a loop's cursor across a

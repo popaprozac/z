@@ -413,12 +413,12 @@ export function collectionMethodSignature(
       parameterModes.push("value");
       parameterTypes.push("usize");
       returnType = "u8";
-    } else if (ownerType == "String" && methodName == "copyBytes") {
+    } else if (ownerType == "String" && (methodName == "copyBytes" || methodName == "viewBytes")) {
       parameterModes.push("value");
       parameterTypes.push("usize");
       parameterModes.push("value");
       parameterTypes.push("usize");
-      returnType = "String";
+      returnType = methodName == "copyBytes" ? "String" : "view String";
     } else if (ownerType == "String" && (methodName == "startsWith" || methodName == "endsWith")) {
       parameterModes.push("in");
       parameterTypes.push("String");

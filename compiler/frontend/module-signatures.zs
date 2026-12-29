@@ -713,6 +713,45 @@ function returnExpressionStorageRootName(
   return "";
 }
 
+// The names a returned `view String` may look into, read from the returned
+// expression alone. A caller learns the owners of its result from these, so a
+// name too many only holds one more input still.
+export function appendReturnedTextRoots(
+  in tree: ExpressionTree,
+  index: usize,
+  inout roots: Array<String>
+): void {
+  const kind = tree.nodes[index].kind;
+  if (
+    kind == ExpressionKind.identifierExpression
+    || kind == ExpressionKind.memberExpression
+    || kind == ExpressionKind.indexExpression
+  ) {
+    const root = returnExpressionStorageRootName(tree, index);
+    if (root.byteLength > 0) {
+      roots.push(root);
+      return;
+    }
+  }
+  if (kind == ExpressionKind.callExpression && tree.nodes[index].children.length > 0) {
+    const callee = tree.nodes[index].children[0];
+    if (
+      tree.nodes[callee].kind == ExpressionKind.memberExpression
+      && tree.nodes[callee].value == "viewBytes"
+      && tree.nodes[callee].children.length == 1
+    ) {
+      // Its two numbers aren't looked into.
+      appendReturnedTextRoots(tree, tree.nodes[callee].children[0], inout roots);
+      return;
+    }
+  }
+  let child: usize = kind == ExpressionKind.conditionalExpression ? 1 : 0;
+  while (child < tree.nodes[index].children.length) {
+    appendReturnedTextRoots(tree, tree.nodes[index].children[child], inout roots);
+    child = child + 1;
+  }
+}
+
 function appendReturnViewRoot(
   in tree: ExpressionTree,
   index: usize,
@@ -852,7 +891,8 @@ function functionDeclarationViewParameters(
       some(expression) => match (in expression.tree) {
         some(tree) => {
           const root = tree.root;
-          if (directView) appendReturnViewRoot(tree, root, inout roots);
+          if (declaration.returnType.name == "view String") appendReturnedTextRoots(tree, root, inout roots);
+          else if (directView) appendReturnViewRoot(tree, root, inout roots);
           else if (aggregateViewFields.length > 0) {
             const before = roots.length;
             appendAggregateReturnViewRoots(

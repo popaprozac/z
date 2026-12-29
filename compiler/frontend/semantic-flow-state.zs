@@ -35,6 +35,11 @@ export function sharedCaptureBindingName(in capture: String): String {
   return `__z_native_shared_closure_capture_${capture}`;
 }
 
+// Marks a `view String` local that holds part of a text.
+export function textPartBindingName(in name: String): String {
+  return `__z_native_text_part_${name}`;
+}
+
 export function ownerlessViewOwner(): String {
   return "__z_native_ownerless_view_owner";
 }
