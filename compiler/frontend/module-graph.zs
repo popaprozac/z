@@ -220,6 +220,7 @@ export function intrinsicStandardExports(in header: String): Array<String> {
   if (header == "std/memory") return Array<String>("Arena", "replace");
   if (header == "std/collections") return Array<String>("Map", "Set");
   if (header == "std/hash") return Array<String>("Hashable", "Hasher");
+  if (header == "std/simd") return Array<String>("Vector");
   if (header == "std/iteration") return Array<String>("Iterator", "Generator", "AsyncGenerator");
   if (header == "std/sync") return Array<String>("Mutex", "Once", "OnceLifetime", "OnceState");
   if (header == "std/channel") return Array<String>(

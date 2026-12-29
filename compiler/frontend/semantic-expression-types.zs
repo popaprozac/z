@@ -35,6 +35,7 @@ import {
   nullableTargetType,
   qualifiedTypeMember,
   stringStartsWith,
+  vectorElementType,
 } from "./semantic-type-shapes.zs";
 import {
   ModuleResolveError,
@@ -693,13 +694,18 @@ export function requireExpressionType(
   }
   const expectedDisplay = sourceTypeDisplayName(modules, moduleIndex, expected);
   const actualDisplay = sourceTypeDisplayName(modules, moduleIndex, actual);
-  throw moduleResolutionError(
+  let error = moduleResolutionError(
     ModuleResolveErrorKind.typeMismatch,
     module.path,
     `expected ${expectedDisplay}, found ${actualDisplay}`,
     tree.nodes[index].line,
     tree.nodes[index].column
   );
+  const compared = vectorElementType(actual);
+  if (expected == "boolean" && compared == "boolean") {
+    error.help = "comparing vectors answers for each place; any() and all() give one answer";
+  }
+  throw error;
 }
 
 export function requireExpressionSyntaxType(

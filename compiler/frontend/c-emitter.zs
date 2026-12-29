@@ -68,6 +68,7 @@ import {
   comHandlerName,
 } from "./com-emitter.zs";
 import { stringStartsWith } from "./semantic-type-shapes.zs";
+import { appendVectorMemory, appendVectorRuntime, programVectorOperations } from "./vector-emitter.zs";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
 import { channelHandleDefinitions, channelRuntimeDeclarations, channelRuntimeDefinitions } from "./channel-runtime.zs";
@@ -99,6 +100,7 @@ function cType(in type: LoweredType): String throws String {
   if (type.kind == LoweredTypeKind.usizeType) return "size_t";
   if (type.kind == LoweredTypeKind.f32Type) return "float";
   if (type.kind == LoweredTypeKind.f64Type) return "double";
+  if (type.kind == LoweredTypeKind.vectorType) return `Z_${type.name}`;
   if (type.kind == LoweredTypeKind.fsLockType) return "Z_FsLock";
   if (type.kind == LoweredTypeKind.arenaType) return "Z_Arena";
   if (type.kind == LoweredTypeKind.hasherType) return "Z_Hasher";
@@ -4248,6 +4250,9 @@ function loweredTypeForIdentity(
   if (identity == "usize") return LoweredType({ kind: LoweredTypeKind.usizeType, name: "" });
   if (identity == "f32") return LoweredType({ kind: LoweredTypeKind.f32Type, name: "" });
   if (identity == "f64") return LoweredType({ kind: LoweredTypeKind.f64Type, name: "" });
+  if (stringStartsWith(identity, "__z_Vector_")) {
+    return LoweredType({ kind: LoweredTypeKind.vectorType, name: copy identity });
+  }
   if (identity == "String") return LoweredType({ kind: LoweredTypeKind.stringType, name: "String" });
   if (identity == "StaticBytes" || identity == "embed.StaticBytes") {
     return LoweredType({
@@ -7395,6 +7400,18 @@ function appendExpressionItself(
     try appendExpression(inout output, declaration, left);
     output.append(", ");
     try appendExpression(inout output, declaration, right);
+    output.append(")");
+    return;
+  }
+  if (declaration.expressions[index].kind == LoweredExpressionKind.vectorOperation) {
+    output.append(`z_vector_${declaration.expressions[index].value}(`);
+    let operand: usize = 0;
+    while (operand < declaration.expressions[index].children.length) {
+      if (operand > 0) output.append(", ");
+      const child = declaration.expressions[index].children[operand];
+      try appendExpression(inout output, declaration, child);
+      operand = operand + 1;
+    }
     output.append(")");
     return;
   }
@@ -31385,6 +31402,7 @@ function appendTypeDefinitions(
     output.append(";\n");
   }
   if (onceNames.length > 0) output.append("\n");
+  const vectorOperations = programVectorOperations(program);
   for (const declaration of program.slices) {
     output.append("typedef struct Z_");
     output.append(declaration.name);
@@ -31394,6 +31412,10 @@ function appendTypeDefinitions(
     output.append("} Z_");
     output.append(declaration.name);
     output.append(";\n\n");
+    if (vectorOperations.length > 0) {
+      const elementName = loweredTypeIdentity(declaration.elementType);
+      appendVectorMemory(inout output, vectorOperations, elementName);
+    }
   }
   for (const declaration of program.arrays) {
     output.append("typedef struct Z_");
@@ -35671,6 +35693,8 @@ function emitLoweredC(
   for (const wrapping of wrappingTypes) {
     appendWrappingIntegerRuntime(inout output, wrapping, try integerCType(wrapping));
   }
+  const vectorOperations = programVectorOperations(program);
+  appendVectorRuntime(inout output, program, vectorOperations);
   const saturatingTypes = programSaturatingTypes(program, false);
   for (const saturating of saturatingTypes) {
     try appendSaturatingIntegerRuntime(inout output, saturating);

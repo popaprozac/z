@@ -6,6 +6,7 @@ import {
   fixedArrayShape,
   genericTypeBaseName,
   genericTypeShape,
+  isPlainValueTypeName,
   isTypeSymbolKind,
   nativeFunctionDisplayType,
   threadAttributedTypeSpelling,
@@ -83,6 +84,7 @@ export function isUnresolvedExternalType(
     );
     none => {}
   }
+  if (isPlainValueTypeName(name)) return false;
   match (genericTypeShape(name)) {
     some(generic) => {
       if (unresolvedExternalTypeBase(modules, moduleIndex, generic.base)) {
@@ -928,6 +930,13 @@ export function transparentTypeName(
   in name: String
 ): String {
   return transparentTypeNameAtDepth(modules, moduleIndex, name, 0);
+}
+
+// The type of a view of `viewed`. A view of a number is read wherever a number
+// goes, so it names the number itself and not an alias of it.
+export function viewTypeName(in modules: Array<ResolvedModule>, moduleIndex: usize, in viewed: String): String {
+  const target = transparentTypeName(modules, moduleIndex, viewed);
+  return isPlainValueTypeName(target) ? `view ${target}` : `view ${viewed}`;
 }
 
 export function symbolTypeIdentity(

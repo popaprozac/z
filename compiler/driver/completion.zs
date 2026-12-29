@@ -22,7 +22,7 @@ import {
 } from "../frontend/semantic-type-identities.zs";
 import {
   arrayElementType, genericTypeShape, isFloatTypeName, isIntegerTypeName, isNumericTypeName, nullableTargetType,
-  qualifiedTypeMember,
+  qualifiedTypeMember, vectorElementType,
 } from "../frontend/semantic-type-shapes.zs";
 import {
   SymbolTarget, declarationText, declaredSymbol, enclosingBrackets, isIdentifierByte, isParameterMode, isSpaceByte,
@@ -545,7 +545,7 @@ function builtInMethodNames(): Array<String> {
     "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split", "has", "get", "set", "update", "add", "remove", "delete",
     "initialize", "state", "reset", "upgrade", "next", "unlock",
     "wrappingAdd", "wrappingSubtract", "wrappingMultiply", "wrappingShiftLeft", "saturatingAdd", "saturatingSubtract",
-    "saturatingMultiply", "toBits", "freeze"
+    "saturatingMultiply", "toBits", "freeze", "store", "sum", "any", "all"
   );
 }
 
@@ -573,6 +573,10 @@ function offerBuiltInMembers(in graph: ModuleGraph, moduleIndex: usize, in typeN
       }
       none => {}
     }
+  }
+  const compared = vectorElementType(plain);
+  if (compared == "boolean") {
+    offerMethod(inout matches, "select", "select<V>(a: V, b: V): V  // a where the comparison holds, b where it does not");
   }
   match (genericTypeShape(plain)) {
     some(shape) => {
@@ -972,6 +976,15 @@ function offerNameMembers(
   if (arrayElementType(transparent).byteLength > 0) {
     const detail = `withCapacity(minimumCapacity: usize): ${receiver}  // empty, with room`;
     offerMethod(inout matches, "withCapacity", detail);
+    return;
+  }
+  const vectorItem = vectorElementType(transparent);
+  if (vectorItem.byteLength > 0 && vectorItem != "boolean") {
+    offer(inout matches, "zero", FIELD, `zero: ${receiver}  // all zeros`, "", "0-zero");
+    const loads = `load(values: Slice<${vectorItem}>, start: usize): ${receiver}  // reads from start on`;
+    offerMethod(inout matches, "load", loads);
+    const fills = `fill(value: ${vectorItem}): ${receiver}  // the same value in every place`;
+    offerMethod(inout matches, "fill", fills);
     return;
   }
   match (genericTypeShape(transparent)) {

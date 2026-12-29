@@ -995,9 +995,18 @@ function parseType(
     while (true) {
       if (!first) output.append(", ");
       first = false;
-      const argument = try parseType(tokens, inout current, inout pendingGreater);
-      output.append(argument.name);
-      appendTypeNameReferences(inout references, argument.references);
+      // `Vector<f32, 4>`: only `Vector` takes a number here, so that
+      // `f(a < 4, b > (c))` stays two comparisons.
+      if (tokens[current].kind == TokenKind.number && start.text == "Vector" && name == start.text) {
+        const count = normalizeNumericLiteral(tokens[current].text);
+        if (!isPositiveInteger(count)) throw fail(tokens[current], "a Vector's length must be a positive integer");
+        output.append(count);
+        current = current + 1;
+      } else {
+        const argument = try parseType(tokens, inout current, inout pendingGreater);
+        output.append(argument.name);
+        appendTypeNameReferences(inout references, argument.references);
+      }
       if (pendingGreater > 0) break;
       if (!takeIf(tokens, inout current, TokenKind.comma)) break;
       if (tokens[current].kind == TokenKind.greater || tokens[current].kind == TokenKind.shiftRight) break;

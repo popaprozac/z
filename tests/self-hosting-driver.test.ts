@@ -5197,6 +5197,80 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(mathToF32Run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "0.10000000149011612 false 0.30000001192092896", "1.5 true -2 16777216", "inf -inf 0 true", "",
   ].join("\n"));
+  // A std/simd Vector is a plain value of 16 bytes: Stage 0 has none.
+  const vectorsFixture = resolve(projectRoot, "tests/fixtures/native-vectors");
+  const vectorsRun = spawnSync(driver, ["run", `${vectorsFixture}.zs`], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(vectorsRun.status, 0, vectorsRun.stderr);
+  assert.equal(vectorsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(`${vectorsFixture}.txt`, "utf8"));
+  // Integer arithmetic on it stops the program as it does on one number, and
+  // so do a load and a store that reach past the list.
+  const vectorStops = resolve(directory, "vector-stops.zs");
+  const vectorStopsProgram = resolve(directory, "vector-stops");
+  writeFileSync(vectorStops, `
+    import console from "std/console";
+    import process from "std/process";
+    import { Vector } from "std/simd";
+    function main(): i32 {
+      const given = process.args().length;
+      let ints = Array<i32>(1, 2, 2147483647, 4, 5);
+      let bytes = Array<u8>.withCapacity(16);
+      while (bytes.length < 16) { bytes.push(16); }
+      const i = Vector<i32, 4>.load(ints, 0);
+      const b = Vector<u8, 16>.load(bytes, 0);
+      const low = Vector<i32, 4>.fill(-2147483647) - Vector<i32, 4>.fill(1);
+      if (given == 2) { console.log(\`\${((i + i) == i).any()}\`); }
+      if (given == 3) { console.log(\`\${((low - i) == i).any()}\`); }
+      if (given == 4) { console.log(\`\${((i * i) == i).any()}\`); }
+      if (given == 5) { console.log(\`\${((i / Vector<i32, 4>.zero) == i).any()}\`); }
+      if (given == 6) { console.log(\`\${((low / Vector<i32, 4>.fill(-1)) == i).any()}\`); }
+      if (given == 7) { console.log(\`\${i.sum()}\`); }
+      if (given == 8) { console.log(\`\${((b * b) == b).any()}\`); }
+      if (given == 9) { console.log(\`\${b.sum()}\`); }
+      if (given == 10) { console.log(\`\${Vector<i32, 4>.load(ints, 2).sum()}\`); }
+      if (given == 11) { i.store(inout ints, 2); console.log("stored"); }
+      return 0;
+    }
+  `);
+  const vectorStopsBuild = spawnSync(driver, ["build", vectorStops, vectorStopsProgram], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(vectorStopsBuild.status, 0, vectorStopsBuild.stderr);
+  for (let given = 1; given <= 11; given += 1) {
+    const stops = spawnSync(vectorStopsProgram, Array<string>(given).fill("x"), {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(stops.stdout, "", `${given}`);
+    assert.equal(stops.status, given === 1 ? 0 : null, `${given}`);
+  }
+  const vectorRefusal = resolve(directory, "vector-refusal.zs");
+  for (const [statement, message] of [
+    ["const x: Vector<f32, 3> = Vector<f32, 3>.zero;", "there is no Vector<f32, 3>: a vector holds 16 bytes"],
+    ["const x = v[0];", "a vector has no index; store it into a list to read its items"],
+    ["const x = Vector<f32, 4>(1.0, 2.0, 3.0, 4.0);",
+      "a vector is made with Vector<f32, 4>.load(values, start), Vector<f32, 4>.fill(value), or Vector<f32, 4>.zero"],
+    ["const x = v * 2.0;", "Vector<f32, 4>.fill(value) has the same value in every place"],
+    ["const x = v + w;", "operator + needs two vectors of the same type, found Vector<f32, 4> and Vector<f64, 2>"],
+    ["const x = v.wrappingAdd(v);", "wrappingAdd"],
+    ["const x = (w > w).select(v, v);", "select expects a vector as long as Vector<boolean, 2>, found Vector<f32, 4>"],
+    ["if (v == v) { return 1; }", "comparing vectors answers for each place; any() and all() give one answer"],
+  ]) {
+    writeFileSync(vectorRefusal, [
+      'import { Vector } from "std/simd";',
+      "function main(): i32 {",
+      "const v = Vector<f32, 4>.zero;",
+      "const w = Vector<f64, 2>.zero;",
+      statement,
+      "return 0;",
+      "}",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", vectorRefusal], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, `${statement}\n${refused.stderr}`);
+    assert.ok(refused.stderr.includes("vector-refusal.zs:5:"), `${statement}\n${refused.stderr}`);
+    assert.ok(refused.stderr.includes(message!), `${statement}\n${refused.stderr}`);
+  }
   // An alias of a built-in type has that type's members (some were refused or
   // crashed the compiler before), as in Stage 0.
   const builtinMembersRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-builtin-members.zs")], {
@@ -5205,6 +5279,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(builtinMembersRun.status, 0, builtinMembersRun.stderr);
   assert.equal(builtinMembersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "3 97 false\n4\ntrue 2 bc\n1\ncancelled\n");
+  // So does a view of an aliased number, and one found in a Map: both were
+  // refused where a number goes. Stage 0 refuses the closure that keeps one.
+  const aliasedNumbersRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-aliased-numbers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(aliasedNumbersRun.status, 0, aliasedNumbersRun.stderr);
+  assert.equal(aliasedNumbersRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    "16 -4 true 4\n6 false\n72 true\n");
   // String.startsWith and endsWith compare bytes and hold a String a call or
   // a template made for the statement: Stage 0 is frozen without them.
   const stringAffixRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-string-affixes.zs")], {
@@ -18177,6 +18259,12 @@ test("completes names, members, imports, and contracts through z lsp", async () 
     // Nothing stands before the brace, and a string is no type's name.
     assert.ok(Array.isArray(await labels("{|")));
     assert.deepEqual(await labels('const size = "é".byteL.|;\n'), []);
+
+    // A vector's type makes one; a vector has its methods, a comparison its own.
+    const vectors = (body: string) => labels(inMain(`const v = Vector<f32, 4>.zero; ${body}`, 'import { Vector } from "std/simd";\nimport { Counter, Point } from "./shapes.zs";'));
+    assert.deepEqual(await vectors("const w = Vector<f32, 4>.|;"), ["zero", "load", "fill"]);
+    assert.deepEqual((await vectors("v.|;")).sort(), ["store", "sum"]);
+    assert.deepEqual((await vectors("const m = v == v; m.|;")).sort(), ["all", "any", "select"]);
 
     // Names: what is in scope before the cursor, then imports and keywords.
     const names = await labels(inMain("const after = |; const later = 1;"));

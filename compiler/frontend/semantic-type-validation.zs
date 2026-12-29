@@ -52,6 +52,7 @@ import {
   genericTypeShape,
   isIntrinsicTypeName,
   isTypeSymbolKind,
+  isVectorTypeName,
   nativeFunctionSignature,
   nativeObjCObjectTypeName,
   nullableTargetType,
@@ -319,6 +320,35 @@ function requireTypeArity(
     message,
     line,
     column
+  );
+}
+
+// The parser takes a number as a type argument of any type called `Vector`.
+// Only std/simd's has one, for the four shapes that fill 16 bytes.
+function requireVectorShape(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String,
+  in shape: NativeGenericTypeShape,
+  line: usize,
+  column: usize
+): void throws ModuleResolveError {
+  const declared = match (typeSymbolLocation(modules, moduleIndex, shape.base)) {
+    some(_) => true;
+    none => false;
+  };
+  for (const argument of shape.arguments) {
+    if (declared && argument.byteAt(0) >= 48 && argument.byteAt(0) <= 57) throw validationError(
+      ModuleResolveErrorKind.typeMismatch, module.path,
+      `${argument} is not a type; only the Vector of "std/simd" takes a number here`, line, column
+    );
+  }
+  if (declared || isVectorTypeName(name)) return;
+  throw validationError(
+    ModuleResolveErrorKind.typeMismatch, module.path,
+    `there is no ${name}: a vector holds 16 bytes, as Vector<f32, 4>, Vector<f64, 2>, Vector<i32, 4>, or Vector<u8, 16>`,
+    line, column
   );
 }
 
@@ -621,6 +651,7 @@ function validateTypeNameShape(
     some(generic) => {
       const genericBase = generic.base.copyBytes(0, generic.base.byteLength);
       const genericArgumentCount = generic.arguments.length;
+      if (genericBase == "Vector") try requireVectorShape(module, modules, moduleIndex, name, generic, line, column);
       if (transparentTypeName(modules, moduleIndex, genericBase) == nativeObjCObjectTypeName) {
         try requireTypeArity(module, genericBase, NativeTypeArity({ minimum: 0, maximum: 0 }), genericArgumentCount, line, column);
       }
@@ -748,6 +779,14 @@ function validateTypeNameShape(
       }
     }
     none => {}
+  }
+  if (name == "Vector") {
+    let parameter = false;
+    for (const binding of typeBindings) {
+      if (binding.name == name) parameter = true;
+    }
+    const bare = NativeGenericTypeShape({ base: copy name, arguments: Array<String>() });
+    if (!parameter) try requireVectorShape(module, modules, moduleIndex, name, bare, line, column);
   }
   // A resolved source declaration (for example a user's Receiver class) owns
   // its arity. Only unresolved intrinsic names use the standard fallback.
