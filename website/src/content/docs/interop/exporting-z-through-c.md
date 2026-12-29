@@ -2,7 +2,7 @@
 title: Exporting Z through C
 description: Publish checked Z functions and value types through a generated stable C ABI for embedding and foreign consumers.
 sidebar:
-  order: 9
+  order: 10
 ---
 
 Interop works in both directions. `@abi(c)` on an exported function keeps it

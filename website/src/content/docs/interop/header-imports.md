@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-The first interop tier is deliberately small: import the header and use its
+The first step is deliberately small: import the header and use its
 declarations as Z values and types.
 
 ```z
@@ -35,10 +35,13 @@ Selective imports expose only chosen symbols and support aliases:
 
 ```z
 import {
-  sqlite3_open,
-  sqlite3_close as closeDatabase
+  sqlite3_libversion_number as sqliteVersion,
+  SQLITE_ROW
 } from "sqlite3.h";
 ```
+
+A function that hands out a resource, such as `sqlite3_open`, first needs a
+[`.zd` file](/interop/z-declaration-contracts/) that says how to free it.
 
 Both forms refer to the same header-derived declarations. The import shape does
 not introduce a wrapper function, runtime namespace object, or dispatch table.
@@ -165,8 +168,7 @@ const point = native.zcpp.Point({ x: 20, y: 22 });
 const total = point.sum();
 ```
 
-The current tier covers useful value, method, namespace, RAII, and move-only
-shapes. Templates, exception translation, arbitrary references, and complete
+Useful value, method, namespace, RAII, and move-only shapes work. Templates, exception translation, arbitrary references, and complete
 standard-library-scale import remain active expansion areas.
 
 ## Know when a header is not enough

@@ -122,9 +122,7 @@ A plain `break` is invalid inside a value-producing loop because it would leave
 the expression without a value. Use `select` to finish that loop with a value;
 `return` and `throw` can still leave the enclosing function.
 
-The first executable value-producing loop tier is synchronous. Check the
-[implementation status](/reference/status/) before composing it with advanced
-async control flow.
+A loop that gives a value can't contain an `await` yet.
 
 ## Pattern matching
 
@@ -137,7 +135,10 @@ payload binding, wildcard arms, and borrowed matches.
 
 ## Runtime nominal checks
 
-Imported Objective-C identity supports a bounded `instanceof` check:
+`instanceof` asks a value what it is. It works where one type can stand for
+several: Objective-C objects, [trait values](/language-tour/generics-and-traits/),
+[COM objects](/interop/windows-and-com/), and C handles whose `.zd` says how to
+ask.
 
 ```z
 const body = message.body;
@@ -147,8 +148,8 @@ if (body instanceof Foundation.NSString) {
 }
 ```
 
-The true branch narrows the binding. This is currently an Objective-C interop
-operation, not general runtime reflection over arbitrary Z types.
+The true branch narrows the binding. This is not general reflection: an ordinary
+struct or class already has one known type.
 
 A negated early-return guard carries that proof forward as well:
 

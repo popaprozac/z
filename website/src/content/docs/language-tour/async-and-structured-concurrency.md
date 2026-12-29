@@ -263,37 +263,12 @@ named storage inside an `async scope`. `async scope` owns its children and may
 lower statically when every child is lexical.
 :::
 
-:::caution[Pre-alpha composition]
-The accepted model is broader than every fixed-point native lowering tier.
-General suspension counts, nested control-flow combinations, and some
-ownership-bearing frame shapes are still expanding. Stage 0 executes owned
-value-struct destructuring at the function root or directly inside an explicit
-`async scope`, including awaited producers and cancellation cleanup. Owned
-branch/loop locals still need that explicit lexical scope; borrowed-view and
-array patterns in async frames are not yet executable. The fixed-point native
-compiler now executes root Z-owned patterns across `scheduler.yield()`, including
-yields in nested `if`/`while` statements. This tier supports owned Z-value
-parameters in `void`/`i32` functions, including supported typed errors, without explicit declaration
-affinity. Inputs enter the cold frame before its body runs, including cleanup
-if it is dropped or cancelled before entry. Mutex-backed state and Objective-C
-references can also live in these frames, with explicit strong-slot cleanup.
-Scoped `withLock` callbacks release their lock before the next yield. Direct
-named child calls with owned value arguments can be awaited, including repeatedly
-in loops; root locals can own their results. `try` propagates the child's error
-and `attempt` keeps its `Result`. Cancellation joins the active child before
-releasing parent storage. Synchronous `match` statements can handle an `attempt`
-inside the yielding loop, or inspect a root Result returned by an awaited child.
-Borrowing, wildcard cleanup, early returns, and loop exits preserve ownership;
-the arm's payload is released before the next suspension. A native function
-that awaits calls, tasks, timers, or scopes runs in the general frame, which
-also binds object patterns whose source suspends.
-Borrowed parameters, method awaits, hops to `@thread(main)` callees, nested
-awaited expressions, other foreign storage, and nested source-local declarations
-remain separate composition work. These are implementation boundaries, not
-new ownership rules. A successful `check` alone is not proof that an advanced
-frame shape can be emitted and run. Check the
-[implementation status](/reference/status/) when an advanced async composition
-produces `Z0700`.
+:::caution[Not every combination runs yet]
+Most combinations of `await` with loops, branches, `match`, and owned locals
+work. A few don't yet: for example, a function that waits can't hold a
+[COM object](/interop/windows-and-com/), and an `await` inside some nested
+expressions is refused. The compiler says so with `Z0700` or `Z1000` and points
+at the place. Naming the value first, in a `const` of its own, usually helps.
 :::
 
 Runnable examples:

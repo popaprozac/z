@@ -2,7 +2,7 @@
 title: C++ interop
 description: Import namespaces, value types, methods, RAII resources, and move-only identities from C++ headers without a handwritten wrapper layer.
 sidebar:
-  order: 7
+  order: 8
 ---
 
 Import a C++ header through the same source syntax as C:

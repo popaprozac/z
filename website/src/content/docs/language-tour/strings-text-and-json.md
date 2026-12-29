@@ -50,6 +50,50 @@ if (source.isEmpty) console.log("empty source");
   owned `String`.
 - Byte-range endpoints must also be valid UTF-8 boundaries.
 
+## Search and split
+
+```z
+const line = "name=ada";
+const at = line.byteIndexOf("=");             // Option<usize>
+const known = line.contains("ada");           // boolean
+const parts = "red, green, blue".split(", "); // Array<String>
+```
+
+| Method | Result |
+| --- | --- |
+| `contains(text)` | Whether the text occurs |
+| `startsWith(text)`, `endsWith(text)` | Whether the string begins or ends with it |
+| `byteIndexOf(text)`, `lastByteIndexOf(text)` | The byte offset of the first or last match, or `none` |
+| `split(separator)` | The parts between the separators, each an owned `String` |
+
+An offset always falls between two characters, so you can pass it to
+`copyBytes`.
+
+## Look at a part without copying
+
+`viewBytes(start, end)` takes the same range as `copyBytes` and copies nothing.
+It gives a `view String` tied to the text it looks into:
+
+```z
+const name = line.viewBytes(5, 8);
+if (name == "ada") console.log(name);
+const kept = copy name; // an independent String
+```
+
+While the view is in use, `line` can't be changed, moved, or freed. Copy a part
+that you want to keep in a field or a list.
+
+A function can return a part of a text that its caller lends:
+
+```z
+function scheme(in url: String): view String {
+  if (!url.contains(":")) return "";
+  return url.viewBytes(0, url.byteIndexOf(":") ?? 0);
+}
+```
+
+## Length and equality
+
 `String.length` is reserved for a future Unicode grapheme-counting API. Z does
 not label UTF-8 byte count or JavaScript UTF-16 code units as character length.
 
@@ -189,10 +233,9 @@ The derived encoder and decoder support public, non-optional `String`,
 `boolean`, signed or unsigned integer, `f64`, nested value structs, and arrays of
 strings or those structs. Readonly arrays and recursive trees through arrays
 are supported too, as are `Option<T>` fields wrapping those supported types.
-Stage 0 and the fixed-point compiler emit direct streaming codecs without an
-intermediate dynamic tree. Optional property syntax (`?`), arrays of Options,
-`f32`, other collections, classes, custom constructors, and custom
-field-name policies remain later tiers. Nested `Option<Option<T>>` is rejected:
+The codecs read and write directly, without a dynamic tree in between. Optional
+property syntax (`?`), arrays of Options, `f32`, other collections, classes,
+custom constructors, and custom field names aren't supported yet. Nested `Option<Option<T>>` is rejected:
 JSON `null` cannot distinguish `none` from `some(none)`.
 Dynamic `json.parse` and `json.stringify` cover broader JSON shapes today.
 
@@ -211,7 +254,8 @@ for lossless forwarding of arbitrary JSON number spellings.
 :::
 
 :::note[Cost model]
-`String` owns UTF-8 storage. `copyBytes` allocates an independent string;
+`String` owns UTF-8 storage. `copyBytes` allocates an independent string, and
+`split` one for each part; `viewBytes` and the searches allocate nothing.
 `TextBuffer` amortizes repeated construction. Dynamic JSON builds an owned tree.
 Typed decoding can write fields directly without constructing an intermediate
 dynamic JSON number or object graph for supported shapes.

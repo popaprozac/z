@@ -3,24 +3,37 @@ title: Getting started
 description: Build the Z compiler and run your first native Z program.
 ---
 
-Z is currently developed from its source repository. There is not yet a
-versioned compiler distribution or package manager.
+Z is built from its source repository. There is no versioned release or package
+manager yet.
 
 ## Requirements
 
-- [Bun](https://bun.sh/) 1.3.14, or the version named by the repository
-- Clang available on `PATH`
-- On macOS, Xcode Command Line Tools for Objective-C, AppKit, and Swift probes
+- [Bun](https://bun.sh/) 1.3.14 or newer, which builds the compiler and runs its
+  tests
+- Clang on `PATH`. On macOS, the Xcode Command Line Tools have it, with Apple's
+  frameworks. On Windows, use
+  [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), as the project's own
+  tests do.
 
-Clone the repository, then confirm the toolchain:
+## Build `z`
 
 ```sh
 git clone https://github.com/popaprozac/z.git
 cd z
-bun --version
-clang --version
-bun run test
+bun run bootstrap
 ```
+
+This takes a few minutes. The first compiler, written in TypeScript, compiles
+the Z compiler, which then compiles itself. The result is
+`.z-cache/bootstrap/z`, with the standard library beside it. Add that directory
+to your `PATH`, or link `z` from one that is already there:
+
+```sh
+ln -s "$PWD/.z-cache/bootstrap/z" ~/.local/bin/z
+z version
+```
+
+After you pull new changes, run `bun run bootstrap` again.
 
 ## Your first program
 
@@ -36,10 +49,10 @@ function main(): i32 {
 }
 ```
 
-Run it through the Stage-0 CLI:
+Run it:
 
 ```sh
-bun run z run hello.zs
+z run hello.zs
 ```
 
 `main` is required for an executable entry point and returns the native process
@@ -52,16 +65,16 @@ not claim `.z`, which Unix tooling commonly recognizes as a compressed archive.
 
 | Command | Purpose |
 | --- | --- |
-| `bun run z check file.zs` | Parse, type-check, and validate ownership |
-| `bun run z emit file.zs` | Print the generated C-family translation unit |
-| `bun run z metadata path` | Print versioned checked metadata for tools and generators |
-| `bun run z run file.zs` | Compile and execute a native binary |
-| `bun run z run file.zs --release` | Build and run with optimization |
-| `bun run z test path` | Run reachable inline Z tests |
-| `bun run bootstrap` | Build the local native `z` compiler |
+| `z check file.zs` | Check types, ownership, and everything else, without building |
+| `z run file.zs` | Compile and run a program |
+| `z run file.zs --release` | The same, optimized |
+| `z test path` | Run the tests a file or project reaches |
+| `z build path` | Build a project's program or library |
+| `z emit file.zs` | Print the generated C |
+| `z metadata path` | Print checked facts about public names, for tools and generators |
 
-Once the bootstrapped `z` binary is on `PATH`, project commands become simply
-`z check .`, `z run .`, and `z build .`.
+A path is a `.zs` file, or a directory with a `z.json`. `z build` takes a
+project only.
 
 Framework tools may add generated Z modules for one invocation without editing
 `z.json` or authored source. They pass a versioned build product explicitly:
@@ -71,9 +84,9 @@ z build . --generated .zapp/generated/services.zbuild.json
 ```
 
 The overlay uses exact module specifiers, cannot shadow project or standard
-imports, and generated source is checked as ordinary Z. Stage 0 and the
-fixed-point native driver also execute source-hashed, exact-target checked call
-adaptation. A generated adapter can import an exported type declared beside
+imports, and generated source is checked as ordinary Z. An overlay may also
+adapt one exact call, which it names by the hash of its source. A generated
+adapter can import an exported type declared beside
 `main`: its compiler-created function link does not invent a source import
 cycle. Ordinary imports in either authored or generated files still reject
 cycles, and generated code keeps the normal type and visibility checks.
@@ -88,12 +101,17 @@ details.
 
 ## Editor support
 
-The repository includes a VS Code/Cursor extension with syntax highlighting,
-hover, completion, diagnostics, and a schema for `z.json`. Z is pre-alpha, so
-the extension is installed from the repository rather than a public marketplace.
-Semantic errors remain localized: syntax-derived highlighting and local hover
-survive elsewhere in the file, while unchanged documents retain their most
-recent rich semantic information if an imported dependency temporarily breaks.
+The repository includes an extension for VS Code and Cursor. It isn't in a
+marketplace, so install it from the repository:
 
-For current bootstrap details, testing tiers, and editor installation, use the
+```sh
+./scripts/install-editor-extension.sh
+```
+
+It starts `z lsp`, the compiler's own language server, from the `z` on your
+`PATH`. That gives errors as you type, hover, completion, definitions (into C
+headers too), and colors that follow what the check found. `z.json` files get
+completion and validation as well.
+
+For the compiler's tests and internals, use the
 [repository documentation](https://github.com/popaprozac/z/tree/main/docs).

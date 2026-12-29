@@ -88,7 +88,10 @@ pointer type.
 | `move value: _` | Native call consumes the Z owner |
 | `deinit release;` | Name deterministic cleanup for returned or output storage |
 | `owned;` | Returned C value resource is a new unique owner |
-| `borrowed;` | Returned native resource is a non-escaping view |
+| `borrowed;` | Returned native resource is a non-escaping view; for a shared handle, Z takes a reference of its own |
+| `share retain;` | Copies of this handle share one object through its reference count |
+| `project input: Slice<u8> { … }` | A pointer and its length become one slice |
+| `size field;`, `zero;` | Z fills in the struct's own size; a literal may leave fields out |
 | `success VALUE;` | Map one native status to successful typed completion |
 | `fixed CONSTANT;` | Hide a policy argument and always pass the header constant |
 | `borrowed from owner;` | Tie a returned view to one borrowed input owner |
@@ -102,7 +105,7 @@ the behavioral fact rather than guess ownership.
 
 ## Selector callback contracts
 
-The declaration checker accepts this shape in both compilers:
+This contract describes a method that calls a selector back:
 
 ```z
 declare module "AppKit/AppKit.h" {
@@ -124,7 +127,7 @@ or `void` returns. `target target;` reads as the fact followed by the native
 parameter's name.
 
 Callers use `objc.selector(Type.method)` inline in the selector argument.
-Both compilers check method visibility, concrete signature and capabilities,
+The compiler checks method visibility, concrete signature and capabilities,
 the non-null native subclass target, and main-executor context. Known
 constructing/dying receiver aliases are rejected; a direct Ready check also
 protects registrations reached indirectly through helper functions.
@@ -160,6 +163,76 @@ tier. It cannot be stored in a field or collection, captured, returned, or
 passed to a consuming operation. Future named lifetime contracts may safely
 relax that boundary; the compiler does not accept an unproven dangling shape
 today.
+
+## Reference-counted handles
+
+Many C objects count their references. Name the functions that do it, and the
+handle becomes an ordinary Z value that you can copy and store:
+
+```z
+declare module "vendor.h" {
+  export type Widget {
+    share widget_ref;     // takes another reference
+    deinit widget_unref;  // gives one back
+  }
+
+  export function button_new(): _ {
+    owned;
+  }
+
+  export function button_parent(in button: _): _ | null {
+    borrowed;
+  }
+}
+```
+
+Each copy takes a reference, and each owner gives its own back. Every result
+says whether the caller owns it (`owned;`) or only gets to look at it
+(`borrowed;`), in which case Z takes a reference. A library such as GTK also
+returns new objects that no one owns yet: mark those `unclaimed;` and name the
+function that takes them with `claim`.
+
+When one kind of handle is also another, say so, and say how to ask:
+
+```z
+export type Button extends Widget {
+  when widget_kind(this) == KIND_BUTTON;
+}
+```
+
+A `Button` now goes wherever a `Widget` is expected. The other way,
+`if (widget instanceof vendor.Button)` asks the object itself.
+
+## A pointer and its length
+
+C passes bytes as two arguments. A contract makes them one slice:
+
+```z
+export function vendor_hash(in data: _, length: _): _ {
+  project input: Slice<u8> {
+    data data;
+    length length;
+  }
+}
+```
+
+The call is `vendor.vendor_hash(bytes)`, and nothing is copied. For a buffer that
+C writes into, use `inout data: _` and `project inout`.
+
+## Structs with a size field
+
+Some libraries want a struct's own size in one of its fields, and zero in every
+field you don't use:
+
+```z
+export type Options {
+  size size;
+  zero;
+}
+```
+
+Z then writes the size itself, and a literal names only what it needs:
+`vendor.Options({ width: 4, height: 5 })`.
 
 ## Hide native policy parameters
 

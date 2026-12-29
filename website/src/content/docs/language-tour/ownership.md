@@ -86,8 +86,8 @@ open(out session); // Releases this binding's old reference before filling it.
 The caller owns the final reference. Other aliases keep their normal ARC
 lifetime. A callee that assigns an output more than once releases each displaced
 reference. A previously moved binding can also be initialized again with `out`.
-These rules apply to synchronous class output; throwing Z functions with `out`,
-`out` closure parameters, and ownership-bearing async output remain deferred.
+These rules apply to synchronous functions and closures, including ones that
+throw. An async function can't have an `out` parameter that owns something yet.
 
 ## Views
 

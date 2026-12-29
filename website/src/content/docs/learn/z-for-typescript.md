@@ -36,7 +36,7 @@ struct Counter {
 }
 
 function increment(inout counter: Counter): void {
-  counter.count += 1;
+  counter.count = counter.count + 1; // Z has no += or ++
 }
 
 let counter = Counter({ count: 0 });

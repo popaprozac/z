@@ -125,7 +125,7 @@ if (body instanceof Foundation.NSString) {
 narrowed `NSString` to an explicit Z `String` makes an owned UTF-8 copy with its
 exact byte length.
 
-Early-return guards work too, in both compiler paths:
+Early-return guards work too:
 
 ```z
 if (!(body instanceof Foundation.NSString)) return;
@@ -199,6 +199,32 @@ for the native copy; you may keep using the source. `move text` still consumes
 templates, and explicit `copy` temporaries. A String-valued conditional transfers
 its selected result under ordinary Z ownership rules. The bridge does not share
 backing storage or require you to write `copy` merely to preserve a named source.
+
+## Methods that report an `NSError`
+
+A Cocoa method that takes a last `NSError **` parameter is a method that throws.
+The error parameter is gone, and so is the null check on the result:
+
+```z
+import Foundation from "Foundation/Foundation.h";
+
+// + (nullable instancetype)stringWithContentsOfFile:encoding:error:
+function load(in path: Foundation.NSString): Foundation.NSString throws Foundation.NSError {
+  return try Foundation.NSString.stringWithContentsOfFile(path, encoding: 4);
+}
+```
+
+Handle the failure where you want to, with its own properties:
+
+```z
+const missing: Foundation.NSString = "/nowhere/at-all.txt";
+match (attempt load(missing)) {
+  success(text) => console.log(`${text}`);
+  failure(error) => console.log(`${error.code} ${error.localizedDescription}`);
+}
+```
+
+A Z class can't override or implement such a method yet.
 
 ## Main-thread requirements enter the type system
 
@@ -411,7 +437,7 @@ For an application-shaped example, the
 implements an AppKit zoom/restore controller in Z, with private geometry state,
 checked display-link registration, retargeting, and explicit close-time
 invalidation. It uses AppKit's full application event loop and removes its close
-observer after the loop returns. Bounded tests in both compilers cover native
+observer after the loop returns. Its tests cover native
 geometry/cleanup and real WebView readiness, intermediate viewport layout, and
 shutdown. Visual presentation quality and framework integration remain separate
 from those tests.
@@ -484,38 +510,30 @@ break any target/link cycle. Registration itself does not schedule a hop.
 
 Broader owned resource fields, escaping field views/captures, `Weak`, fallible
 constructors, object-returning or async overrides, and general suspension
-composition remain future work. Ordinary Z-to-Z inheritance is not supported. Both the TypeScript
-Stage 0 compiler and the native compiler execute this tier. The native frontend parses these declarations
-and checks imported declaration contracts, including restricted bases, inherited
+composition remain future work. Ordinary Z-to-Z inheritance is not supported. The compiler
+checks imported declaration contracts, including restricted bases, inherited
 override signatures, and designated/nonnullable initializer selection. Structural
 checks also reject repeated initialization, receiver use in initializer
 arguments, captured or extracted `super`, and constructor returns hidden in
-expression blocks. A nested closure may still return to its own caller. The
-first native body-typing tier checks names, argument/result types, inherited
-properties, nominal base conversions, and receiver alias exclusivity using the
-ordinary checker. The class must be marked `@thread(main)`, which needs no import.
+expression blocks. A nested closure may still return to its own caller. The class must be marked `@thread(main)`, which needs no import.
 Native Objective-C references retain shared identity on ordinary assignment;
 explicit `move` does not apply to these references. Direct `this` capture is
-still outside the initial closure tier. A named alias can be retained in a typed
+not possible yet. A named alias can be retained in a typed
 owned closure, with the appropriate executor contract. Runtime tests verify that
 such a callback keeps the native receiver alive until the callback is destroyed.
 Native subclass checks also use the existing `z.json` deployment target to reject
 unavailable APIs and APIs introduced after, or obsoleted by, that minimum version.
 This includes superclass declarations, overrides, calls, and properties. Other
-platforms' restrictions are ignored. Without a configured minimum, version checks
-remain deferred just as in Stage 0; platform-only unavailability still applies.
-The native checker also rejects borrowed captures becoming owned function
+platforms' restrictions are ignored. Without a configured minimum, only
+platform-wide unavailability is checked. The checker also rejects borrowed captures becoming owned function
 values, including through generic arguments, containers, returns, and nested
-owned captures. Both frontends also check a known synchronous Z helper's body
+owned captures. It also checks a known synchronous Z helper's body
 before passing it a stack-backed callback. Direct invocation and proven named
 forwarding remain supported; returning, storing, or capturing the callback
 requires an owned environment at the call site. This does not forbid retaining
 received Objective-C blocks whose adapters supply ARC-backed retain/release hooks.
 Native deprecation warnings remain pending.
-Dedicated native lowering emits real method entries and constructor wrappers,
-not a Z ARC record. The same 200-iteration dispatch and lifetime fixture passes
-both compilers at `-O0` and `-O2` under strict Clang checks and UBSan, including
-construction/teardown callbacks and constructor-local ARC cleanup. Owned native captures keep
+The class is a real Objective-C class, not a Z object behind a wrapper. Owned native captures keep
 their receiver alive until the closure's final release. Internal generated class
 and constructor names, plus lifecycle and owned-field storage, cannot be referenced from raw source. This is a bounded
 storage checkpoint, not support for arbitrary resource graphs or general async bodies.
@@ -596,10 +614,8 @@ function decide(
 }
 ```
 
-`in` expresses the callback-time borrow. Stage 0 can copy the function value
-into owned Z storage, where its ARC bridge retains the native block safely.
-The fixed-point backend currently executes synchronous invocation and rejects
-explicit callable copy, preserving the non-escaping boundary.
+`in` expresses the callback-time borrow: call the block before the method
+returns. Copying it to keep it for later isn't possible yet.
 
 Imported completion-handler parameters accept captured Z closures directly:
 
@@ -614,8 +630,7 @@ webView.evaluateJavaScript(
 
 The compiler uses the exact imported block ABI, keeps the closure environment
 alive under ARC, and preserves nullable Objective-C values for ordinary Z
-narrowing. Both incoming and outgoing block adapters run through Stage 0 and
-the fixed-point native compiler.
+narrowing.
 
 Z byte storage can become independently owned Foundation data explicitly:
 
@@ -761,4 +776,4 @@ Runnable examples:
 [target/action](https://github.com/popaprozac/z/blob/main/examples/interop/objc/target-action.zs),
 and [protocol conformance](https://github.com/popaprozac/z/blob/main/examples/interop/objc/protocol-conformance.zs).
 
-Next: [C++ interop](/interop/cpp/).
+Next: [Windows and COM](/interop/windows-and-com/).

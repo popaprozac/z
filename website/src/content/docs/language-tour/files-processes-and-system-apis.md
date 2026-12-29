@@ -62,6 +62,23 @@ Useful queries include:
 | `fs.realPath(path)` | Owned canonical absolute UTF-8 path or typed failure |
 | `fs.createDirectories(path)` | Creates every missing parent |
 
+## List and delete
+
+```z
+function clean(in directory: String): void throws String {
+  const names = try fs.list(directory); // names, sorted, without "." and ".."
+  console.log(`${names.length} entries`);
+
+  const existed = try fs.delete(`${directory}/old.txt`); // false if nothing was there
+  try fs.deleteTree(directory); // the directory and everything in it
+}
+```
+
+Deleting is permanent: nothing goes to a trash folder. `fs.delete` refuses a
+directory that still has contents. `fs.deleteTree` never follows a link. It also
+refuses an empty path, a path that ends in `.` or `..`, and the root of a drive,
+before it removes anything.
+
 ## Locks are deterministic resources
 
 An interprocess file lock is a move-only owner:
@@ -121,6 +138,45 @@ From the CLI, separate compiler and program arguments with `--`:
 z run . -- input.zs --verbose
 ```
 
+## Environment variables
+
+`process.environment(name)` gives an `Option<String>`: `none` when the variable
+isn't set, and an empty string when it is set to nothing.
+
+```z
+function address(): String throws String {
+  return (try process.environment("APP_DEV_URL")) ?? "app://index.html";
+}
+```
+
+It throws when the value isn't valid UTF-8. Z can read variables but not change
+them.
+
+## Standard input and output as bytes
+
+`std/io` is for programs that speak a byte protocol over pipes:
+
+```z
+import io from "std/io";
+
+function echo(): void throws String {
+  let chunk = Array<u8>();
+  chunk.appendRepeated(0, 4096);
+
+  while (true) {
+    const count = try io.stdin.read(inout chunk); // 0 at the end of input
+    if (count == 0) return;
+    let bytes = Array<u8>();
+    bytes.append(chunk.slice(0, count));
+    try io.stdout.write(bytes);
+    try io.stdout.flush();
+  }
+}
+```
+
+A read returns as soon as some input is there, and never grows the array: its
+length is the most that one read takes. Use `console.log` for ordinary text.
+
 ## Blocking sleep and async delay differ
 
 ```z
@@ -133,10 +189,10 @@ thread is intentional, such as a dedicated native worker. `delay` requires an
 async context and lets the executor run other work while the task waits.
 
 :::note[Portability]
-The public APIs are intended to keep portable semantics while their thin
-native substrate differs by target. macOS has received the deepest current
-pressure. Windows and Linux implementations and continuous coverage remain an
-active hardening area rather than an implied guarantee from the C backend.
+These modules work the same way on macOS, Linux, and Windows. Automated tests
+cover files, arguments, and variables on all three. Paths, arguments, and variables are UTF-8 in Z
+everywhere; on Windows they reach the system as UTF-16, so a name such as
+`größe` or `日本` works there too.
 :::
 
 :::note[Cost model]

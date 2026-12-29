@@ -2,7 +2,7 @@
 title: Swift interop
 description: Consume Swift through generated Objective-C and C++ compatibility interfaces while preserving ownership and async facts.
 sidebar:
-  order: 8
+  order: 9
 ---
 
 Swift interop currently uses interfaces Swift itself knows how to generate. Z
@@ -44,6 +44,11 @@ Declare the Swift build in `z.json`:
 The Z compiler builds the Swift library and compatibility header, shares the
 generated include directory with compiler and editor analysis, then links the
 products into the native executable.
+
+:::note
+The native `z` doesn't build Swift targets yet. From the repository, use
+`bun run z run path/to/project` for a project with a `swift` section.
+:::
 
 ## Swift-generated C++ values
 
