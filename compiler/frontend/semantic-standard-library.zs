@@ -303,6 +303,19 @@ function processCall(in memberName: String): Option<NativeStandardCallShape> {
       ),
     }));
   }
+  if (memberName == "environment") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    return Option.some(NativeStandardCallShape({
+      name: "process.environment",
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "Option<String>",
+        "String"
+      ),
+    }));
+  }
   if (memberName == "run") {
     parameterModes.push("in");
     parameterTypes.push("String");

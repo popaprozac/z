@@ -7227,6 +7227,21 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(unicodeRun.status, 0, unicodeRun.stderr);
   assert.equal(unicodeRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(resolve(unicodePaths, "main.txt"), "utf8"));
+  // Environment variables, one of them in bytes that are no text.
+  const environment = resolve(directory, "native-environment.zs");
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-environment.zs"), environment);
+  const environmentText = readFileSync(resolve(projectRoot, "tests/fixtures/native-environment.txt"), "utf8");
+  for (const [setting, expected] of [
+    ["", environmentText],
+    ["export Z_TEST_INVALID=$(printf '\\377');", environmentText.replace("INVALID: not set", "INVALID: the environment variable is not valid UTF-8")],
+  ] as const) {
+    const run = spawnSync("/bin/sh", ["-c", `${setting} exec "$0" run "$1"`, driver, environment], {
+      env: { ...process.env, Z_TEST_TEXT: "café 日本 😀", Z_TEST_EMPTY: "" },
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), expected);
+  }
   const bufferProject = resolve(directory, "byte-buffers");
   mkdirSync(bufferProject);
   const bufferHeader = readFileSync(`${byteBuffers}.h`, "utf8");

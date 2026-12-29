@@ -22445,6 +22445,7 @@ function lowerExpressionNode(
           || target == "fs.realPath"
           || target == "process.args"
           || target == "process.executablePath"
+          || target == "process.environment"
           || target == "process.run"
           || target == "thread.drainMain"
           || target == "thread.mainWakeDescriptor"
