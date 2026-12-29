@@ -59,7 +59,7 @@ window.title = "Ready";
 configuration.userContentController = controller;
 ```
 
-The fixed-point compiler emits direct setter messages. Imported `readonly`
+An assignment is one direct setter message. Imported `readonly`
 properties remain compile-time errors, and a Z `String` assigned to an
 `NSString` property is converted with its explicit byte length.
 
@@ -152,5 +152,6 @@ Continue through the complete progression:
 2. [Z declaration contracts](/interop/z-declaration-contracts/)
 3. [Unsafe native calls](/interop/unsafe-native-calls/)
 4. [Raw native source](/interop/raw-native-source/)
-5. [Objective-C](/interop/objective-c/), [C++](/interop/cpp/), and [Swift](/interop/swift/)
+5. [Objective-C](/interop/objective-c/), [Windows and COM](/interop/windows-and-com/),
+   [C++](/interop/cpp/), and [Swift](/interop/swift/)
 6. [Exporting Z through C](/interop/exporting-z-through-c/)

@@ -64,9 +64,6 @@ z test path/to/project
 The runner discovers tests in the selected entry module's project-owned import
 graph. A test target does not require `function main()`.
 
-During repository bootstrap, use `bun run z test ...`. The fixed-point native
-compiler exposes the same command as `z test ...`.
-
 ## Describe a project with `z.json`
 
 An executable target needs a name and entry module:
@@ -154,10 +151,11 @@ z run . --release
 z build . --release
 ```
 
-The repository currently uses `bun run z` as the trusted Stage-0 seed. Running
-`bun run bootstrap` produces the local fixed-point native `z` binary with the
-same user-facing command surface. A versioned compiler distribution remains
-future release engineering.
+In a library, `z check` covers every file the library exports, not only what its
+entry file reaches.
+
+[Getting started](/getting-started/) shows how to build `z`. There are no
+versioned releases yet.
 
 :::note[Build transparency]
 `z emit` is a first-class debugging tool. Z lowers to readable C-family source,

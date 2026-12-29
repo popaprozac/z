@@ -60,9 +60,8 @@ const patient = RequestOptions({ timeoutMilliseconds: 5000 });
 default such as `Array<String>()` creates fresh storage for every constructed
 value—it is not shared module state.
 
-Defaults cannot refer to `this` or sibling fields in the first tier. Class-field
-defaults remain a future layer; class construction establishes every field
-explicitly.
+Defaults cannot refer to `this` or to other fields. Class fields have no
+defaults; class construction establishes every field explicitly.
 
 ## Optional fields
 

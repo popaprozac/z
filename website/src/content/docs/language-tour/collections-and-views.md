@@ -232,12 +232,26 @@ Map operations distinguish transfer from destruction:
 | --- | --- |
 | `set(key, value)` | Inserts or replaces; destroys the replaced value |
 | `get(key)` | Borrows or retains according to the stored value shape |
+| `update(key, start, change)` | Changes the stored value in place; adds `start` first when the key is new |
 | `remove(key)` | Transfers the stored value through `Option<V>` |
 | `delete(key)` | Destroys the stored key/value and returns `boolean` |
 | `clear()` | Destroys every entry |
 
 Use `remove` when the caller needs ownership of what was stored. Use `delete`
 when only removal matters.
+
+`update` changes an entry with one lookup instead of a `get` and a `set`:
+
+```z
+let counts = Map<String, i32>();
+for (const word of words) {
+  counts.update(word, 0, (inout n): void => { n = n + 1; });
+}
+```
+
+The closure is lent the value and runs once, before `update` returns, and
+`update` gives what the closure returns. The key is copied only when it is new.
+The closure can't use the map it is updating.
 
 ## Sets use the same vocabulary
 

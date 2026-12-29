@@ -111,7 +111,18 @@ return match (outcome) {
 result variants; they are not global function calls or general reserved words.
 
 The same `Result<T, E>` type can be written explicitly in a field, parameter, or
-return annotation. It does not require a throwing call to exist nearby.
+return annotation. You can also make one by hand, to keep an outcome for later
+or to skip a call:
+
+```z
+function parse(text: String): Result<i32, String> {
+  if (text.isEmpty) return Result.failure("empty");
+  return Result.success(4);
+}
+```
+
+A function that can fail should usually declare `throws` instead, so its callers
+can use `try`.
 
 ## Async errors remain explicit
 
@@ -134,13 +145,28 @@ Error values may own `String`, ARC identities, Z structs, or contracted native
 resources. Throwing transfers that owner into failure storage. Propagation,
 matching, discard, and cancellation destroy it exactly once.
 
-:::note[Cost model]
-Z typed errors lower through tagged result storage rather than native exception
-unwinding. A cleanup-free `Result` is an allocation-free tag and payload. The
-payload's own type still determines copying, retaining, or cleanup cost.
-:::
+## One name, several parameter lists
 
-Next: [Enums and matching](/language-tour/enums-and-matching/).
+Functions, methods, and constructors may share a name when each is marked
+`overload`:
+
+```z
+overload function describe(value: i32): String {
+  return `number ${value}`;
+}
+
+overload function describe(value: boolean): String {
+  return value ? "yes" : "no";
+}
+
+const first = describe(3);     // number 3
+const second = describe(true); // yes
+```
+
+The members must differ in how many parameters they take or in a parameter's
+type. A call runs the member that fits its arguments best. When two fit equally
+well, the call is an error that lists both, and the compiler never picks one by
+order.
 
 ## Place hot and cold code
 
@@ -161,3 +187,11 @@ An `inline` function is copied into every caller, so it cannot call itself;
 a `cold` function stays out of line and is optimized for size. Both are
 keywords only directly before `function`, and neither changes what the code
 does.
+
+:::note[Cost model]
+Z typed errors lower through tagged result storage rather than native exception
+unwinding. A cleanup-free `Result` is an allocation-free tag and payload. The
+payload's own type still determines copying, retaining, or cleanup cost.
+:::
+
+Next: [Enums and matching](/language-tour/enums-and-matching/).

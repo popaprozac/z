@@ -131,12 +131,11 @@ checked direct call over an opaque wrapper.
 
 ## Current maturity
 
-Z is pre-alpha. Its central ideas have executable evidence across ownership,
-C and Objective-C interop, selected C++ and Swift surfaces, async tasks, native
-threads, editor tooling, and a fixed-point native compiler. Composition,
-cross-platform coverage, standard-library breadth, packaging, compatibility,
-and production hardening remain active work.
+Z is pre-alpha. Its compiler is written in Z and builds itself, and real
+programs use ownership, C and Objective-C interop, COM on Windows, async tasks,
+threads, and the editor tooling. Packaging, compatibility between versions, and
+a broad standard library are still ahead.
 
 The [language guide](/language-tour/) describes accepted Z source semantics.
-The [implementation status](/reference/status/) describes what the current
-compiler tiers execute and test today. Keeping those separate is deliberate.
+The [implementation status](/reference/status/) lists what the compiler doesn't
+do yet.

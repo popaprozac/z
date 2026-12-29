@@ -2,7 +2,7 @@
 title: C++ interop
 description: Import namespaces, value types, methods, RAII resources, and move-only identities from C++ headers without a handwritten wrapper layer.
 sidebar:
-  order: 7
+  order: 8
 ---
 
 Import a C++ header through the same source syntax as C:
@@ -118,7 +118,7 @@ their C++ implementations cost.
 :::
 
 Runnable examples:
-[C++ basics](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-interop.zs),
+[references](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-references.zs),
 [selective namespaces](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-selective-interop.zs),
 and [move-only values](https://github.com/popaprozac/z/blob/main/examples/interop/cpp/cpp-move-only.zs).
 

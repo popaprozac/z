@@ -87,13 +87,13 @@ boundary; it does not allow arbitrary native property projections or change Z
 class aliasing rules.
 
 Owned Z structs containing Objective-C references also compose with `Option`
-and throwing results. Both compiler paths choose ARC-compatible payload
+and throwing results. The compiler chooses ARC-compatible payload
 storage: nested strong-reference payloads use separate slots rather than an
 illegal C union. This requires no heap box, though an enum with multiple such
 payload alternatives can be larger than a union.
 
-Stage 0 and the fixed-point native compiler preserve the body verbatim, map
-native diagnostics back to this `.zs` location, and include native headers
+The compiler keeps the body exactly as written, maps
+native diagnostics back to this `.zs` location, and includes native headers
 explicitly imported by the containing module. A header remains available even
 when the raw body is its only consumer.
 

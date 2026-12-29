@@ -167,8 +167,7 @@ The child transfers either the success value or the owned `PublishError` back
 to the parent frame. Failure skips the success continuation and propagates from
 `invoke`; cancellation remains a separate structural task outcome.
 
-The fixed-point tier also composes ordinary service work with explicit main
-publication:
+Ordinary service work combines with a publication on the main thread:
 
 ```z
 async function handle(
@@ -291,10 +290,8 @@ function snapshot(in state: Mutex<DocumentState>): String {
 }
 ```
 
-The caller owns the snapshot after the lock is released. Stage 0 and the native
-compiler also preserve owned Array, Option, Result, and ARC results, including
-typed failure cleanup. This does not permit a `view` of protected storage to
-escape.
+The caller owns the snapshot after the lock is released. The result can be any
+value the caller may own, but not a `view` of the protected storage.
 
 The inline callback runs exactly once, so an explicit `move` closure can transfer
 owned captures into protected storage:
@@ -473,10 +470,9 @@ See the
 :::
 
 :::caution[Platform coverage]
-Darwin main-executor integration has received the deepest application testing.
-Windows and Linux runtime adapters remain part of the portability work. The
-type-level isolation model is cross-platform; UI-loop integration is necessarily
-platform-specific.
+The runtime supports macOS, Linux, and Windows. All of its tests run on macOS,
+and a few of them on the other two. Joining a platform's UI loop is different on
+each: AppKit's has had the most use.
 :::
 
 Runnable examples:

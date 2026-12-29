@@ -87,8 +87,7 @@ total = 100;
 const observed = read(); // 100, not the value when read was created
 ```
 
-These synchronous block and scalar-reading expression forms execute
-through both compiler paths with stack environments and no heap allocation.
+These closures keep their environment on the stack, with no heap allocation.
 Expression closures may also mutate borrowed state by calling an
 `inout` helper. Borrowed String, Array, cleanup-bearing value structs, and ARC
 handles stay owned by their original scope. For example:
@@ -122,7 +121,7 @@ destroy the captured binding. Borrowed capture consumption and escape still reje
 Async borrowed environments and other remaining storage boundaries are tracked in
 [implementation status](/reference/status/).
 
-Both compilers inspect the receiving Z helper, not just the `in` spelling:
+The compiler inspects the function that receives the closure, not just the `in`:
 
 ```z
 function inspect(in operation: () => i32): i32 {
@@ -145,7 +144,7 @@ const saved = preserve(move (): i32 => count);
 ```
 
 The helper borrows the owned callable and returns a retained copy. Recursive,
-dynamic, raw, or deferred forwarding is not inferred nonescaping in this tier.
+dynamic, raw, or deferred forwarding counts as keeping it.
 This is proof about a known implementation, not a structural function-type
 property or a runtime escape check. Received Objective-C blocks with ARC-backed
 adapter environments remain retainable under their native ownership contract.

@@ -134,7 +134,4 @@ native calls. Any cost comes from operations written inside it, such as the
 owned allocation performed by `String.from`.
 :::
 
-Runnable example:
-[unsafe native boundary](https://github.com/popaprozac/z/blob/main/examples/interop/unsafe/native-boundary.zs).
-
 Next: [Raw native source](/interop/raw-native-source/).

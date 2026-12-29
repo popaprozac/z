@@ -42,8 +42,8 @@ Status terms are used consistently:
 
 The detailed
 [bootstrap status](https://github.com/popaprozac/z/blob/main/docs/bootstrap-status.md)
-tracks Stage-0 and fixed-point native compiler parity. It is intentionally more
-technical and transient than the language guide.
+lists the limits of each feature, and what only the native compiler has. It is
+more technical than the language guide.
 
 ## Focused references
 
@@ -90,6 +90,4 @@ discuss future syntax and experiments that are not current Z behavior.
 | `z run` | Build and execute a program |
 | `z test` | Discover and run reachable inline Z tests |
 | `z metadata` | Produce versioned checked metadata for tools and generators |
-
-During bootstrap, the Stage-0 forms are invoked through `bun run z`; the
-bootstrapped native executable uses the same command surface directly.
+| `z lsp` | Answer an editor's questions: errors, hover, completion, and definitions |

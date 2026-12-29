@@ -123,9 +123,34 @@ Module storage is immutable: there is module-level `const`, not module-level
 application roots use explicit ownership mechanisms such as `Once<T>` rather
 than depending on initialization order.
 
-The current executable constant tier accepts cleanup-free literals and owned
-literal `String` values. General constant evaluation and ownership-bearing
-runtime globals remain separate future work.
+A constant can hold any plain data: literals, struct literals, enum cases,
+fixed arrays, and other constants, in any order.
+
+```z
+struct Color {
+  red: u8;
+  green: u8;
+  blue: u8;
+}
+
+struct Theme {
+  name: String;
+  accent: Color;
+  shades: Color[2];
+}
+
+const INK = Color({ red: 20, green: 20, blue: 24 });
+
+export const DARK: Theme = Theme({
+  name: "Dark",
+  accent: INK,
+  shades: [INK, Color({ red: 60, green: 60, blue: 70 })],
+});
+```
+
+It is part of the program file, so nothing runs before `main`. That is why
+arithmetic, calls, `new`, and templates are refused here. Storing a constant, or
+passing it on, gives a copy.
 
 ## Embedded files
 
@@ -194,9 +219,9 @@ The consumer declares one dependency alongside its target:
 
 The compiler and editor then resolve `import { Application } from "zapp";`
 without source rewriting. The library entry supplies the package root and only
-exact exported subpaths are public. Local path dependencies work transitively
-in Stage 0 and the native driver; registry versions, downloads, and lockfiles
-remain future layers.
+exact exported subpaths are public. Local path dependencies work transitively.
+There is no registry yet, so there are no versions to pick, downloads, or
+lockfiles.
 
 Systems packages can own their native implementation requirements alongside
 their public source surface:
@@ -220,9 +245,28 @@ their public source surface:
 
 Those paths resolve from the package's own manifest and compose transitively
 with the consumer target. Applications select deployment policy; they do not
-repeat a dependency's headers, native libraries, or frameworks. Package-native
-requirements are unconditional in the first tier; platform clauses follow the
-language's target/comptime design later.
+repeat a dependency's headers, native libraries, or frameworks.
+
+Put a requirement that differs by platform under `platforms`:
+
+```json
+{
+  "library": {
+    "entry": "src/host.zs",
+    "native": {
+      "platforms": {
+        "macos": { "link": { "frameworks": ["AppKit", "WebKit"] } },
+        "linux": { "pkgConfig": ["gtk4", "webkitgtk-6.0"] },
+        "windows": { "link": { "libraries": ["ole32", "user32"] } }
+      }
+    }
+  }
+}
+```
+
+The entry for the platform being built is added to the common requirements.
+`pkgConfig` names system packages, which `pkg-config` looks up. An application's
+`target` accepts `platforms` too.
 
 A native import does not introduce an automatic wrapper call. See
 [Native interop](/interop/) for header and `.zd` behavior.
@@ -243,7 +287,8 @@ live under `target`; reusable implementation requirements live under
 :::note[Cost model]
 Source imports and aliases are compile-time graph relationships. They do not
 create runtime namespace objects or wrapper calls. Literal module constants
-lower to static storage rather than runtime initialization functions.
+and struct constants lower to static storage rather than runtime initialization
+functions.
 :::
 
 See the complete runnable

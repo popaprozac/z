@@ -1,6 +1,6 @@
 ---
 title: Generics and traits
-description: Reuse statically specialized code while keeping behavior contracts nominal and direct.
+description: Write one function for many types, and keep different types together behind one trait.
 sidebar:
   order: 11
 ---
@@ -128,15 +128,61 @@ function describe<T: Measured & Named>(in value: T): String {
 `&` means the concrete type must implement both contracts. `|` is reserved for
 union-like type composition and is not the spelling for multiple constraints.
 
-## Static dispatch, not trait objects
+## One type or many
 
-The current trait model is statically dispatched. The compiler specializes a
-constrained generic for the concrete argument and emits a direct call to the
-selected method.
+A generic with a trait bound works on one type at a time. The compiler writes a
+copy of the function for each type you call it with, and calls that type's
+method directly.
 
-Z does not yet provide trait-typed storage, existential values, or general
-dynamic dispatch through a trait reference. Use a class, enum, or function
-value when runtime identity or runtime-selected behavior is the actual design.
+To keep different types together, use the trait's name as a type:
+
+```z
+import console from "std/console";
+
+trait Shape {
+  function area(): f64;
+}
+
+struct Square implements Shape {
+  side: f64;
+  function area(): f64 { return this.side * this.side; }
+}
+
+struct Rectangle implements Shape {
+  width: f64;
+  height: f64;
+  function area(): f64 { return this.width * this.height; }
+}
+
+function total(in shapes: Array<Shape>): f64 {
+  let sum = 0.0;
+  for (const shape of shapes) {
+    sum = sum + shape.area();
+  }
+  return sum;
+}
+
+function main(): i32 {
+  let shapes = Array<Shape>();
+  shapes.push(Square({ side: 2 }));
+  shapes.push(Rectangle({ width: 3, height: 5 }));
+  console.log(`${total(shapes)}`); // 19
+  return 0;
+}
+```
+
+A trait value owns what it holds. It moves, and dropping it runs the held value's
+cleanup. It can't be copied or sent to another thread.
+
+Ask which type it holds with `instanceof`. In the true branch the name has that
+type, and a `let` can change it in place:
+
+```z
+let picked: Shape = Square({ side: 3 });
+if (picked instanceof Square) {
+  picked.side = 4;
+}
+```
 
 ## Type aliases
 
@@ -156,7 +202,9 @@ type should be a `struct`, `class`, or `enum`, not an alias.
 Generics are monomorphized for their concrete native demands. Static trait
 constraints select direct calls without allocating a trait object or consulting
 a vtable. This can increase generated code size when many concrete
-specializations are required.
+specializations are required. A trait value puts a struct in a box of its own,
+and each call through it goes through one pointer. A class or an Objective-C
+object is shared instead, without a box.
 :::
 
 Runnable examples:
