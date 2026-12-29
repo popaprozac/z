@@ -3,6 +3,7 @@ import {
   addMatchBorrowedValueBinding,
   addViewValueBinding,
   addValueBinding,
+  ownerlessViewOwner,
   valueBindingViewOwner,
   viewOwnerIsOwnerless,
 } from "./semantic-flow-state.zs";
@@ -201,6 +202,29 @@ export function requireVisibleFieldAt(
   );
 }
 
+// What the payload of a lookup, `rows.get(key)`, points into: a name, and the
+// fields of it that lead there. No owner when the subject is no lookup.
+export struct LookedUpPlace {
+  owner: String;
+  path: String;
+}
+
+// Whether a type is a view of a number, a boolean, or a header's name for a
+// number. A match arm reads one as it starts.
+function viewsNumber(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  if (!stringStartsWith(typeName, "view ")) return false;
+  const viewed = typeName.copyBytes(5, typeName.byteLength);
+  const target = transparentTypeName(modules, moduleIndex, viewed);
+  if (target == "boolean" || isNumericTypeName(target)) return true;
+  return match (typeSymbolLocation(modules, moduleIndex, target)) {
+    some(location) => match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => signature.foreignKind == "enum" || signature.foreignKind == "scalar";
+      none => false;
+    }
+    none => false;
+  };
+}
+
 export function addMatchArmValueBindings(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -210,6 +234,7 @@ export function addMatchArmValueBindings(
   in variant: NativeMatchVariant,
   borrowedMatch: boolean,
   in subjectRoot: String,
+  in lookup: LookedUpPlace,
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
@@ -243,7 +268,11 @@ export function addMatchArmValueBindings(
       variant.payloadType,
       visiting
     );
-    if (stringStartsWith(variant.payloadType, "view ")) {
+    if (lookup.owner.byteLength > 0 && stringStartsWith(variant.payloadType, "view ")) {
+      // The arm has the number itself: what it was read from can change.
+      const owner = viewsNumber(modules, moduleIndex, variant.payloadType) ? ownerlessViewOwner() : copy lookup.owner;
+      addViewValueBinding(inout bindings, tree.nodes[patterns[0]].value, variant.payloadType, owner, lookup.path);
+    } else if (stringStartsWith(variant.payloadType, "view ")) {
       let payloadOwner = valueBindingViewOwner(bindings, subjectRoot);
       if (payloadOwner.byteLength == 0 || viewOwnerIsOwnerless(payloadOwner)) {
         payloadOwner = subjectRoot.copyBytes(0, subjectRoot.byteLength);

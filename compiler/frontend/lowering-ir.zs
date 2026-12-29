@@ -538,6 +538,10 @@ export struct PlaceMark {
   needsAddress: boolean;
   itemOf: String;
   slice: String;
+  // Reads that are over once this value is ready, and reads that are over by
+  // the time that this place changes.
+  ends: Array<String>;
+  overBefore: Array<String>;
 }
 
 export struct LoweredExpression {
@@ -10542,6 +10546,9 @@ struct ReadFacts {
   all: Array<FunctionChanges>;
   anywhere: Array<PlaceChange>;
   atRelease: Array<PlaceChange>;
+  // For each function, which parameters get a value that points into nothing
+  // else.
+  takesOwned: Array<Array<boolean>>;
 }
 
 // Whether one of the changes can be of the place at `path`.
@@ -10625,7 +10632,8 @@ function placeReadMarks(types: PlaceTypes, inout functions: Array<LoweredFunctio
   const all = functionChanges(types, functions, named);
   const anywhere = changedAnywhere(all);
   const atRelease = changedByDeinit(functions, all, anywhere);
-  const facts = ReadFacts({ types, named, all, anywhere, atRelease });
+  const takesOwned = ownedParameters(types, functions);
+  const facts = ReadFacts({ types, named, all, anywhere, atRelease, takesOwned });
   let marked = Array<MarkedRead>();
   index = 0;
   while (index < functions.length) {
@@ -11041,6 +11049,8 @@ struct ReadSpan {
   ends: Array<ReadEnd>;
   // Assignments whose value is a last use: the read ends before the store.
   stores: Array<usize>;
+  // What a call gets by value, as the last use: the read ends once it is ready.
+  handedIn: Array<usize>;
   // Last uses that are one whole statement: the child at `position` of
   // `parent`.
   leaves: Array<ReadEnd>;
@@ -11068,6 +11078,7 @@ function emptyReadSpan(): ReadSpan {
     parts: BodyParts({ statements: Array<usize>(), expressions: Array<usize>() }),
     ends: Array<ReadEnd>(),
     stores: Array<usize>(),
+    handedIn: Array<usize>(),
     leaves: Array<ReadEnd>(),
     handedOver: Array<HandedOver>(),
   });
@@ -11324,10 +11335,12 @@ function followLastUse(
         if (!expressionUsesRead(declaration, target, span.names)) {
           match (declaration.statements[index].secondExpression) {
             some(value) => {
-              let uses = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
-              collectExpressionParts(declaration, value, inout uses);
-              addHandedOver(declaration, uses, inout span);
-              collectExpressionParts(declaration, value, inout span.parts);
+              if (!addHandedIn(facts, declaration, value, inout span)) {
+                let uses = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
+                collectExpressionParts(declaration, value, inout uses);
+                addHandedOver(declaration, uses, inout span);
+                collectExpressionParts(declaration, value, inout span.parts);
+              }
             }
             none => {}
           }
@@ -11338,12 +11351,156 @@ function followLastUse(
       none => {}
     }
   }
+  if (followHandedIn(facts, declaration, index, inout span)) return;
   if (isLeafStatement(declaration, index)) {
     let uses = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
     collectOneStatement(declaration, index, inout uses);
     addHandedOver(declaration, uses, inout span);
   }
   followEarlier(facts, declaration, index, false, inout span);
+}
+
+// Follows a statement whose value is a call that has the last use by value.
+function followHandedIn(in facts: ReadFacts, in declaration: LoweredFunction, index: usize, inout span: ReadSpan): boolean {
+  const kind = declaration.statements[index].kind;
+  if (kind != LoweredStatementKind.expressionStatement && kind != LoweredStatementKind.localStatement
+    && kind != LoweredStatementKind.returnStatement && kind != LoweredStatementKind.tryStatement) return false;
+  match (declaration.statements[index].secondExpression) {
+    some(target) => { if (expressionUsesRead(declaration, target, span.names)) return false; }
+    none => {}
+  }
+  match (declaration.statements[index].expression) {
+    some(value) => { if (!addHandedIn(facts, declaration, value, inout span)) return false; }
+    none => return false;
+  }
+  span.parts.statements.push(index);
+  match (declaration.statements[index].secondExpression) {
+    some(target) => collectExpressionParts(declaration, target, inout span.parts);
+    none => {}
+  }
+  return true;
+}
+
+// Adds what runs before a call has the last use of the read by value, and gives
+// whether there is such a call. It has a value of its own then, so what it does
+// after, and what the calls around it do, is after the read.
+function addHandedIn(
+  in facts: ReadFacts, in declaration: LoweredFunction, value: usize, inout span: ReadSpan
+): boolean {
+  const operand = handedInOperand(facts, declaration, value, span.names);
+  if (operand == declaration.expressions.length) return false;
+  let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
+  collectExpressionParts(declaration, value, inout parts);
+  for (const part of parts.expressions) {
+    if (part == operand || !expressionHolds(declaration.expressions, part, operand)) span.parts.expressions.push(part);
+  }
+  for (const part of parts.statements) {
+    span.parts.statements.push(part);
+  }
+  span.handedIn.push(operand);
+  return true;
+}
+
+// The operand that a call gets by value with every use of the read in it, or
+// before it as other such operands. None: the number of expressions.
+function handedInOperand(
+  in facts: ReadFacts, in declaration: LoweredFunction, value: usize, in names: Array<String>
+): usize {
+  let found = declaration.expressions.length;
+  let node = value;
+  while (declaration.expressions[node].statements.length == 0) {
+    let last = declaration.expressions.length;
+    let uses: usize = 0;
+    let owned = true;
+    let child: usize = 0;
+    while (child < declaration.expressions[node].children.length) {
+      const operand = declaration.expressions[node].children[child];
+      if (expressionUsesRead(declaration, operand, names)) {
+        uses = uses + 1;
+        last = operand;
+        if (!operandIsOwned(facts, declaration, node, child) || holdsClosure(declaration.expressions, operand)) {
+          owned = false;
+        }
+      }
+      child = child + 1;
+    }
+    if (uses == 0) return found;
+    if (owned) found = last;
+    if (uses > 1) return found;
+    node = last;
+  }
+  return found;
+}
+
+function operandIsOwned(in facts: ReadFacts, in declaration: LoweredFunction, call: usize, operand: usize): boolean {
+  if (operand == 0) return false;
+  const kind = declaration.expressions[call].kind;
+  if (kind == LoweredExpressionKind.mapSet || kind == LoweredExpressionKind.arrayPush
+    || kind == LoweredExpressionKind.setAdd) {
+    const changed = placeType(facts.types, declaration, declaration.expressions[call].children[0]);
+    const known = knownType(facts.types, changed.name);
+    if (known == facts.types.known.length || operand > facts.types.known[known].types.length) return false;
+    const inside = Array<String>();
+    return !pointsElsewhere(facts.types, facts.types.known[known].types[operand - 1], inside);
+  }
+  if (kind != LoweredExpressionKind.directCall && kind != LoweredExpressionKind.methodCall) return false;
+  const name = calledFunctionName(declaration.expressions, call);
+  const known = facts.named.get(name);
+  const callee: usize = match (in known) {
+    some(place) => place;
+    none => facts.takesOwned.length;
+  };
+  return callee < facts.takesOwned.length && operand <= facts.takesOwned[callee].length
+    && facts.takesOwned[callee][operand - 1];
+}
+
+function ownedParameters(in types: PlaceTypes, in functions: Array<LoweredFunction>): Array<Array<boolean>> {
+  let owned = Array<Array<boolean>>();
+  for (const declaration of functions) {
+    let parameters = Array<boolean>();
+    for (const parameter of declaration.parameters) {
+      const inside = Array<String>();
+      parameters.push(parameter.mode == LoweredParameterMode.value && !pointsElsewhere(types, parameter.type, inside));
+    }
+    owned.push(move parameters);
+  }
+  return owned;
+}
+
+// Whether a value of the type can point into storage that something else owns.
+function pointsElsewhere(in types: PlaceTypes, in type: LoweredType, in inside: Array<String>): boolean {
+  const kind = type.kind;
+  if (kind == LoweredTypeKind.cstringType || kind == LoweredTypeKind.sliceType
+    || kind == LoweredTypeKind.generatorType || kind == LoweredTypeKind.taskType) return true;
+  if (kind == LoweredTypeKind.enumType && stringStartsWith(type.name, "__z_NicheViewOption_")) return true;
+  if (kind != LoweredTypeKind.enumType && kind != LoweredTypeKind.structType && kind != LoweredTypeKind.arrayType
+    && kind != LoweredTypeKind.fixedArrayType && kind != LoweredTypeKind.mapType
+    && kind != LoweredTypeKind.setType) return false;
+  const position = knownType(types, type.name);
+  if (position == types.known.length || containsString(inside, type.name)) return false;
+  if (types.known[position].borrows) return true;
+  let within = copy inside;
+  within.push(copy type.name);
+  for (const part of types.known[position].types) {
+    if (pointsElsewhere(types, part, within)) return true;
+  }
+  return false;
+}
+
+function holdsClosure(in expressions: Array<LoweredExpression>, index: usize): boolean {
+  if (expressions[index].kind == LoweredExpressionKind.closureValue) return true;
+  for (const child of expressions[index].children) {
+    if (holdsClosure(expressions, child)) return true;
+  }
+  return false;
+}
+
+function expressionHolds(in expressions: Array<LoweredExpression>, index: usize, part: usize): boolean {
+  if (index == part) return true;
+  for (const child of expressions[index].children) {
+    if (expressionHolds(expressions, child, part)) return true;
+  }
+  return false;
 }
 
 function isLeafStatement(in declaration: LoweredFunction, index: usize): boolean {
@@ -11436,45 +11593,64 @@ function addBorrowers(
 ): void {
   let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
   collectOneStatement(declaration, statement, inout parts);
-  for (const part of parts.statements) {
-    const candidate = view declaration.statements[part];
-    let name = "";
-    let views = false;
-    if (candidate.kind == LoweredStatementKind.localStatement) {
-      name = copy candidate.name;
-      views = localBorrows(facts, declaration, part);
-    } else if (candidate.kind == LoweredStatementKind.matchArmStatement && candidate.labels.length > 0) {
-      name = copy candidate.labels[0];
-      views = !candidate.matchBindingNeedsCleanup && !candidate.holdsBinding;
-      for (const label of candidate.labels) {
-        const bound = forFieldBindingName(label);
-        if (views && bound.byteLength > 0 && !containsString(names, bound)) names.push(copy bound);
-      }
-    } else if (candidate.kind == LoweredStatementKind.assignmentStatement) {
-      match (candidate.expression) {
-        some(target) => {
-          if (declaration.expressions[target].kind == LoweredExpressionKind.localValue) {
-            name = copy declaration.expressions[target].value;
-          }
-        }
-        none => {}
-      }
-    } else if (candidate.kind == LoweredStatementKind.breakStatement && candidate.labels.length > 1) {
-      name = copy candidate.labels[1];
+  // A loop may store in a local what an earlier statement of it reads.
+  let known: usize = 0;
+  while (known < names.length) {
+    known = names.length;
+    for (const part of parts.statements) {
+      addBorrowersIn(facts, declaration, part, inout names);
     }
-    if (name.byteLength == 0 || containsString(names, name)) continue;
-    // Something stored in a local that was there before.
-    if (!views) {
-      let declared: usize = 0;
-      while (declared < declaration.statements.length) {
-        if (declaration.statements[declared].kind == LoweredStatementKind.localStatement
-          && declaration.statements[declared].name == name
-          && localBorrows(facts, declaration, declared)) views = true;
-        declared = declared + 1;
-      }
-    }
-    if (views) names.push(move name);
   }
+}
+
+function addBorrowersIn(
+  in facts: ReadFacts, in declaration: LoweredFunction, part: usize, inout names: Array<String>
+): void {
+  const candidate = view declaration.statements[part];
+  let operands = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
+  collectOperandParts(declaration, part, inout operands);
+  if (!partsUseRead(declaration, operands, names)) return;
+  if (candidate.kind == LoweredStatementKind.matchStatement) {
+    for (const arm of candidate.children) {
+      const binds = view declaration.statements[arm];
+      if (binds.labels.length == 0 || binds.matchBindingNeedsCleanup || binds.holdsBinding) continue;
+      if (!containsString(names, binds.labels[0])) names.push(copy binds.labels[0]);
+      for (const label of binds.labels) {
+        const bound = forFieldBindingName(label);
+        if (bound.byteLength > 0 && !containsString(names, bound)) names.push(copy bound);
+      }
+    }
+    return;
+  }
+  let name = "";
+  let views = false;
+  if (candidate.kind == LoweredStatementKind.localStatement) {
+    name = copy candidate.name;
+    views = localBorrows(facts, declaration, part);
+  } else if (candidate.kind == LoweredStatementKind.assignmentStatement) {
+    match (candidate.expression) {
+      some(target) => {
+        if (declaration.expressions[target].kind == LoweredExpressionKind.localValue) {
+          name = copy declaration.expressions[target].value;
+        }
+      }
+      none => {}
+    }
+  } else if (candidate.kind == LoweredStatementKind.breakStatement && candidate.labels.length > 1) {
+    name = copy candidate.labels[1];
+  }
+  if (name.byteLength == 0 || containsString(names, name)) return;
+  // Something stored in a local that was there before.
+  if (!views) {
+    let declared: usize = 0;
+    while (declared < declaration.statements.length) {
+      if (declaration.statements[declared].kind == LoweredStatementKind.localStatement
+        && declaration.statements[declared].name == name
+        && localBorrows(facts, declaration, declared)) views = true;
+      declared = declared + 1;
+    }
+  }
+  if (views) names.push(move name);
 }
 
 // Whether a local can point into storage that something else owns.
@@ -11686,6 +11862,16 @@ function endReadEarly(
     let number: usize = 0;
     while (number < count) {
       functions[index].statements[store].storeEndsReads.push(readMarkNumbered(reader, number));
+      number = number + 1;
+    }
+  }
+  for (const operand of span.handedIn) {
+    if (count > 0 && functions[index].expressions[operand].placeMarks.length == 0) {
+      functions[index].expressions[operand].placeMarks.push(emptyPlaceMark("", ""));
+    }
+    let number: usize = 0;
+    while (number < count) {
+      functions[index].expressions[operand].placeMarks[0].ends.push(readMarkNumbered(reader, number));
       number = number + 1;
     }
   }
@@ -12000,7 +12186,12 @@ function markPlace(in types: PlaceTypes, inout functions: Array<LoweredFunction>
   const name = placeName(functions[index].expressions, stored);
   functions[index].expressions[stored].line = line;
   const type = placeType(types, functions[index], stored);
-  functions[index].expressions[stored].placeMarks.push(PlaceMark({
+  functions[index].expressions[stored].placeMarks.push(
+    emptyPlaceMark(name, type.kind == LoweredTypeKind.sliceType ? copy type.name : ""));
+}
+
+function emptyPlaceMark(name: String, slice: String): PlaceMark {
+  return PlaceMark({
     name,
     breaksContents: false,
     breaksAddress: false,
@@ -12010,8 +12201,10 @@ function markPlace(in types: PlaceTypes, inout functions: Array<LoweredFunction>
     needsContents: false,
     needsAddress: false,
     itemOf: "",
-    slice: type.kind == LoweredTypeKind.sliceType ? copy type.name : "",
-  }));
+    slice,
+    ends: Array<String>(),
+    overBefore: Array<String>(),
+  });
 }
 
 // How a call changes what one of its operands lends it: "", "grows", or
@@ -12072,11 +12265,18 @@ function askBeforeChanges(
   index: usize,
   in marked: Array<MarkedRead>
 ): void throws String {
+  let ending = Array<usize>();
+  let value: usize = 0;
+  while (value < functions[index].expressions.length) {
+    if (functions[index].expressions[value].placeMarks.length > 0
+      && functions[index].expressions[value].placeMarks[0].ends.length > 0) ending.push(value);
+    value = value + 1;
+  }
   let statement: usize = 0;
   while (statement < functions[index].statements.length) {
     if (functions[index].statements[statement].kind == LoweredStatementKind.assignmentStatement) {
       const target = readOf(functions[index], statement);
-      askBeforeChange(facts, inout functions, index, target, false, marked);
+      askBeforeChange(facts, inout functions, index, target, false, marked, Array<String>());
     }
     statement = statement + 1;
   }
@@ -12087,12 +12287,27 @@ function askBeforeChanges(
     if (change.byteLength > 0 && functions[index].expressions[expression].children.length > 0) {
       const changed = functions[index].expressions[expression].children[0];
       const grows = change == "grows" || setOnlyAdds(facts.types, functions[index], expression);
-      askBeforeChange(facts, inout functions, index, changed, grows, marked);
+      const over = readsOverBefore(functions[index].expressions, expression, ending);
+      askBeforeChange(facts, inout functions, index, changed, grows, marked, over);
     } else if (!awaited[expression]) {
-      try askBeforeLending(facts, inout functions, index, expression, marked);
+      try askBeforeLending(facts, inout functions, index, expression, marked, ending);
     }
     expression = expression + 1;
   }
+}
+
+// The reads that end while a call gets its operands: it changes nothing before.
+function readsOverBefore(
+  in expressions: Array<LoweredExpression>, call: usize, in ending: Array<usize>
+): Array<String> {
+  let over = Array<String>();
+  for (const value of ending) {
+    if (!expressionHolds(expressions, call, value)) continue;
+    for (const read of expressions[value].placeMarks[0].ends) {
+      over.push(copy read);
+    }
+  }
+  return over;
 }
 
 function askBeforeChange(
@@ -12101,7 +12316,8 @@ function askBeforeChange(
   index: usize,
   target: usize,
   grows: boolean,
-  in marked: Array<MarkedRead>
+  in marked: Array<MarkedRead>,
+  in over: Array<String>
 ): void {
   const place = changedPlace(facts.types, functions[index], target);
   const path = typedPlace(functions[index], place.path);
@@ -12115,6 +12331,7 @@ function askBeforeChange(
     markPlace(facts.types, inout functions, index, stored);
     if (position == 0) functions[index].expressions[stored].placeMarks[0].breaksAddress = true;
     if (position > 0 || !grows) functions[index].expressions[stored].placeMarks[0].breaksContents = true;
+    functions[index].expressions[stored].placeMarks[0].overBefore = copy over;
     position = position + 1;
   }
 }
@@ -12126,7 +12343,8 @@ function askBeforeLending(
   inout functions: Array<LoweredFunction>,
   index: usize,
   call: usize,
-  in marked: Array<MarkedRead>
+  in marked: Array<MarkedRead>,
+  in ending: Array<usize>
 ): void throws String {
   const kind = functions[index].expressions[call].kind;
   if (kind != LoweredExpressionKind.methodCall && kind != LoweredExpressionKind.classValue
@@ -12148,7 +12366,8 @@ function askBeforeLending(
     // Writing a number to an item frees nothing.
     if (slice && !sliceItemsOwn(facts.types, functions[index].expressions[argument].value)) continue;
     if (callee == functions.length && kind != LoweredExpressionKind.functionCall && !callWaits(kind)) {
-      askBeforeChange(facts, inout functions, index, argument, change == "grows", marked);
+      const over = readsOverBefore(functions[index].expressions, call, ending);
+      askBeforeChange(facts, inout functions, index, argument, change == "grows", marked, over);
       continue;
     }
     const place = objectPlace(functions[index].expressions, argument);
@@ -30114,15 +30333,24 @@ function lowerMatchTree(
     program, importedTypes, evidence, tree.nodes[root].offset, matchType, subject, inout expressions
   );
   let heldPlace = Option<usize>.none;
-  if (!consuming && (!suspends || generates)) {
-    heldPlace = try holdStatementPlace(program, importedTypes, evidence, tree, subjectInput, subject, inout expressions);
+  // A looked-up payload stays in its map, whatever its type.
+  if ((!consuming || nicheViewOption) && (!suspends || generates)) {
+    let placeInput = subjectInput;
+    let place = subject;
+    if (expressions[subject].kind == LoweredExpressionKind.mapGet) {
+      placeInput = tree.nodes[tree.nodes[subjectInput].children[0]].children[0];
+      place = expressions[subject].children[0];
+    }
+    heldPlace = try holdStatementPlace(program, importedTypes, evidence, tree, placeInput, place, inout expressions);
     // An arm that names what the place owns reads it.
     let armsReading = Array<usize>();
     for (const arm of armStatements) {
       if (statements[arm].holdsBinding || statements[arm].labels.length == 0) continue;
       match (in statements[arm].type) {
         some(payload) => {
-          if (moduleTypeNeedsCleanup(program, importedTypes, payload)) armsReading.push(arm);
+          if (nicheViewOption ? !viewPayloadLoadsAsValue(payload) : moduleTypeNeedsCleanup(program, importedTypes, payload)) {
+            armsReading.push(arm);
+          }
         }
         none => {}
       }

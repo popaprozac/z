@@ -4753,11 +4753,19 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(readAndChanged.status, 0, readAndChanged.stderr);
   assert.equal(readAndChanged.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-changes-while-reading.txt"), "utf8"));
+  // The same for a value found in a map, which a call may get a copy of while
+  // it changes that map.
+  const foundAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-found-values.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(foundAndChanged.status, 0, foundAndChanged.stderr);
+  assert.equal(foundAndChanged.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-found-values.txt"), "utf8"));
   // Before that it would leave a freed value, so the program stops there and
   // names both lines.
   const changeWhileReading = [
     'import console from "std/console";',
-    'import { delay } from "std/time"; import { Generator } from "std/iteration";',
+    'import { delay } from "std/time"; import { Generator } from "std/iteration"; import { Map } from "std/collections";',
     "function text(n: i32): String { return `text ${n}, long enough to be on the heap`; }",
     "struct Row { cells: Array<String>;",
     "  function show(app: App): void {",
@@ -4776,7 +4784,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "async function size(in line: String): usize { await delay(5); return line.byteLength; }",
     "async function clearSoon(app: App): void { await delay(1); clear(app); }",
   ].join("\n");
+  const table = [
+    "class Table { rows: Map<String, Row>; function empty(inout this, yes: boolean): void { if (yes) { this.rows.clear(); } }",
+    "  function put(inout this, cell: String): void { this.rows.clear(); console.log(cell); } }",
+    'function filled(): Table { let rows = Map<String, Row>(); rows.set("a", Row({ cells: Array<String>(text(1)) })); return new Table({ rows }); }',
+  ].join("\n");
   const stopped: [string, string, RegExp][] = [
+    ["found-value", `${table}\n`
+      + 'function both(left: Table, right: Table): void { let other = right; match (left.rows.get("a")) { some(row) => { other.empty(true); console.log(row.cells[0]); } none => {} } }\n'
+      + "function main(): i32 { const table = filled(); both(table, table); return 0; }",
+      /main\.zs:20: this changes "rows", which the match at main\.zs:23 is still reading/],
+    ["found-value-copied-late", `${table}\n`
+      + 'function both(left: Table, right: Table): void { let other = right; match (left.rows.get("a")) { some(row) => { other.empty(true); other.put(copy row.cells[0]); } none => {} } }\n'
+      + "function main(): i32 { const table = filled(); both(table, table); return 0; }",
+      /main\.zs:20: this changes "rows", which the match at main\.zs:23 is still reading/],
+    ["found-value-used-again", `${table}\n`
+      + 'function both(left: Table, right: Table): void { let other = right; match (left.rows.get("a")) { some(row) => { other.empty(false); other.put(copy row.cells[0]); console.log(row.cells[0]); } none => {} } }\n'
+      + "function main(): i32 { const table = filled(); both(table, table); return 0; }",
+      /main\.zs:21: this changes "rows", which the match at main\.zs:23 is still reading/],
     ["loop", "function main(): i32 { const app = made(); for (const line of app.lines) { clear(app); console.log(line); } return 0; }",
       /main\.zs:10: this changes "lines", which the loop at main\.zs:20 is still reading/],
     ["match", "function main(): i32 { const app = made(); match (in app.last) { some(held) => { clear(app); console.log(held); } none => {} } return 0; }",
@@ -5495,6 +5520,51 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     expect(refused.status, move).toBe(1);
     expect(refused.stderr, move).toContain('error[Z0203]: cannot move captured value "kept" out of a closure that can run again');
     expect(refused.stderr, move).toContain('use "kept" without move; the closure keeps its own reference');
+  }
+  // A found value, or a view, is read until its last use. A branch that leaves
+  // and a call that gets it by value end that earlier, and nothing else does.
+  const foundRefusal = resolve(directory, "found-values.zs");
+  for (const [body, message] of [
+    ['match (rows.get("a")) { some(row) => { rows.clear(); show(row.name); } none => {} }',
+      'cannot mutate "rows" while view "row" is live'],
+    ['match (rows.get("a")) { some(row) => { const name = view row.name; if (yes) { rows.clear(); } show(name); } none => {} }',
+      'cannot mutate "rows" while view'],
+    ['match (rows.get("a")) { some(row) => { rows.set("b", Row({ name: copy row.name })); show(row.name); } none => {} }',
+      'cannot mutate "rows" while view "row" is live'],
+    ['match (rows.get("a")) { some(row) => { rows.set("b", Row({ name: `${row.name}${drop(inout rows)}` })); } none => {} }',
+      'cannot mutate "rows" while view "row" is live'],
+    ['match (rows.get("a")) { some(row) => { drop(inout rows); keep(copy row.name); } none => {} }',
+      'cannot mutate "rows" while view "row" is live'],
+    ["match (in some) { some(n) => { const first = view list[0]; if (n > 1) { list.clear(); } show(first); } none => {} }",
+      'cannot mutate "list" while view "first" is live'],
+    ["const size = unsafe { const first = view list[0]; if (yes) { list.clear(); } show(first); select 3; }; console.log(size);",
+      'cannot mutate "list" while view "first" is live'],
+    ["let lock = Mutex<i32>(1); const first = view list[0]; console.log(lock.withLock((inout n): i32 => { if (yes) { list.clear(); return 3; } return n; }), first);",
+      'cannot mutate "list" while view "first" is live'],
+    ["const first = view list[0]; while (yes) { if (yes) { list.clear(); continue; } show(first); }",
+      'cannot mutate "list" while view "first" is live'],
+    ["const first = view list[0]; const act = (): void => { if (yes) { list.clear(); return; } }; act(); show(first);",
+      'cannot mutate "list" while view "first" is live'],
+  ] as const) {
+    writeFileSync(foundRefusal, [
+      'import console from "std/console";',
+      'import { Map } from "std/collections"; import { Mutex } from "std/sync";',
+      "struct Row { name: String; }",
+      "function show(in name: String): void { console.log(name); }",
+      "function keep(name: String): void { console.log(name); }",
+      "function drop(inout rows: Map<String, Row>): i32 { rows.clear(); return 1; }",
+      "function main(): i32 {",
+      '  let rows = Map<String, Row>(); rows.set("a", Row({ name: "one" }));',
+      '  let list = Array<String>("one"); const some = Option.some(3); const yes = list.length == 1;',
+      `  ${body}`,
+      "  return 0;",
+      "}",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", foundRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, body).toBe(1);
+    expect(refused.stderr, body).toContain(message);
   }
   // Calling a closure makes the changes in its body, so each of these would
   // have read freed memory, or a value a check no longer proves.

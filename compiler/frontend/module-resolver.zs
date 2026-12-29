@@ -295,6 +295,7 @@ import {
   typeExpressionName,
 } from "./semantic-member-lookups.zs";
 import {
+  LookedUpPlace,
   addMatchArmValueBindings,
   isDefinitelyNonMatchable,
   matchError,
@@ -3150,8 +3151,11 @@ function inferMatchArmStatementType(
   const known = statementErrorIsKnown(arena, statementIndex, false, bindings, evidence.report);
   const outer = evidence.report.inKnownError;
   evidence.report.inKnownError = outer || known;
+  const outerStatement = evidence.statement;
+  evidence.statement = statementIndex + 1;
   const outcome = attempt checkMatchArmStatement(module, modules, moduleIndex, arena, tree, statementIndex,
     expectedType, releaseBindingIndex, inout bindings, inout evidence);
+  evidence.statement = outerStatement;
   evidence.report.inKnownError = outer;
   match (outcome) {
     success(type) => {
@@ -3264,6 +3268,7 @@ function checkMatchArmStatement(
         releaseBindingIndex,
         inout bindings
       );
+      const heldViews = holdViewsUsedAfter(arena, children, index + 1, inout bindings);
       const continues = try inferStatement(
         module,
         modules,
@@ -3274,6 +3279,7 @@ function checkMatchArmStatement(
         inout evidence,
         expectedReturn
       );
+      releaseHeldViews(heldViews, inout bindings);
       if (!continues) return "__z_never";
       index = index + 1;
     }
@@ -4191,6 +4197,30 @@ function anchorStructLiteralAtCall(
   evidence.structLiterals[count - 1].column = tree.nodes[callIndex].column;
 }
 
+// What the payload of a match on `rows.get(key)`, or on a call that gives an
+// `Option<view T>`, points into. A method's result lies in its receiver, so
+// other fields of the owner may change.
+function lookedUpPlace(
+  in bindings: Array<NativeValueBinding>, in tree: ExpressionTree, index: usize, in subjectType: String
+): LookedUpPlace {
+  const none = LookedUpPlace({ owner: "", path: "" });
+  if (tree.nodes[index].kind != ExpressionKind.callExpression || !stringStartsWith(subjectType, "Option<view ")) return none;
+  const owner = expressionViewOrigin(bindings, tree.nodes[index].offset);
+  if (owner.byteLength == 0 || tree.nodes[index].children.length == 0) return none;
+  const callee = tree.nodes[index].children[0];
+  if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1) {
+    return LookedUpPlace({ owner, path: "" });
+  }
+  const receiver = tree.nodes[callee].children[0];
+  const root = expressionStorageRootName(tree, receiver);
+  if (valueBindingViewOwner(bindings, root) == owner) {
+    return LookedUpPlace({ owner, path: valueBindingViewPath(bindings, root) });
+  }
+  const path = root == owner ? expressionDirectFieldPath(tree, receiver) : "";
+  if (path == owner) return LookedUpPlace({ owner, path: "" });
+  return LookedUpPlace({ owner, path });
+}
+
 function inferMatchExpressionNodeType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -4299,6 +4329,7 @@ function inferMatchExpressionNodeType(
   const optionalViewSubject = subjectViewOwner.byteLength > 0
     && stringStartsWith(subjectType, "Option<view ");
   const subjectOwnership = valueBindingOwnership(bindings, subjectRoot);
+  const lookup = lookedUpPlace(bindings, tree, subjectIndex, subjectType);
   if (
     storedViewEnum
     && (
@@ -4474,6 +4505,11 @@ function inferMatchExpressionNodeType(
     covered.push(variantName.copyBytes(0, variantName.byteLength));
     let armBindings = copyValueBindings(bindings);
     const armBindingIndex = armBindings.length;
+    let outsideViews = holdOutsideViews(inout armBindings);
+    if (outsideViews.length > 0 && matchIsStatement(arena, tree, index)) {
+      releaseHeldViews(outsideViews, inout armBindings);
+      outsideViews = Array<usize>();
+    }
     markRegionControlFlow(inout armBindings, "branch");
     if (borrowedMatch && subjectRoot.byteLength > 0) {
       borrowMatchValueBindingInPlace(inout armBindings, subjectRoot);
@@ -4491,6 +4527,7 @@ function inferMatchExpressionNodeType(
         shape.variants[variantIndex],
         borrowedMatch,
         subjectRoot,
+        lookup,
         inout armBindings,
         inout evidence
       );
@@ -4506,6 +4543,8 @@ function inferMatchExpressionNodeType(
       addValueBinding(inout armBindings, armSelectBinding, expectedType);
     }
     if (statements.length == 1) {
+      const leaves = endViewsOnLeaving(arena, statements[0], inout armBindings);
+      releaseUnusedViewBindings(arena, statements, 0, leaves ? 0 : armBindingIndex, inout armBindings);
       armType = try inferMatchArmStatementType(
         module,
         modules,
@@ -4525,6 +4564,7 @@ function inferMatchExpressionNodeType(
           evidence);
       }
     }
+    releaseHeldViews(outsideViews, inout armBindings);
     if (optionalViewSubject && subjectRoot.byteLength > 0) {
       setValueBindingOwnership(
         inout armBindings,
@@ -9769,6 +9809,8 @@ function inferSignatureCallType(
     );
   }
   let accesses = Array<NativeCallAccess>();
+  const read = viewsReadByArguments(modules, moduleIndex, arena, evidence.statement, tree, callIndex, argumentNodes,
+    signature, bindings);
   // An awaited hop's call runs on thread.main while its caller waits: its
   // arguments are lent across that suspension, as an async call's are.
   const suspends = signature.asynchronous
@@ -9830,7 +9872,7 @@ function inferSignatureCallType(
         inout evidence);
       try requireNoChildTaskLoanForMutation(module, tree, receiverAt, bindings, receiverRoot,
         receiverRoot, "mutate");
-      const liveView = liveViewBindingForStoragePath(bindings, receiverRoot, mutationPath);
+      const liveView = liveViewBesides(read, receiverRoot, mutationPath, inout bindings);
       if (liveView.byteLength > 0) {
         const action = receiverMode == "move" ? "move" : "mutate";
         throw resolutionError(
@@ -9926,11 +9968,7 @@ function inferSignatureCallType(
         try requireNoChildTaskLoanForMutation(module, tree, argumentDiagnosticNode(tree, nodeIndex),
           bindings, root, mutationPath, action);
       }
-      const liveView = childLoan ? "" : liveViewBindingForStoragePath(
-        bindings,
-        root,
-        mutationPath
-      );
+      const liveView = childLoan ? "" : liveViewBesides(read, root, mutationPath, inout bindings);
       if (liveView.byteLength > 0) {
         const action = capability == "move" ? "move" : "mutate";
         throw resolutionError(
@@ -12342,6 +12380,7 @@ function inferExpressionNodeKind(
     }
 
     let blockBindings = copyValueBindings(bindings);
+    preserveViewBindings(3, inout blockBindings);
     let movedCaptures = Array<String>();
     const capturesReady = try prepareExecutorCaptureBindings(
       module,
@@ -13861,6 +13900,7 @@ function inferExpressionNodeKind(
         "a value-producing block must `select` a value on every path", node.line, node.column);
     }
     let blockBindings = copyValueBindings(bindings);
+    preserveViewBindings(3, inout blockBindings);
     // An `unsafe` block is a value block whose statements may use the
     // operations `unsafe` allows.
     if (kind == ExpressionKind.unsafeExpression) {
@@ -13883,6 +13923,7 @@ function inferExpressionNodeKind(
         blockBindingIndex,
         inout blockBindings
       );
+      const heldViews = holdViewsUsedAfter(arena, statements, statementIndex + 1, inout blockBindings);
       const continues = try inferStatement(
         module,
         modules,
@@ -13893,6 +13934,7 @@ function inferExpressionNodeKind(
         inout evidence,
         expectedReturn
       );
+      releaseHeldViews(heldViews, inout blockBindings);
       if (!continues) {
         // Every path through this statement gave a value or left the
         // function; what follows it in the block cannot run.
@@ -13948,6 +13990,7 @@ function inferExpressionNodeKind(
     }
     const scopeStatements = copyIndices(node.statements);
     let scopeBindings = copyValueBindings(bindings);
+    preserveViewBindings(3, inout scopeBindings);
     openTaskLoanScope(inout scopeBindings);
     if (node.value.byteLength > 0) {
       const visible = valueBindingType(bindings, node.value);
@@ -14243,6 +14286,7 @@ function inferExpressionNodeKind(
     );
     try requireSettledExpressionType(module, tree, children[2], elseType);
     let bodyBindings = copyValueBindings(bindings);
+    preserveViewBindings(3, inout bodyBindings);
     markRegionControlFlow(inout bodyBindings, "loop");
     const selectedType = loopSelectExpectation(elseType, expectedType);
     const selectBinding = loopSelectTypeBindingName();
@@ -14313,6 +14357,7 @@ function inferExpressionNodeKind(
 
     const loopEntry = copyValueBindings(bindings);
     let bodyBindings = copyValueBindings(bindings);
+    preserveViewBindings(3, inout bodyBindings);
     markRegionControlFlow(inout bodyBindings, "loop");
     if (collectionHasLength(iterableType)) {
       const root = expressionStorageRootName(tree, children[1]);
@@ -14670,6 +14715,7 @@ function inferExpressionNodeKind(
     const outerEffects = evidence.closureEffectLog.length;
     const outerChanges = evidence.variableChanges.length;
     let closureBindings = copyValueBindings(bindings);
+    preserveViewBindings(3, inout closureBindings);
     addValueBinding(inout closureBindings, "__z_native_closure_scope", "");
     const closureRegionControlFlow = regionControlFlowBindingName();
     const inheritedRegionControlFlow = valueBindingType(
@@ -19564,6 +19610,184 @@ function recoverBindings(
     arena.nodes[index].nameColumn, name, mutableBinding, typeName, inout evidence);
 }
 
+// The views whose last use is in what a call is given by value. The call has
+// that before it changes anything.
+function viewsReadByArguments(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in arena: StatementArena,
+  statement: usize,
+  in tree: ExpressionTree,
+  callIndex: usize,
+  in argumentNodes: Array<usize>,
+  in signature: ModuleFunctionSignature,
+  in bindings: Array<NativeValueBinding>
+): Array<usize> {
+  let read = Array<usize>();
+  let index: usize = 0;
+  while (index < bindings.length) {
+    const binding = index;
+    index = index + 1;
+    if (!viewEndsHere(bindings, binding)
+      || !valueOfStatement(arena, statement, tree, bindings[binding].name)) continue;
+    const root = tree.root;
+    if (usesBindingBeside(arena, tree, root, callIndex, bindings[binding].name)) continue;
+    let used: usize = 0;
+    let done = true;
+    let position: usize = 0;
+    while (position < argumentNodes.length) {
+      const argument = argumentNodes[position];
+      if (expressionUsesBinding(arena, tree, argument, bindings[binding].name)) {
+        used = used + 1;
+        if (position >= signature.parameterTypes.length || position >= signature.parameterModes.length
+          || signature.parameterModes[position] != "value"
+          || closureUsesBinding(arena, tree, argument, bindings[binding].name)
+          || mayPointElsewhere(modules, moduleIndex, signature.parameterTypes[position])) done = false;
+      }
+      position = position + 1;
+    }
+    const callee = tree.nodes[callIndex].children[0];
+    if (done && used > 0 && !expressionUsesBinding(arena, tree, callee, bindings[binding].name)) read.push(binding);
+  }
+  return read;
+}
+
+// Whether a tree is all that a statement does, except for where an assignment
+// stores it, which must not use the binding.
+function valueOfStatement(in arena: StatementArena, statement: usize, in tree: ExpressionTree, in name: String): boolean {
+  if (statement == 0 || statement > arena.nodes.length) return false;
+  const node = view arena.nodes[statement - 1];
+  const offset = tree.nodes[tree.root].offset;
+  if (node.kind == StatementKind.assignmentStatement) {
+    return !syntaxIsAt(node.expression, offset) && syntaxIsAt(node.secondExpression, offset)
+      && !syntaxUsesBinding(arena, node.expression, name);
+  }
+  return (node.kind == StatementKind.expressionStatement || node.kind == StatementKind.variableStatement
+    || node.kind == StatementKind.returnStatement) && syntaxIsAt(node.expression, offset);
+}
+
+function syntaxIsAt(in syntax: Option<ExpressionSyntax>, offset: usize): boolean {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => return tree.nodes[tree.root].offset == offset;
+      none => return false;
+    }
+    none => return false;
+  }
+}
+
+// What follows a branch that leaves is not reached from it, so its uses don't
+// keep a view live in it. Gives whether the branch leaves.
+function endViewsOnLeaving(in arena: StatementArena, branch: usize, inout bindings: Array<NativeValueBinding>): boolean {
+  const left = passesLeft(arena, branch);
+  let index: usize = 0;
+  while (index < bindings.length) {
+    if (bindings[index].viewUsedPast <= left) bindings[index].viewUsedPast = 0;
+    index = index + 1;
+  }
+  return left > 0;
+}
+
+// How much a branch always leaves: 0 nothing, 1 this pass of the loop, 2 the
+// function.
+function passesLeft(in arena: StatementArena, index: usize): usize {
+  const kind = arena.nodes[index].kind;
+  if (kind == StatementKind.returnStatement || kind == StatementKind.throwStatement) return 2;
+  if (kind == StatementKind.breakStatement || kind == StatementKind.continueStatement) return 1;
+  const count = arena.nodes[index].children.length;
+  if (kind == StatementKind.blockStatement && count > 0) {
+    return passesLeft(arena, arena.nodes[index].children[count - 1]);
+  }
+  if (kind != StatementKind.ifStatement || count < 2) return 0;
+  const first = passesLeft(arena, arena.nodes[index].children[0]);
+  const second = passesLeft(arena, arena.nodes[index].children[1]);
+  return first < second ? first : second;
+}
+
+// Whether nothing after the statement being checked uses a view.
+function viewEndsHere(in bindings: Array<NativeValueBinding>, index: usize): boolean {
+  return bindings[index].viewOwner.byteLength > 0 && bindings[index].viewLive && bindings[index].viewUsedPast == 0
+    && bindings[index].ownership == NativeOwnershipState.available;
+}
+
+// The views that end with an assignment and that its target doesn't use.
+function viewsUnusedBy(
+  in arena: StatementArena, in target: ExpressionTree, in bindings: Array<NativeValueBinding>
+): Array<usize> {
+  const root = target.root;
+  let unused = Array<usize>();
+  let index: usize = 0;
+  while (index < bindings.length) {
+    if (viewEndsHere(bindings, index) && !expressionUsesBinding(arena, target, root, bindings[index].name)) {
+      unused.push(index);
+    }
+    index = index + 1;
+  }
+  return unused;
+}
+
+function liveViewError(
+  in module: ParsedModule, in target: ExpressionTree, in path: String, in name: String
+): ModuleResolveError {
+  return resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+    `cannot mutate "${path}" while view "${name}" is live`,
+    target.nodes[target.root].line, target.nodes[target.root].column);
+}
+
+// Whether a value can point into storage that something else owns.
+function mayPointElsewhere(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  const target = transparentTypeName(modules, moduleIndex, typeName);
+  if (target == "cstring" || stringStartsWith(target, "Slice<") || stringStartsWith(target, "Generator<")
+    || stringStartsWith(target, "Task<")) return true;
+  let visiting = Array<String>();
+  return typeContainsStoredView(modules, moduleIndex, target, visiting);
+}
+
+// Whether a closure written in the expression borrows a binding.
+function closureUsesBinding(in arena: StatementArena, in tree: ExpressionTree, index: usize, in name: String): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return expressionUsesBinding(arena, tree, index, name);
+  for (const child of tree.nodes[index].children) {
+    if (closureUsesBinding(arena, tree, child, name)) return true;
+  }
+  return false;
+}
+
+// The view that is still live over a place once those in `read` have ended.
+function liveViewBesides(
+  in read: Array<usize>, in owner: String, in path: String, inout bindings: Array<NativeValueBinding>
+): String {
+  for (const index of read) {
+    bindings[index].viewLive = false;
+  }
+  const live = liveViewBindingForStoragePath(bindings, owner, path);
+  for (const index of read) {
+    bindings[index].viewLive = true;
+  }
+  return live;
+}
+
+// A body inside an expression, a closure's or a value's, can't tell what the
+// rest of the expression uses: views from outside it stay live. Gives those
+// it marked.
+function holdOutsideViews(inout bindings: Array<NativeValueBinding>): Array<usize> {
+  let held = Array<usize>();
+  let index: usize = 0;
+  while (index < bindings.length) {
+    if (viewEndsHere(bindings, index)) {
+      bindings[index].viewUsedPast = 3;
+      held.push(index);
+    }
+    index = index + 1;
+  }
+  return held;
+}
+
+function releaseHeldViews(in held: Array<usize>, inout bindings: Array<NativeValueBinding>): void {
+  for (const index of held) {
+    if (index < bindings.length) bindings[index].viewUsedPast = 0;
+  }
+}
+
 // Checks one statement, and whether what follows it is reached. When the
 // evidence collects errors, one in the statement is recorded and the check
 // goes on after it.
@@ -19583,8 +19807,11 @@ function inferStatement(
   const known = statementErrorIsKnown(arena, index, false, bindings, evidence.report);
   const outer = evidence.report.inKnownError;
   evidence.report.inKnownError = known;
+  const outerStatement = evidence.statement;
+  evidence.statement = index + 1;
   const outcome = attempt checkStatement(module, modules, moduleIndex, arena, index, inout bindings,
     inout evidence, expectedReturn);
+  evidence.statement = outerStatement;
   evidence.report.inKnownError = outer;
   match (outcome) {
     success(continues) => {
@@ -20498,18 +20725,18 @@ function checkStatement(
                 inout evidence);
               try requireNoChildTaskLoanForMutation(module, tree, root, bindings, mutationRoot,
                 mutationPath, "mutate");
-              const liveView = liveViewBindingForStoragePath(
-                bindings,
-                mutationRoot,
-                mutationPath
-              );
-              if (liveView.byteLength > 0) throw resolutionError(
-                ModuleResolveErrorKind.typeMismatch,
-                module.path,
-                `cannot mutate "${mutationPath}" while view "${liveView}" is live`,
-                tree.nodes[root].line,
-                tree.nodes[root].column
-              );
+              // The value is ready before the place gives up what it had.
+              const read = viewsUnusedBy(arena, tree, bindings);
+              const readByValue = liveViewBindingForStoragePath(bindings, mutationRoot, mutationPath);
+              const liveView = liveViewBesides(read, mutationRoot, mutationPath, inout bindings);
+              if (liveView.byteLength > 0) throw liveViewError(module, tree, mutationPath, liveView);
+              if (readByValue.byteLength > 0) {
+                const stored = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, root,
+                  inout bindings, inout evidence);
+                if (mayPointElsewhere(modules, moduleIndex, stored)) {
+                  throw liveViewError(module, tree, mutationPath, readByValue);
+                }
+              }
             }
             if (tree.nodes[root].kind == ExpressionKind.identifierExpression) {
               assignmentBinding = tree.nodes[root].value.copyBytes(
@@ -21202,6 +21429,8 @@ function checkStatement(
     }
     let thenContinues = true;
     let elseContinues = true;
+    if (statementChildren.length > 0) endViewsOnLeaving(arena, statementChildren[0], inout thenBindings);
+    if (statementChildren.length > 1) endViewsOnLeaving(arena, statementChildren[1], inout elseBindings);
     if (statementChildren.length > 0) {
       thenContinues = try inferStatement(
         module,
@@ -21259,7 +21488,7 @@ function checkStatement(
     try inferStatementCondition(module, modules, moduleIndex, arena, index, inout bindings, inout evidence);
     const beforeLoop = copyValueBindings(bindings);
     let loopBindings = copyValueBindings(bindings);
-    preserveLoopViewBindings(inout loopBindings);
+    preserveViewBindings(2, inout loopBindings);
     markRegionControlFlow(inout loopBindings, "loop");
     const bodyEntry = copyValueBindings(loopBindings);
     const firstExit = evidence.loopExits.length;
@@ -21315,7 +21544,7 @@ function checkStatement(
     }
     const beforeLoop = copyValueBindings(bindings);
     let loopBindings = copyValueBindings(bindings);
-    preserveLoopViewBindings(inout loopBindings);
+    preserveViewBindings(2, inout loopBindings);
     markRegionControlFlow(inout loopBindings, "loop");
     const declared = loopBindings.length;
     const firstFailure = evidence.report.failures;
@@ -21559,6 +21788,18 @@ function expressionUsesBinding(
   index: usize,
   in name: String
 ): boolean {
+  return usesBindingBeside(arena, tree, index, tree.nodes.length, name);
+}
+
+// Whether the expression uses a binding outside of the part at `besides`.
+function usesBindingBeside(
+  in arena: StatementArena,
+  in tree: ExpressionTree,
+  index: usize,
+  besides: usize,
+  in name: String
+): boolean {
+  if (index == besides) return false;
   if (
     (
       tree.nodes[index].kind == ExpressionKind.identifierExpression
@@ -21568,7 +21809,7 @@ function expressionUsesBinding(
     && identifierLookupName(tree.nodes[index].value) == name
   ) return true;
   for (const child of tree.nodes[index].children) {
-    if (expressionUsesBinding(arena, tree, child, name)) return true;
+    if (usesBindingBeside(arena, tree, child, besides, name)) return true;
   }
   for (const statement of tree.nodes[index].statements) {
     if (statementUsesBinding(arena, statement, name)) return true;
@@ -22111,9 +22352,7 @@ function inferStatementSequence(
       inout evidence,
       expectedReturn
     );
-    for (const held of heldViews) {
-      if (held < bindings.length) bindings[held].viewLoopLive = false;
-    }
+    releaseHeldViews(heldViews, inout bindings);
     if (!continues) return false;
     position = position + 1;
   }
@@ -22132,7 +22371,7 @@ function holdViewsUsedAfter(
     if (
       bindings[bindingIndex].viewOwner.byteLength > 0
       && bindings[bindingIndex].viewLive
-      && !bindings[bindingIndex].viewLoopLive
+      && bindings[bindingIndex].viewUsedPast == 0
     ) {
       let usedAfter = false;
       let remaining = first;
@@ -22141,7 +22380,7 @@ function holdViewsUsedAfter(
         remaining = remaining + 1;
       }
       if (usedAfter) {
-        bindings[bindingIndex].viewLoopLive = true;
+        bindings[bindingIndex].viewUsedPast = 1;
         held.push(bindingIndex);
       }
     }
@@ -22320,13 +22559,14 @@ function checkStatementCondition(
   }
 }
 
-function preserveLoopViewBindings(
-  inout bindings: Array<NativeValueBinding>
-): void {
+// Keeps the views from outside a body live through it: the next pass of a
+// loop, the next call of a closure, or the rest of the expression that the
+// body is in may use them.
+function preserveViewBindings(past: usize, inout bindings: Array<NativeValueBinding>): void {
   let index: usize = 0;
   while (index < bindings.length) {
-    if (bindings[index].viewOwner.byteLength > 0 && bindings[index].viewLive) {
-      bindings[index].viewLoopLive = true;
+    if (bindings[index].viewOwner.byteLength > 0 && bindings[index].viewLive && bindings[index].viewUsedPast < past) {
+      bindings[index].viewUsedPast = past;
     }
     index = index + 1;
   }
@@ -22344,7 +22584,7 @@ function releaseUnusedViewBindings(
     if (
       bindings[bindingIndex].viewOwner.byteLength > 0
     ) {
-      let usedLater = bindings[bindingIndex].viewLoopLive;
+      let usedLater = bindings[bindingIndex].viewUsedPast > 0;
       let remaining = position;
       while (remaining < indices.length && !usedLater) {
         usedLater = statementUsesBinding(
