@@ -783,6 +783,9 @@ export struct LoweredStatement {
   streamAwait: usize = 0;
   // Where the source declares this local; 0 for one that lowering adds.
   declarationOffset: usize = 0;
+  // A return whose own closure gave it its type: a closure around that one
+  // leaves it alone.
+  closureReturn: boolean = false;
   // Declared ahead of this statement. They end with it, or with its block.
   querySlots: Array<LoweredQuerySlot> = Array<LoweredQuerySlot>();
   querySlotsEnd: boolean = false;
@@ -21030,7 +21033,7 @@ function lowerExpressionNode(
         if (resultType.kind == LoweredTypeKind.foreignObjCType) {
           labels.push(`__z_objc_class:${resultType.name}`);
         } else labels.push(loweredTypeIdentity(resultType));
-        labels.push(loweredTypeIdentity(returnType));
+        labels.push(copy tree.nodes[operationInput].labels[0]);
         labels.push(move errorName);
         labels.push("block");
         const pooled = pushExpression(
@@ -30577,106 +30580,21 @@ function resolveThreadCaptureBindingOffsets(
   }
 }
 
-function rewriteObjCPoolReturns(
-  in resultType: LoweredType,
+// Cleanup edges materialize a return temporary. Its type belongs to the closure
+// lowered from `start` on, never to the function that contains it, nor to a
+// closure inside it, which gave its own returns their type before.
+function typeClosureReturns(
   in returnType: LoweredType,
-  throwing: boolean,
   start: usize,
-  inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): void {
-  let statementIndex = start;
-  while (statementIndex < statements.length) {
-    if (
-      statements[statementIndex].kind
-        != LoweredStatementKind.returnStatement
-    ) {
-      statementIndex = statementIndex + 1;
-      continue;
+  let index = start;
+  while (index < statements.length) {
+    if (statements[index].kind == LoweredStatementKind.returnStatement && !statements[index].closureReturn) {
+      statements[index].type = Option.some(LoweredType({ kind: returnType.kind, name: copy returnType.name }));
+      statements[index].closureReturn = true;
     }
-    statements[statementIndex].type = Option.some(LoweredType({
-      kind: resultType.kind,
-      name: resultType.name.copyBytes(0, resultType.name.byteLength),
-    }));
-    const currentExpression = statements[statementIndex].expression;
-    match (currentExpression) {
-      some(existing) => {
-        if (
-          throwing
-          && expressions[existing].kind
-            == LoweredExpressionKind.enumPayloadValue
-          && expressions[existing].value == resultType.name
-        ) {
-          statementIndex = statementIndex + 1;
-          continue;
-        }
-        let payload = existing;
-        if (
-          expressions[existing].kind
-            == LoweredExpressionKind.enumPayloadValue
-          && expressions[existing].children.length == 1
-          && expressions[existing].value != returnType.name
-        ) payload = expressions[existing].children[0];
-        if (throwing) {
-          let children = Array<usize>();
-          children.push(payload);
-          let labels = Array<String>();
-          labels.push(
-            statements[statementIndex].labels.length > 0
-              && statements[statementIndex].labels[0] == "throw"
-              ? "failure"
-              : "success"
-          );
-          const wrapped = pushExpression(
-            inout expressions,
-            LoweredExpressionKind.enumPayloadValue,
-            resultType.name,
-            move children,
-            move labels
-          );
-          statements[statementIndex].expression = Option.some(wrapped);
-        } else statements[statementIndex].expression = Option.some(payload);
-      }
-      none => if (throwing) {
-        let labels = Array<String>();
-        labels.push("success");
-        labels.push("tagged");
-        const wrapped = pushExpression(
-          inout expressions,
-          LoweredExpressionKind.enumValue,
-          resultType.name,
-          Array<usize>(),
-          move labels
-        );
-        statements[statementIndex].expression = Option.some(wrapped);
-      }
-    }
-    statementIndex = statementIndex + 1;
-  }
-}
-
-function rewriteCallableBlockReturns(
-  in roots: Array<usize>,
-  in returnType: LoweredType,
-  inout statements: Array<LoweredStatement>
-): void {
-  for (const statementIndex of roots) {
-    if (
-      statements[statementIndex].kind
-        == LoweredStatementKind.returnStatement
-    ) {
-      // Cleanup edges materialize a return temporary. Its type belongs to
-      // the callable, never the function containing the closure expression.
-      statements[statementIndex].type = Option.some(LoweredType({
-        kind: returnType.kind,
-        name: returnType.name.copyBytes(0, returnType.name.byteLength),
-      }));
-    }
-    let children = Array<usize>();
-    for (const child of statements[statementIndex].children) {
-      children.push(child);
-    }
-    rewriteCallableBlockReturns(children, returnType, inout statements);
+    index = index + 1;
   }
 }
 
@@ -32205,9 +32123,7 @@ function completeClosureBlockBody(
   const closureReturnType = try lowerModuleTypeName(
     program, importedTypes, returnTypeName
   );
-  rewriteCallableBlockReturns(
-    loweredStatements, closureReturnType, inout statements
-  );
+  typeClosureReturns(closureReturnType, bodyStatementStart, inout statements);
   let parameter: usize = 0;
   let parameterNames = Array<String>();
   let parameterUses = Array<usize>();
@@ -32683,6 +32599,7 @@ function completeNativeClosureBlocks(
           if (
             statements[workerStatement].kind
               == LoweredStatementKind.returnStatement
+            && !statements[workerStatement].closureReturn
           ) {
             let returned = expressions.length;
             let payloadFreeSuccess = false;
@@ -32828,20 +32745,7 @@ function completeNativeClosureBlocks(
           expressions[expressionIndex].labels[1]
         );
       }
-      let workerReturnStatement = bodyStatementStart;
-      while (workerReturnStatement < statements.length) {
-        if (
-          statements[workerReturnStatement].kind
-            == LoweredStatementKind.returnStatement
-        ) statements[workerReturnStatement].type = Option.some(LoweredType({
-          kind: workerReturnType.kind,
-          name: workerReturnType.name.copyBytes(
-            0,
-            workerReturnType.name.byteLength
-          ),
-        }));
-        workerReturnStatement = workerReturnStatement + 1;
-      }
+      typeClosureReturns(workerReturnType, bodyStatementStart, inout statements);
       let placedExpression = bodyExpressionStart;
       while (placedExpression < expressions.length) {
         if (
@@ -32982,47 +32886,29 @@ function completeNativeClosureBlocks(
       let loweredStatements = Array<usize>();
       const bodyExpressionStart = expressions.length;
       const bodyStatementStart = statements.length;
+      const poolReturn = copy expressions[expressionIndex].labels[1];
+      const poolError = copy expressions[expressionIndex].labels[2];
+      const poolResult = poolError.byteLength > 0
+        ? `Result<${poolReturn}, ${poolError}>` : copy poolReturn;
+      const poolContext = poolError.byteLength > 0
+        ? CallableReturnContext({ resultType: copy poolResult })
+        : CallableReturnContext({ returnType: poolReturn });
       for (const source of sourceStatements) {
-        const lowered = try lowerStatement(
+        const lowered = try lowerStatementWithResult(
           program,
           importedTypes,
           evidence,
           arena,
           ownerName,
+          poolContext,
           source,
           inout expressions,
           inout statements
         );
         loweredStatements.push(lowered);
       }
-      const throwing = expressions[expressionIndex].labels[2].byteLength > 0;
-      let resultType = LoweredType({
-        kind: LoweredTypeKind.enumType,
-        name: expressions[expressionIndex].labels[0].copyBytes(
-          0,
-          expressions[expressionIndex].labels[0].byteLength
-        ),
-      });
-      if (!throwing) {
-        resultType = try lowerModuleTypeName(
-          program,
-          importedTypes,
-          expressions[expressionIndex].labels[1]
-        );
-      }
-      const returnType = try lowerModuleTypeName(
-        program,
-        importedTypes,
-        expressions[expressionIndex].labels[1]
-      );
-      rewriteObjCPoolReturns(
-        resultType,
-        returnType,
-        throwing,
-        bodyStatementStart,
-        inout expressions,
-        inout statements
-      );
+      const resultType = try lowerModuleTypeName(program, importedTypes, poolResult);
+      typeClosureReturns(resultType, bodyStatementStart, inout statements);
       const bodyExpressionEnd = expressions.length;
       let useOffset: usize = 0;
       if (sourceStatements.length > 0) {
@@ -33193,20 +33079,7 @@ function completeNativeClosureBlocks(
       importedTypes,
       expressions[expressionIndex].labels[2]
     );
-    let returnStatement = bodyStatementStart;
-    while (returnStatement < statements.length) {
-      if (
-        statements[returnStatement].kind
-          == LoweredStatementKind.returnStatement
-      ) statements[returnStatement].type = Option.some(LoweredType({
-        kind: mutexResultType.kind,
-        name: mutexResultType.name.copyBytes(
-          0,
-          mutexResultType.name.byteLength
-        ),
-      }));
-      returnStatement = returnStatement + 1;
-    }
+    typeClosureReturns(mutexResultType, bodyStatementStart, inout statements);
     let mutexLiveFlags = Array<LoweredLiveFlag>();
     const inherited = Array<LoweredCleanup>();
     const loopCleanups = Array<LoweredCleanup>();
@@ -47003,7 +46876,7 @@ function lowerInlinePlacedBlock(
   }
   let labels = Array<String>();
   labels.push(loweredTypeIdentity(returnType));
-  labels.push(loweredTypeIdentity(returnType));
+  labels.push(move returnName);
   labels.push("");
   labels.push("block");
   const block = pushExpression(inout output, LoweredExpressionKind.objectiveCAutoreleasePool,

@@ -7727,6 +7727,16 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // A struct held as a trait value: its Objective-C object is released with
       // it, whether the value is dropped, consumed, or moved out.
       ["tests/fixtures/native-objc-trait-structs.zs", "finished 59 true\nmoved 59\nleft false false false\n"],
+      // Each closure returns its own type: 2.75 came back as 2 when the closure
+      // around it returned an i32.
+      ["tests/fixtures/native-closures-in-closures.zs", [
+        "lock 2.75 3.5", "nothing a name that is long enough to be owned 5", "got 1",
+        "pool false", "inner 5000000000", "tried 61", "converted 2", "object 40", "worker 1",
+        "pool false", "inner 200000000000", "failed a name that is long enough to be owned 100", "converted 41",
+        "object 41", "worker 40",
+        "failed inner: a name that is long enough to be owned 95", "converted big 95",
+        "object a name that is long enough to be owned 95", "worker a name that is long enough to be owned 95", "",
+      ].join("\n")],
       // A type parameter that an Objective-C class bounds: no type met such a
       // bound, and the body could call methods on it but not read properties.
       ["tests/fixtures/native-objc-class-bounds.zs", [
