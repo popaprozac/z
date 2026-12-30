@@ -8181,6 +8181,9 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "z.objc 0: shelf_close failed without giving an error", "warned", "count 0: shelf -2", "check true true",
         "NSCocoaErrorDomain 260", "",
       ].join("\n").repeat(2)],
+      // A worker awaits calls that only the main thread may make, and that give
+      // back Objective-C objects. This wrote C that didn't compile.
+      ["tests/fixtures/native-awaited-objects.zs", "hello, worker\nQUIETLY\nworker!\nnothing\ntotal 144\n"],
       // What `out` and `inout` accept, and a null check's end at a call.
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",

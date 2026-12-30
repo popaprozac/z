@@ -17147,7 +17147,8 @@ function appendYieldFrameHelpers(
     if (resultCxx) output.append("  frame->result.reset();\n");
     // Result transfer and Z deinit do not destroy Clang's strong heap slots.
     // Clear these even after take_result disarms the Z-owned cleanup guard.
-    if (typeContainsObjectiveCStrongSlot(program, frameResult)) {
+    if (frameResult.kind == LoweredTypeKind.foreignObjCType) output.append("  frame->result = nil;\n");
+    else if (typeContainsObjectiveCStrongSlot(program, frameResult)) {
       output.append("  frame->result = (Z_");
       output.append(frameResult.name);
       output.append("){};\n");
@@ -17213,7 +17214,8 @@ function appendYieldFrameHelpers(
       } else {
         output.append("  *(");
         output.append(try cType(source.returnType));
-        output.append(` *)output = ((${name} *)task)->result;\n`);
+        output.append(parameterSlotPointer(source.returnType));
+        output.append(`)output = ((${name} *)task)->result;\n`);
       }
       if (resultNeedsDeinit) output.append(`  ((${name} *)task)->live_result = false;\n`);
     } else output.append("  (void)output;\n");
@@ -20266,7 +20268,8 @@ function appendCallableOwnerHelpers(
           }
           output.append("  *((");
           output.append(returnType);
-          output.append(" *)destination) = frame->result;\n");
+          output.append(parameterSlotPointer(functionType.returnType));
+          output.append(")destination) = frame->result;\n");
           if (resultNeedsDeinit) {
             output.append("  frame->live_result = false;\n");
           }
@@ -23911,7 +23914,8 @@ function appendAsyncMethodAwaitHelpers(
         }
         output.append("  *((");
         output.append(returnType);
-        output.append(" *)destination) = frame->result;\n");
+        output.append(parameterSlotPointer(functionType.returnType));
+        output.append(")destination) = frame->result;\n");
         if (resultNeedsDeinit) output.append("  frame->live_result = false;\n");
       }
       output.append("}\n\nstatic void ");
@@ -24885,7 +24889,8 @@ function appendThreadTaskRuntime(
       } else {
         output.append("  if (destination == NULL) abort();\n  *( (");
         output.append(nativeResultType);
-        output.append(" *)destination) = Z_");
+        output.append(parameterSlotPointer(resultType));
+        output.append(")destination) = Z_");
         output.append(taskName);
         output.append("_await(frame->worker);\n");
       }
