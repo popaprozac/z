@@ -9,5 +9,6 @@ declare module "./native-untyped-handles.h" {
   ): void throws _ { success 0; }
   export function ZCryptImport(in algorithm: _, out key: _ | null { deinit ZCryptDestroyKey; }): void throws _ { success 0; }
   export function ZCryptBits(in key: _): _;
+  export function ZTextParts(text: _, in between: _): _;
   export function ZCryptClose(move algorithm: _, flags: _ { fixed 0; }, level: _ { fixed -2; }): _;
 }

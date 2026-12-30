@@ -40,5 +40,6 @@ function main(): i32 {
   show("MD5");
   match (attempt closeEarly()) { success => {} failure(code) => console.log(`failed ${code}`); }
   console.log(`${native.ZTextUnits("héllo")}`);
+  console.log(`${native.ZTextParts("größe é und", "é")}`);
   return 0;
 }
