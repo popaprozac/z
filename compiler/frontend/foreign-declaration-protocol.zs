@@ -938,6 +938,7 @@ function appendConstant(
   if (
     sourceKind != "enum"
     && sourceKind != "variable"
+    && sourceKind != "extern"
     && sourceKind != "macro"
   ) {
     throw "foreign declaration stream contains an unknown constant source kind";

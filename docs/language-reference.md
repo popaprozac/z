@@ -6866,6 +6866,8 @@ Header-defined top-level `static const` scalar values are imported through the
 same typed constant surface. This includes SDK conventions such as AppKit's
 `NSModalResponseOK`; the Clang-derived typedef or builtin scalar type is kept,
 and generated native source references the symbolic declaration directly.
+So are `extern const` numbers, such as AppKit's `NSFontWeightBold`, whose values
+a library holds.
 Explicitly typedef-cast integer sentinels additionally participate in checked
 `fixed` facts as described above. Function-like macros, strings, aliases, and
 general constant expressions remain outside ordinary Z values.

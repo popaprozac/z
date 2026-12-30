@@ -74,4 +74,15 @@ static inline int zint_area(ZintReader reader, ZintAreaPointer area) {
 }
 static inline void zint_widen(ZintAreaPointer area) { area->width += 1; }
 
+// Numbers whose values a library holds, as this header does for its own. The
+// last may change, so it isn't a constant.
+extern const ZintCount zint_most;
+extern const ZintMark zint_first_mark;
+extern const double zint_ratio;
+extern int zint_opened;
+const ZintCount zint_most = 40;
+const ZintMark zint_first_mark = 7;
+const double zint_ratio = 1.5;
+int zint_opened = 0;
+
 #endif
