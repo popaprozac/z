@@ -2610,7 +2610,7 @@ function appendAsyncTailImmediateReturn(
         depth
       );
       appendIndent(inout output, depth);
-      output.append("frame->result = ");
+      if (functionType.returnType.kind != LoweredTypeKind.voidType) output.append("frame->result = ");
       try appendExpression(inout output, declaration, expression);
       output.append(";\n");
       appendBorrowedTemporaryCleanups(
@@ -9322,6 +9322,15 @@ function appendExpressionItself(
   if (
     declaration.expressions[index].kind == LoweredExpressionKind.enumPayloadValue
   ) {
+    if (declaration.expressions[index].labels.length == 2 && declaration.expressions[index].labels[1] == "void"
+      && declaration.expressions[index].children.length == 1) {
+      const result = view declaration.expressions[index].value;
+      output.append("(");
+      const call = declaration.expressions[index].children[0];
+      try appendExpression(inout output, declaration, call);
+      output.append(`, (Z_${result}){.tag = Z_${result}Tag_success})`);
+      return;
+    }
     if (
       declaration.expressions[index].labels.length != 1
       || declaration.expressions[index].children.length != 1
@@ -15812,9 +15821,14 @@ function appendYieldFrameStatement(
       some(value) => {
         try appendBorrowedTemporaryInitializers(inout output, declaration, value, depth);
         appendIndent(inout output, depth);
-        appendYieldFrameStoreStart(inout output, program, declaration.returnType, "result");
-        try appendYieldFrameReturnedValue(inout output, program, declaration, value);
-        appendYieldFrameStoreEnd(inout output, program, declaration.returnType);
+        if (declaration.returnType.kind == LoweredTypeKind.voidType) {
+          try appendExpression(inout output, declaration, value);
+          output.append(";\n");
+        } else {
+          appendYieldFrameStoreStart(inout output, program, declaration.returnType, "result");
+          try appendYieldFrameReturnedValue(inout output, program, declaration, value);
+          appendYieldFrameStoreEnd(inout output, program, declaration.returnType);
+        }
         appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
       }
       none => {}

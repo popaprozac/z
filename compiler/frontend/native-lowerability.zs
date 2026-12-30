@@ -3859,12 +3859,13 @@ function validateNativeBody(
         some(iterable) => match (in iterable.tree) {
           some(tree) => {
             const root = tree.root;
-            const iterableType = resolvedExpressionType(
+            const writtenType = resolvedExpressionType(
               graph,
               moduleIndex,
               tree,
               root
             );
+            const iterableType = transparentTypeName(graph.modules, moduleIndex, writtenType);
             if (stepped || stringStartsWith(iterableType, "Generator<")) {
               try validateSteppedPlace(path, tree, statement.line, statement.column);
             }

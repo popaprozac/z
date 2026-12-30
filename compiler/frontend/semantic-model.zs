@@ -132,6 +132,12 @@ export struct ModuleClosureCaptures {
   assignable: Array<String> = Array<String>();
 }
 
+// From a local's name to the end of its initializer.
+export struct ModuleInitializerScope {
+  offset: usize;
+  endOffset: usize;
+}
+
 // A checked closure: where it starts and its body ends, and its parameters'
 // names, checked types and positions. Each name bound inside it, a parameter
 // or a local, is scoped to it: lowering resolves names as the check did.
@@ -262,6 +268,9 @@ export struct ModuleSemanticEvidence {
   matchSubjectTypes: Array<ModuleMatchSubjectType> = Array<ModuleMatchSubjectType>();
   closureCaptures: Array<ModuleClosureCaptures> = Array<ModuleClosureCaptures>();
   closureScopes: Array<ModuleClosureScope> = Array<ModuleClosureScope>();
+  // The initializers that bind the name they are for, as in
+  // `const n = match (o) { some(n) => n; none => 0; };`.
+  initializerScopes: Array<ModuleInitializerScope> = Array<ModuleInitializerScope>();
   defaultArguments: Array<ModuleDefaultArguments> = Array<ModuleDefaultArguments>();
   // Async requirements this module awaits through a trait value, keyed
   // `traitModule:traitSymbol:requirement`; and, once every module is checked,

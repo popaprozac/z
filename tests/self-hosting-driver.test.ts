@@ -5386,6 +5386,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(utf16CountRun.status, 1);
   assert.match(utf16CountRun.stderr, /String\.byteToUtf16 expects 1 to 2 argument\(s\), received 0/);
+  // Values where programs put them: a call's list taken apart or indexed, a
+  // function value called where it is made, a name its own `match` reuses,
+  // `return f();` where `f` gives nothing, and types spelled as aliases.
+  const everydayFixture = resolve(projectRoot, "tests/fixtures/native-everyday-values");
+  const everydayRun = spawnSync(driver, ["run", `${everydayFixture}.zs`], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(everydayRun.status, 0, everydayRun.stderr);
+  assert.equal(everydayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(`${everydayFixture}.txt`, "utf8"));
   // `viewBytes` looks at part of a text without copying it, and a function can
   // return such a view: Stage 0 has neither. Its range is checked as the one
   // of `copyBytes` is.
@@ -17120,10 +17130,19 @@ test("checks and runs overloaded functions through the standalone native driver"
         "help: call it in a closure, as in (value) => try io.stdout.write(value)"],
       ['import embed from "std/embed";', "const f = embed.bytes;", ":3:19", "embed.bytes", ""],
       ['import { thread } from "std/thread";', "const f = thread.spawn;", ":3:20", "thread.spawn", ""],
+      ['import { sleep } from "std/time";', "const f = sleep;", ":3:13", "sleep",
+        "help: call it in a closure, as in (milliseconds) => sleep(milliseconds)"],
+      ['import { delay } from "std/time";', "const f = delay;", ":3:13", "delay", ""],
     ] as const).map(([header, line, position, spelled, help]): [string, string[]] =>
       [`${header}\nfunction main(): i32 {\n  ${line}\n  return 0;\n}`,
         [`${position}: error[Z0501]: ${spelled} is provided by the compiler and can't be used as a function value`,
           ...(help ? [help] : [])]]),
+    // Only a function value can be called, and a loop needs a list that is
+    // stored, not one a call has just made.
+    ["function one(): i32 { return 1; }\nfunction main(): i32 {\n  return one()();\n}",
+      [':3:15: error: a value of type "i32" is not callable']],
+    ["function pair(): i32[2] { return [1, 2]; }\nfunction main(): i32 {\n  for (const n of pair()) { return n; }\n  return 0;\n}",
+      [":3:23: error[Z0310]: for...of requires stored collection storage"]],
     // `thread` and `scheduler` have only their own members, and no value
     // holds the executor `thread.main`.
     ...([

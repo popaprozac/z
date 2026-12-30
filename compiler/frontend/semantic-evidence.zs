@@ -769,6 +769,13 @@ export function iteratorStepKey(offset: usize): usize {
   return 2305843009213693952 + offset;
 }
 
+// Where a `for` loop over a collection whose type is written as an alias
+// records the collection itself: the statement's offset, lifted above any
+// source offset and below the narrowed-read keys.
+export function loopCollectionKey(offset: usize): usize {
+  return 2533274790395904 + offset;
+}
+
 // Where a read of a local that `instanceof` narrowed records the proved
 // class: the identifier's offset, lifted above any source offset and below
 // the iterator keys. The local's storage keeps its declared type, so

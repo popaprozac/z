@@ -106,6 +106,7 @@ import {
   operandTypeKey,
   vectorOperandKey,
   iteratorStepKey,
+  loopCollectionKey,
   narrowedReadKey,
   narrowedTraitKey,
   constructedTypeKey,
@@ -419,6 +420,7 @@ import {
   ModuleOptionalAccessType,
   ModuleClosureCaptures,
   ModuleClosureScope,
+  ModuleInitializerScope,
   ModuleDefaultArguments,
   ModuleObjCProtocolMethodResolution,
   ModuleObjCAdapterResolution,
@@ -626,6 +628,18 @@ function builtinTypeName(
     some(_) => copy typeName;
     none => actual;
   };
+}
+
+// The collection a loop's type is an alias of, or the type itself.
+function iterableTypeName(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): String {
+  if (stringStartsWith(typeName, "view ")) {
+    const target = typeName.copyBytes(5, typeName.byteLength);
+    const actual = iterableTypeName(modules, moduleIndex, target);
+    return `view ${actual}`;
+  }
+  const actual = transparentTypeName(modules, moduleIndex, typeName);
+  const element = iterationElementType(actual);
+  return element.byteLength > 0 || collectionHasLength(actual) ? copy actual : copy typeName;
 }
 
 function shownTypeName(in typeName: String): String {
@@ -1622,6 +1636,26 @@ function recordClosureScope(
   } else {
     evidence.closureScopes.push(move entry);
   }
+}
+
+// Notes a local whose initializer binds the local's own name. Its bindings
+// are the newest ones recorded.
+function recordInitializerScope(in arena: StatementArena, index: usize, inout evidence: ModuleSemanticEvidence): void {
+  const offset = arena.nodes[index].nameOffset;
+  const endOffset = arena.nodes[index].endOffset;
+  let bound = false;
+  let candidate = evidence.bindingResolutions.length;
+  while (candidate > 0) {
+    candidate = candidate - 1;
+    const bindingOffset = evidence.bindingResolutions[candidate].offset;
+    if (bindingOffset < offset) break;
+    if (bindingOffset > offset && bindingOffset < endOffset
+      && evidence.bindingResolutions[candidate].name == arena.nodes[index].name) {
+      bound = true;
+      break;
+    }
+  }
+  if (bound) evidence.initializerScopes.push(ModuleInitializerScope({ offset, endOffset }));
 }
 
 function closureCaptureNames(
@@ -4369,7 +4403,7 @@ function inferMatchExpressionNodeType(
 ): String throws ModuleResolveError {
   const children = copyIndices(tree.nodes[index].children);
   if (children.length == 0) return "";
-  const subjectType = try inferExpressionNodeType(
+  const writtenSubject = try inferExpressionNodeType(
     module,
     modules,
     moduleIndex,
@@ -4379,8 +4413,9 @@ function inferMatchExpressionNodeType(
     inout bindings,
     inout evidence
   );
-  try requireSettledExpressionType(module, tree, children[0], subjectType);
-  if (subjectType.byteLength == 0) return "";
+  try requireSettledExpressionType(module, tree, children[0], writtenSubject);
+  if (writtenSubject.byteLength == 0) return "";
+  const subjectType = builtinTypeName(modules, moduleIndex, writtenSubject);
   const subjectIndex = children[0];
   recordExpressionResolution(
     modules,
@@ -11326,6 +11361,14 @@ function recordDefaultArguments(
   evidence.defaultArguments.push(ModuleDefaultArguments({ endOffset, helpers, types }));
 }
 
+// Whether an expression of this kind makes a function value for the call that
+// calls it, as `make()()` does, where a name or an element has one stored.
+function makesCallee(kind: ExpressionKind): boolean {
+  return kind == ExpressionKind.callExpression || kind == ExpressionKind.closureExpression
+    || kind == ExpressionKind.conditionalExpression || kind == ExpressionKind.tryExpression
+    || kind == ExpressionKind.awaitExpression;
+}
+
 function inferUnclassifiedCallArguments(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -12905,6 +12948,15 @@ function inferExpressionNodeKind(
       "expect must be called and completed with a matcher");
     if (namesTestImport(module, tree, index, bindings, "fail")) throw testUseError(module, tree, index,
       "fail must be called with a failure message");
+    if (kind == ExpressionKind.identifierExpression) {
+      if (importedStandardType(module, lookup, "std/time", "sleep")) {
+        throw providedCallValueError(module, tree, index, lookup,
+          `call it in a closure, as in (milliseconds) => ${lookup}(milliseconds)`);
+      }
+      if (importedStandardType(module, lookup, "std/time", "delay")) {
+        throw providedCallValueError(module, tree, index, lookup, "");
+      }
+    }
     if (namesBuildImport(module, tree, index, bindings)) {
       throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0501", module.path,
         "`build` from std/build is not a value; read one of its facts, such as `build.release`",
@@ -16517,11 +16569,14 @@ function inferExpressionNodeKind(
       }
       none => {}
     }
-    if (tree.nodes[calleeIndex].kind == ExpressionKind.indexExpression) {
-      // An element of a closure array, called where it stands (`items[0]()`).
+    const calleeKind = tree.nodes[calleeIndex].kind;
+    if (calleeKind == ExpressionKind.indexExpression || makesCallee(calleeKind)) {
+      // An element of a closure array, called where it stands (`items[0]()`),
+      // or a function value made for the call (`make()()`).
       const elementType = try inferExpressionNodeType(
         module, modules, moduleIndex, arena, tree, calleeIndex, inout bindings, inout evidence
       );
+      try requireSettledExpressionType(module, tree, calleeIndex, elementType);
       const callableElementType = transparentTypeName(modules, moduleIndex, elementType);
       match (nativeFunctionSignature(callableElementType)) {
         some(signature) => {
@@ -16536,7 +16591,15 @@ function inferExpressionNodeKind(
             evidence);
           return callType;
         }
-        none => {}
+        none => {
+          if (callableElementType.byteLength > 0 && makesCallee(calleeKind)) throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch,
+            module.path,
+            `a value of type "${sourceTypeDisplayName(modules, moduleIndex, elementType)}" is not callable`,
+            tree.nodes[index].line,
+            tree.nodes[index].column
+          );
+        }
       }
     }
     if (tree.nodes[calleeIndex].kind == ExpressionKind.identifierExpression) {
@@ -20766,6 +20829,7 @@ function checkStatement(
         stored,
         inout evidence
       );
+      recordInitializerScope(arena, index, inout evidence);
     }
     match (in arena.nodes[index].expression) {
       some(expression) => {
@@ -22346,7 +22410,12 @@ function checkLoopHeader(
   let iterableType = "";
   match (in arena.nodes[index].expression) {
     some(iterable) => {
-      iterableType = try inferExpressionType(module, modules, moduleIndex, arena, iterable, inout bindings, inout evidence);
+      const writtenIterable = try inferExpressionType(module, modules, moduleIndex, arena, iterable, inout bindings, inout evidence);
+      iterableType = iterableTypeName(modules, moduleIndex, writtenIterable);
+      if (iterableType != writtenIterable) {
+        recordValueResolutionAt(modules, moduleIndex, loopCollectionKey(arena.nodes[index].offset),
+          arena.nodes[index].line, arena.nodes[index].column, iterableType, inout evidence);
+      }
       elementType = iterationElementType(iterableType);
       // The collection stays borrowed for the complete iteration body, even
       // when an individual scalar element is copied into its loop binding.
@@ -22572,7 +22641,14 @@ function requireStoredCollection(
   node: usize,
   in iterableType: String
 ): void throws ModuleResolveError {
-  if (!collectionHasLength(iterableType)) return;
+  if (!collectionHasLength(iterableType)) {
+    // A fixed array may also be a literal.
+    const fixed = match (fixedArrayShape(iterableType)) {
+      some(_) => true;
+      none => false;
+    };
+    if (!fixed || tree.nodes[node].kind == ExpressionKind.arrayExpression) return;
+  }
   const stored = expressionStorageRootName(tree, node);
   if (stored.byteLength > 0) return;
   // A `match` value or a propagated call runs ahead of the loop into a

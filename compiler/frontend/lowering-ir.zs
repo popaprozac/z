@@ -124,7 +124,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -1657,6 +1657,12 @@ function enumIndex(in program: Program, in name: String): Option<usize> {
     index = index + 1;
   }
   return Option<usize>.none;
+}
+
+// The enum a name in the source stands for: its own, or an alias of it.
+function namedEnumIndex(in program: Program, in name: String): Option<usize> {
+  const target = resolvedLocalTypeAlias(program, name);
+  return enumIndex(program, target);
 }
 
 function enumHasPayload(in program: Program, index: usize): boolean {
@@ -7041,6 +7047,19 @@ function contextualReturnTypeName(
   return ownerReturnTypeName(program, ownerName);
 }
 
+// How a returned value becomes a success. One that gives nothing, as in
+// `return f();` in a `void throws` function, is a call to make first.
+function successLabels(in result: LoweredEnum): Array<String> {
+  for (const variant of result.variants) {
+    if (variant.name != "success") continue;
+    match (in variant.payload) {
+      some(_) => {}
+      none => return Array<String>("success", "void");
+    }
+  }
+  return Array<String>("success");
+}
+
 function contextualThrowingFunctionResult(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -9717,6 +9736,28 @@ function takeReference(in type: LoweredType, value: usize, inout output: Array<L
   if (type.kind == LoweredTypeKind.foreignHandleType) label = "foreign";
   return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
     type.name, Array<usize>(taken), Array<String>(label));
+}
+
+// A function value made for the call that calls it, as `make()()` does. The
+// statement holds it, and gives it back after.
+function lowerMadeCallee(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  calleeInput: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const typeName = match (resolvedExpressionTypeName(evidence, tree, calleeInput)) {
+    some(name) => name;
+    none => throw "native lowering lost the type of a called value";
+  };
+  const type = try lowerModuleTypeName(program, importedTypes, typeName);
+  const made = try lowerExpressionExpected(program, importedTypes, evidence, tree, calleeInput, typeName, inout output);
+  if (heldByPreludeLocal(output, made)) return made;
+  const owned = wrapOwnedStorageType(program, importedTypes, tree, calleeInput, type, made, inout output);
+  return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+    type.name, Array<usize>(owned), Array<String>("shared"));
 }
 
 // The call after `?.` can empty the Option its payload was read from, so it
@@ -13206,9 +13247,9 @@ function lendConvertedHandle(
 
 // `fill(inout values, 7)` where the parameter is a Slice and `values` an
 // array: the array's storage is lent as a Slice the caller holds for the
-// call, so the callee writes the array's own elements. Any other `inout`
-// argument is returned as it is.
-function lendInoutSlice(
+// call, so the callee writes the array's own elements. An `in` parameter takes
+// the address of a Slice too. Any other argument is returned as it is.
+function lendHeldSlice(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
@@ -13218,10 +13259,15 @@ function lendInoutSlice(
   value: usize,
   inout output: Array<LoweredExpression>
 ): usize throws String {
+  const sliceTypeName = resolvedLocalTypeAlias(program, parameterType);
+  if (output[value].kind == LoweredExpressionKind.arraySlice
+    || output[value].kind == LoweredExpressionKind.staticBytesSlice) {
+    const lentType = try lowerModuleTypeName(program, importedTypes, sliceTypeName);
+    return lendCleanupFreeTemporary(lentType.name, value, inout output);
+  }
   if (tree.nodes[argumentInput].kind != ExpressionKind.argumentReferenceExpression
     || tree.nodes[argumentInput].children.length != 1) return value;
   const lentInput = tree.nodes[argumentInput].children[0];
-  const sliceTypeName = resolvedLocalTypeAlias(program, parameterType);
   const projected = try lowerSliceArgument(program, importedTypes, evidence, tree, lentInput,
     sliceTypeName, value, inout output);
   if (projected == value) return value;
@@ -13334,6 +13380,20 @@ function expressionIsTextView(
 ): boolean {
   return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
     some(typeName) => typeName == "view String";
+    none => false;
+  };
+}
+
+// Whether an expression gives a view, which C holds as an address.
+function expressionIsPointerView(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize
+): boolean {
+  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
+    some(typeName) => isPointerViewTypeName(typeName);
     none => false;
   };
 }
@@ -14897,8 +14957,13 @@ function resolvedStaticMethodOwnerType(
         ));
       argumentIndex = argumentIndex + 1;
     }
+    // `Hold<i32>.make(8)` spells the arguments that `Hold.make(8)` infers.
+    const ownerBase = match (genericTypeShape(sourceOwner)) {
+      some(generic) => copy generic.base;
+      none => copy sourceOwner;
+    };
     const concreteOwner = concreteGenericTypeName(
-      sourceOwner,
+      ownerBase,
       ownerTypeArguments
     );
     const concrete = attempt lowerModuleTypeName(
@@ -16698,12 +16763,15 @@ function annotatedBindingTypeInArena(
   }
 }
 
-// Closures are the only scopes a name may be bound again in. A binding inside
-// one is out of scope outside it; a closure's own position is outside it, as
-// its captures are named there.
+// A name may be bound again in a closure, and in the initializer of the local
+// it names. A binding inside one is out of scope outside it; a closure's own
+// position is outside it, as its captures are named there.
 function closureHidesBinding(in evidence: ModuleSemanticEvidence, bindingOffset: usize, useOffset: usize): boolean {
   for (const extent of evidence.closureScopes) {
     if (closureScopeHolds(extent, bindingOffset) && !closureScopeHolds(extent, useOffset)) return true;
+  }
+  for (const extent of evidence.initializerScopes) {
+    if (extent.offset < bindingOffset && bindingOffset < extent.endOffset && useOffset >= extent.endOffset) return true;
   }
   return false;
 }
@@ -19676,10 +19744,10 @@ function lowerDirectAsyncFunctionCall(
     const sliceTypeName = resolvedLocalTypeAlias(program, resolution.parameterTypes[argument]);
     value = try lowerSliceArgument(program, importedTypes, evidence, tree,
       argumentInput, sliceTypeName, value, inout output);
-    // An array lent as an `inout` Slice, as in a plain call. The caller
+    // An array lent as an `in` or `inout` Slice, as in a plain call. The caller
     // holds the view for the child: in its frame, or in `main`'s statement.
-    if (resolution.parameterModes[argument] == "inout") {
-      value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+    if (resolution.parameterModes[argument] == "inout" || resolution.parameterModes[argument] == "in") {
+      value = try lendHeldSlice(program, importedTypes, evidence, tree, argumentInput,
         resolution.parameterTypes[argument], value, inout output);
     }
     value = try holdAwaitedPlace(program, importedTypes, evidence, tree, argumentInput,
@@ -21560,7 +21628,7 @@ function lowerExpressionNode(
       Array<String>()
     );
     output[chosen].resultView = expectedTypeName == "view String"
-      || expressionIsTextView(program, importedTypes, evidence, tree, tree.nodes[index].children[1]);
+      || expressionIsPointerView(program, importedTypes, evidence, tree, tree.nodes[index].children[1]);
     return chosen;
   }
   if (tree.nodes[index].kind == ExpressionKind.spawnExpression) {
@@ -24202,14 +24270,9 @@ function lowerExpressionNode(
               if (stored && argument == 2) {
                 match (genericTypeShape(receiverValueTypeName)) {
                   some(generic) => {
-                    if (
-                      generic.arguments.length == 2
-                      && (
-                        buildsBareOption(tree, argumentInput)
-                        || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                          argumentInput, generic.arguments[1])
-                      )
-                    ) storedType = copy generic.arguments[1];
+                    if (generic.arguments.length == 2 && builtFromExpectedType(
+                      program, importedTypes, evidence, tree, argumentInput, generic.arguments[1]
+                    )) storedType = copy generic.arguments[1];
                   }
                   none => {}
                 }
@@ -24228,7 +24291,9 @@ function lowerExpressionNode(
                   inout output
                 );
               }
-              if (stored) {
+              if (storedType.byteLength > 0) {
+                value = try wrapOwnedStorage(program, importedTypes, tree, argumentInput, storedType, value, inout output);
+              } else if (stored) {
                 match (evidenceResolvedExpressionTypeName(
                   program,
                   importedTypes,
@@ -24556,21 +24621,7 @@ function lowerExpressionNode(
               none => {}
             }
             let argument: usize = 0;
-            let traitElement = false;
-            match (expectedTraitType(program, importedTypes, elementTypeName)) {
-              some(_) => traitElement = true;
-              none => {}
-            }
-            if (
-              buildsBareOption(tree, argumentInput)
-              // A closure literal is built from the element's function type.
-              || tree.nodes[argumentInput].kind == ExpressionKind.closureExpression
-              // So is the value of a function named by an identifier.
-              || namesFunctionForFunctionType(program, importedTypes, evidence, tree,
-                argumentInput, elementTypeName)
-              // An implementor becomes the trait value the array holds.
-              || traitElement
-            ) {
+            if (builtFromExpectedType(program, importedTypes, evidence, tree, argumentInput, elementTypeName)) {
               argument = try lowerExpressionExpected(program, importedTypes, evidence, tree,
                 argumentInput, elementTypeName, inout output);
             } else {
@@ -24828,7 +24879,7 @@ function lowerExpressionNode(
           }
           none => {}
         }
-        match (enumIndex(program, enumName)) {
+        match (namedEnumIndex(program, enumName)) {
           some(declarationIndex) => {
             for (const variant of program.enums[declarationIndex].variants) {
               if (variant.name == tree.nodes[calleeInput].value) {
@@ -25962,8 +26013,8 @@ function lowerExpressionNode(
           )
         ) markMutableStorage(inout output, value);
         if (parameterModes.length >= argument && parameterTypes.length >= argument
-          && parameterModes[argument - 1] == "inout") {
-          value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+          && (parameterModes[argument - 1] == "inout" || parameterModes[argument - 1] == "in")) {
+          value = try lendHeldSlice(program, importedTypes, evidence, tree, argumentInput,
             parameterTypes[argument - 1], value, inout output);
         }
         if (
@@ -26180,15 +26231,10 @@ function lowerExpressionNode(
           );
         }
       }
+    } else if (tree.nodes[calleeInput].kind == ExpressionKind.indexExpression) {
+      callee = try lowerExpression(program, importedTypes, evidence, tree, calleeInput, inout output);
     } else {
-      callee = try lowerExpression(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        calleeInput,
-        inout output
-      );
+      callee = try lowerMadeCallee(program, importedTypes, evidence, tree, calleeInput, inout output);
     }
     if (
       standardTarget.byteLength == 0
@@ -26371,8 +26417,9 @@ function lowerExpressionNode(
         )
       ) markMutableStorage(inout output, value);
       if (parameterModes.length >= argument && parameterTypes.length >= argument
-        && parameterModes[argument - 1] == "inout") {
-        value = try lendInoutSlice(program, importedTypes, evidence, tree, argumentInput,
+        && (parameterModes[argument - 1] == "inout"
+          || (parameterModes[argument - 1] == "in" && foreignTarget.byteLength == 0))) {
+        value = try lendHeldSlice(program, importedTypes, evidence, tree, argumentInput,
           parameterTypes[argument - 1], value, inout output);
       }
       if (
@@ -26841,6 +26888,12 @@ function lowerExpressionNode(
       receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
         receiverType.name, Array<usize>(receiver), Array<String>());
     }
+    if (receiverType.kind == LoweredTypeKind.fixedArrayType && !receiverView
+      && !heldByPreludeLocal(output, receiver) && startsAtCall(tree, receiverInput)) {
+      receiver = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary, receiverType.name,
+        Array<usize>(receiver), Array<String>(moduleTypeNeedsCleanup(program, importedTypes, receiverType)
+          ? "discarded" : "cleanup-free"));
+    }
     const offsetInput = tree.nodes[index].children[1];
     const offset = try lowerExpression(
       program,
@@ -27220,7 +27273,7 @@ function lowerExpressionNode(
         }
         none => {}
       }
-      match (enumIndex(program, tree.nodes[receiverInput].value)) {
+      match (namedEnumIndex(program, tree.nodes[receiverInput].value)) {
         some(declarationIndex) => {
           for (const variant of program.enums[declarationIndex].variants) {
             if (variant.name == tree.nodes[index].value) {
@@ -27646,6 +27699,25 @@ function namesFunctionForFunctionType(
     some(_) => return false;
     none => return true;
   }
+}
+
+// Whether a value stored in a collection can only be made from the type of
+// what the collection holds: an Option without its type, a closure written in
+// place, a function's name, or an implementor that becomes a trait value.
+function builtFromExpectedType(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in expectedTypeName: String
+): boolean {
+  if (buildsBareOption(tree, input) || tree.nodes[input].kind == ExpressionKind.closureExpression) return true;
+  match (expectedTraitType(program, importedTypes, expectedTypeName)) {
+    some(_) => return true;
+    none => {}
+  }
+  return namesFunctionForFunctionType(program, importedTypes, evidence, tree, input, expectedTypeName);
 }
 
 // The trait an expected type names, when it is a Z trait value. A nullable or
@@ -28132,7 +28204,7 @@ function lowerExpressionExpected(
         Array<String>()
       );
       output[chosen].resultView = expectedTypeName == "view String"
-        || expressionIsTextView(program, importedTypes, evidence, tree, thenInput);
+        || expressionIsPointerView(program, importedTypes, evidence, tree, thenInput);
       return chosen;
     }
   }
@@ -28626,6 +28698,13 @@ function lowerExpressionExpected(
               let typeName = "";
               if (output[scan].labels.length > 0 && output[scan].labels[0].byteLength > 0) {
                 typeName = copy output[scan].labels[0];
+                // A list lent as a Slice is captured as the list it is.
+                if (stringStartsWith(typeName, "Slice<")) {
+                  match (namedValueTypeName(program, evidence, "", candidate, closureOffset)) {
+                    some(name) => typeName = move name;
+                    none => {}
+                  }
+                }
               } else {
                 typeName = match (namedValueTypeName(program, evidence, "", candidate, closureOffset)) {
                   some(name) => name;
@@ -30440,8 +30519,7 @@ function lowerValueDestination(
       some(declaration) => {
         let children = Array<usize>();
         children.push(value);
-        let labels = Array<String>();
-        labels.push("success");
+        const labels = successLabels(declaration);
         returnedValue = pushExpression(
           inout expressions,
           LoweredExpressionKind.enumPayloadValue,
@@ -30534,6 +30612,8 @@ function lowerValueArmStatement(
   if (
     arena.nodes[index].kind == StatementKind.returnStatement
     || arena.nodes[index].kind == StatementKind.throwStatement
+    || arena.nodes[index].kind == StatementKind.breakStatement
+    || arena.nodes[index].kind == StatementKind.continueStatement
   ) {
     return try lowerStatementWithResult(
       program,
@@ -31223,6 +31303,16 @@ function makesUnownedText(in tree: ExpressionTree, input: usize): boolean {
   if (kind != ExpressionKind.conditionalExpression || tree.nodes[input].children.length != 3) return false;
   return makesUnownedText(tree, tree.nodes[input].children[1])
     || makesUnownedText(tree, tree.nodes[input].children[2]);
+}
+
+// Whether a place reads what a call or an await made: `f()`, `f().pair`.
+function startsAtCall(in tree: ExpressionTree, input: usize): boolean {
+  let place = input;
+  while ((tree.nodes[place].kind == ExpressionKind.memberExpression && tree.nodes[place].children.length == 1)
+    || (tree.nodes[place].kind == ExpressionKind.indexExpression && tree.nodes[place].children.length > 0)) {
+    place = tree.nodes[place].children[0];
+  }
+  return tree.nodes[place].kind == ExpressionKind.callExpression || makesAwaitedValue(tree, place);
 }
 
 // Whether the expression is an await, which gives a value no place owns, as
@@ -32738,8 +32828,8 @@ function lowerHopArgument(
   let value = try lowerExpressionExpected(program, importedTypes, evidence, tree, input, typeName, inout output);
   const sliceTypeName = resolvedLocalTypeAlias(program, typeName);
   value = try lowerSliceArgument(program, importedTypes, evidence, tree, input, sliceTypeName, value, inout output);
-  if (parameter.mode == ParameterMode.inputOutput) {
-    value = try lendInoutSlice(program, importedTypes, evidence, tree, input, typeName, value, inout output);
+  if (parameter.mode == ParameterMode.inputOutput || parameter.mode == ParameterMode.input) {
+    value = try lendHeldSlice(program, importedTypes, evidence, tree, input, typeName, value, inout output);
   }
   if (parameter.mode == ParameterMode.value) {
     value = try wrapOwnedStorage(program, importedTypes, tree, input, typeName, value, inout output);
@@ -38163,10 +38253,37 @@ function lowerStatementCore(
               inout expressions
             );
             const sourceViewed = stringStartsWith(sourceTypeName, "view ");
+            const temporaryName = `_z_array_destructure_${arena.nodes[index].offset}`;
+            let flattened = Array<usize>();
+            let blockCleanups = Array<LoweredCleanup>();
             let sourceView = sourceValue;
             if (!sourceViewed) {
+              // A list the pattern's own source makes is held beside it.
+              let place = sourceValue;
+              if (!heldByPreludeLocal(expressions, sourceValue)
+                && (!expressionBorrowsStoredReference(tree, root) || startsAtCall(tree, root))) {
+                const heldName = `${temporaryName}_value`;
+                let held = emptyLoweredStatement(LoweredStatementKind.localStatement);
+                held.name = copy heldName;
+                held.type = Option.some(LoweredType({ kind: sourceType.kind, name: copy sourceType.name }));
+                const owned = try wrapOwnedStorage(program, importedTypes, tree, root, sourceTypeName, sourceValue,
+                  inout expressions);
+                held.expression = Option.some(owned);
+                held.labels.push("destructure-source");
+                flattened.push(statements.length);
+                statements.push(move held);
+                if (moduleTypeNeedsCleanup(program, importedTypes, sourceType)) {
+                  blockCleanups.push(LoweredCleanup({
+                    name: copy heldName,
+                    type: LoweredType({ kind: sourceType.kind, name: copy sourceType.name }),
+                    guard: "",
+                  }));
+                }
+                place = pushExpression(inout expressions, LoweredExpressionKind.localValue, heldName,
+                  Array<usize>(), Array<String>());
+              }
               let viewChildren = Array<usize>();
-              viewChildren.push(sourceValue);
+              viewChildren.push(place);
               sourceView = pushExpression(
                 inout expressions,
                 LoweredExpressionKind.viewProjection,
@@ -38175,8 +38292,6 @@ function lowerStatementCore(
                 Array<String>()
               );
             }
-            const temporaryName = `_z_array_destructure_${arena.nodes[index].offset}`;
-            let flattened = Array<usize>();
             let temporaryLabels = Array<String>();
             temporaryLabels.push("array-destructure-source");
             const temporary = statements.length;
@@ -38382,7 +38497,7 @@ function lowerStatementCore(
               expression: Option<usize>.none,
               secondExpression: Option<usize>.none,
               children: move flattened,
-              cleanups: Array<LoweredCleanup>(),
+              cleanups: move blockCleanups,
               liveFlag: "",
               labels: move labels,
               matchConsumesSubject: false,
@@ -39835,12 +39950,9 @@ function lowerStatementCore(
             } else {
               let children = Array<usize>();
               children.push(loweredValue);
-              let labels = Array<String>();
-              if (arena.nodes[index].kind == StatementKind.throwStatement) {
-                labels.push("failure");
-              } else {
-                labels.push("success");
-              }
+              const labels = arena.nodes[index].kind == StatementKind.throwStatement
+                ? Array<String>("failure")
+                : successLabels(declaration);
               const wrapped = pushExpression(
                 inout expressions,
                 LoweredExpressionKind.enumPayloadValue,
@@ -40136,6 +40248,10 @@ function lowerStatementCore(
               }
               none => {}
             }
+          }
+          const collection = evidenceResolutionAt(evidence, loopCollectionKey(arena.nodes[index].offset));
+          if (collection < evidence.expressionResolutions.length) {
+            typeName = copy evidence.expressionResolutions[collection].typeName;
           }
           if (typeName.byteLength == 0) {
             throw `native lowering could not resolve the for iterable type at ${tree.nodes[root].line}:${tree.nodes[root].column}`;
