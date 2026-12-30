@@ -28,6 +28,8 @@ export struct ClangNode {
   variadic: boolean = false;
   // The id of the enum that a typedef's type declares.
   ownedEnum: String = "";
+  // The id of the struct or union without a name that it declares.
+  ownedRecord: String = "";
   // An enum's fixed underlying type.
   underlying: String = "";
   // The expansion of a location inside a macro.
@@ -347,7 +349,20 @@ function isKept(in node: ClangNode): boolean {
     || node.kind == "CFReturnsRetainedAttr"
     || node.kind == "CFReturnsNotRetainedAttr"
     || node.kind == "ObjCReturnsInnerPointerAttr"
-    || node.ownedEnum.byteLength > 0;
+    || node.ownedEnum.byteLength > 0
+    || node.ownedRecord.byteLength > 0;
+}
+
+// Notes the enum or the nameless struct that a type declares where it is
+// written. Clang 22 marks the type itself; older ones name what it owns.
+function ownTag(inout nodes: Array<ClangNode>, index: usize, in owned: Array<ClangNode>): void {
+  if (owned.length == 0) return;
+  if (owned[0].kind == "EnumDecl") {
+    nodes[index].ownedEnum = copy owned[0].id;
+  } else if (owned[0].name.byteLength == 0
+    && (owned[0].kind == "RecordDecl" || owned[0].kind == "CXXRecordDecl")) {
+    nodes[index].ownedRecord = copy owned[0].id;
+  }
 }
 
 // Reads a node whose opening brace was read, then its children. A node nothing
@@ -355,6 +370,7 @@ function isKept(in node: ClangNode): boolean {
 function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void throws String {
   const index = nodes.length;
   nodes.push(ClangNode({}));
+  let declared = Array<ClangNode>();
   let filePlaced = false;
   let hasChildren = false;
   while (true) {
@@ -388,9 +404,13 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
     } else if (key == "ownedTagDecl") {
       let owned = Array<ClangNode>();
       try readNode(inout input, inout owned);
-      if (owned.length > 0 && owned[0].kind == "EnumDecl") {
-        nodes[index].ownedEnum = copy owned[0].id;
-      }
+      ownTag(inout nodes, index, owned);
+    } else if (key == "decl" && (nodes[index].kind == "RecordType" || nodes[index].kind == "EnumType")) {
+      declared = Array<ClangNode>();
+      try readNode(inout input, inout declared);
+    } else if (key == "isTagOwned") {
+      if (first == 116) ownTag(inout nodes, index, declared);
+      try skipValue(inout input, first);
     } else if (key == "loc") {
       const place = try readLocation(inout input);
       const file = placeFile(place);

@@ -49,3 +49,21 @@ static inline Panel panel_wider(Panel panel, int32_t by) {
 }
 
 static inline int corner_size(const Corner *corner) { return corner->size == sizeof(Corner); }
+
+/* C names these by their typedef alone. */
+typedef struct { int32_t major; int32_t minor; } Version;
+typedef Version Release;
+typedef struct { Version oldest; Version newest; } Span, *SpanPointer;
+
+static inline Version version_of(int32_t major, int32_t minor) {
+  Version version = { major, minor };
+  return version;
+}
+static inline int version_order(Version left, Release right) {
+  return left.major != right.major ? left.major - right.major : left.minor - right.minor;
+}
+static inline void version_raise(Version *version) { version->minor += 1; }
+static inline int span_holds(const Span *span, Version version) {
+  return version_order(span->oldest, version) <= 0 && version_order(version, span->newest) <= 0;
+}
+static inline void span_widen(SpanPointer span) { span->newest.major += 1; }
