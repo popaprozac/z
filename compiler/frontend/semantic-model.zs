@@ -826,6 +826,8 @@ export readonly class ModuleTypeSignature {
   foreignKind: String;
   foreignLayout: String;
   foreignNativeName: String;
+  // For a C type without a class: whether the program can ask for its kind.
+  foreignHasTypeId: boolean;
   foreignCanonicalNativeName: String;
   foreignUnderlyingType: String;
   foreignFlags: boolean;
@@ -882,6 +884,7 @@ export function moduleTypeSignatureWithMethods(
     foreignKind: copy signature.foreignKind,
     foreignLayout: copy signature.foreignLayout,
     foreignNativeName: copy signature.foreignNativeName,
+    foreignHasTypeId: signature.foreignHasTypeId,
     foreignCanonicalNativeName: copy signature.foreignCanonicalNativeName,
     foreignUnderlyingType: copy signature.foreignUnderlyingType,
     foreignFlags: signature.foreignFlags,

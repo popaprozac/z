@@ -14374,7 +14374,7 @@ function inferExpressionNodeKind(
       }
       const targetName = typeExpressionName(tree, children[1]);
       let targetIsObjectiveCClass = false;
-      let targetHasNoClass = false;
+      let targetCantBeAsked = false;
       if (targetName.byteLength > 0) {
         match (typeSymbolLocation(modules, moduleIndex, targetName)) {
           some(location) => {
@@ -14389,7 +14389,7 @@ function inferExpressionNodeKind(
                   }
                   targetIsObjectiveCClass = signature.foreignKind == "objcInterface"
                     || signature.foreignKind == "objcSubclass";
-                  targetHasNoClass = stringStartsWith(signature.foreignNativeName, "ZObject_");
+                  targetCantBeAsked = stringStartsWith(signature.foreignNativeName, "ZObject_") && !signature.foreignHasTypeId;
                 }
                 none => {}
               }
@@ -14398,9 +14398,8 @@ function inferExpressionNodeKind(
           none => {}
         }
       }
-      // shortcut: nothing asks for a C type's own kind yet, as `CFGetTypeID` does.
-      if (targetHasNoClass) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
-        `instanceof can't check for a ${sourceTypeDisplayName(modules, moduleIndex, targetName)}: it is a C type without an Objective-C class`,
+      if (targetCantBeAsked) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `instanceof can't check for a ${sourceTypeDisplayName(modules, moduleIndex, targetName)}: its header has no function that gives the type's ID`,
         tree.nodes[children[1]].line, tree.nodes[children[1]].column);
       // A built-in type such as `i32` names no symbol; only a header type
       // without attached metadata is left for a later check.

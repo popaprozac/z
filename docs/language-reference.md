@@ -6455,12 +6455,27 @@ function swatch(in color: AppKit.NSColor): Swatch {
   `NSMutableDictionary`. `CFTypeRef` is `objc.Object`.
 - A type without a class of its own, such as `CGColorRef`, keeps its name. It
   goes wherever an `objc.Object` does, and has no members. `CGMutablePathRef`
-  extends `CGPathRef`. `instanceof` can't check for one.
+  extends `CGPathRef`.
+- `value instanceof CG.CGColorRef` asks Core Foundation which type the object
+  has, so a wrong guess is never taken for a color. It needs the function that
+  gives the type's ID, `CGColorGetTypeID`; for a type whose header has none,
+  such as `CGMutablePathRef`, it is an error.
 - A function's result is retained or taken over as the header says, or as Core
   Foundation's naming rule does where the header follows it: a function with
   `Create` or `Copy` in its name gives its caller the object. Where the header
   says neither, the call is an error until a
   [declaration](z-declarations.md#apples-c-objects) says who releases it.
+- An object that a function hands back through a pointer is an output, and is
+  null when C leaves it unwritten:
+
+  ```zs
+  let code;
+  const status = Security.SecStaticCodeCreateWithPath(url, 0, out code);
+  if (code != null) inspect(code);
+  ```
+
+  The header says who releases it, or a declaration does. A name doesn't count
+  here. A function that hands back a `CFErrorRef` isn't available yet.
 - A result is `T | null` unless the header marks it nonnull. A constant, such as
   `kSecAttrAccount`, is never null.
 - `CFRetain`, `CFRelease`, `CGColorRelease`, and the other functions that only

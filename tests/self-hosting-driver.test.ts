@@ -8170,6 +8170,11 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "picture 8", "space kCGColorSpaceGenericRGB", "empty true", "font Helvetica 12", "query 2 2",
         "proxies true", "primaries ITU_R_709_2", "",
       ].join("\n").repeat(2)],
+      // The same objects handed back through a pointer, and asked for their type.
+      ["tests/fixtures/native-core-foundation-outputs/main.zs", `${[
+        "made 0 2 color", "missing -1 true", "shared 0.5 0.5", "palette color", "found",
+        "swatch blue in a text too long for a pointer", "failed 1", "streams 1 1", "path", "",
+      ].join("\n").repeat(2)}signed com.apple.calculator\n0\ntrue\n`],
       // What `out` and `inout` accept, and a null check's end at a call.
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
@@ -8374,12 +8379,14 @@ function main(): i32 { return 0; }
     mkdirSync(bridged, { recursive: true });
     const proxies = "export function CFNetworkCopySystemProxySettings(): _ | null";
     const gray = "export function CGColorCreateGenericGray(gray: _, alpha: _): _";
+    const pair = "export function CFStreamCreateBoundPair(alloc: null, out readStream: _ | null";
+    const code = "export function SecStaticCodeCreateWithPath(in path: _, flags: _, out staticCode: _ | null";
     for (const [framework, contract, body, message] of [
       ["CoreGraphics", "", "CG.CGColorRelease(color);", '"CGColorRelease" can\'t be called: Z retains and releases a CGColorRef itself'],
       ["CoreGraphics", "", "CG.CGPathCloseSubpath(path);", "expected CG.CGMutablePathRef | null, found CG.CGPathRef"],
       ["CoreGraphics", "", "CG.CGPathIsEmpty(color);", "expected CG.CGPathRef | null, found CG.CGColorRef"],
-      ["CoreGraphics", "", "const is = any instanceof CG.CGColorRef;",
-        "instanceof can't check for a CG.CGColorRef: it is a C type without an Objective-C class"],
+      ["CoreGraphics", "", "const is = any instanceof CG.CGMutablePathRef;",
+        "instanceof can't check for a CG.CGMutablePathRef: its header has no function that gives the type's ID"],
       ["CoreGraphics", "export type CGColorRef { share CGColorRetain; deinit CGColorRelease; }", "",
         '"CGColorRef" is an Objective-C object, which Z retains and releases itself; remove this declaration'],
       ["CoreGraphics", `${gray} { borrowed; }`, "",
@@ -8390,13 +8397,23 @@ function main(): i32 { return 0; }
         '"CFNetworkCopySystemProxySettings" returns a CFDictionaryRef, and the header doesn\'t say who releases it; a .zd line for it says so with owned; or borrowed;'],
       ["CFNetwork", `${proxies};`, "",
         '"CFNetworkCopySystemProxySettings" returns a CFDictionaryRef, and the header doesn\'t say who releases it; write owned; or borrowed;'],
+      ["CoreFoundation", "", "let input;\n  let output;\n  CF.CFStreamCreateBoundPair(null, out input, out output, 64);",
+        '"CFStreamCreateBoundPair" hands back a CFReadStreamRef, and the header doesn\'t say who releases it; a .zd line for it says so with out readStream: _ | null { owned; } or { borrowed; }'],
+      ["CoreFoundation", `${pair}, out writeStream: _ | null { owned; }, transferBufferSize: _): _;`, "",
+        '"CFStreamCreateBoundPair" hands back a CFReadStreamRef, and the header doesn\'t say who releases it; write out readStream: _ | null { owned; } or { borrowed; }'],
+      ["Security", `${code} { borrowed; }): _;`, "",
+        'the header says that the SecStaticCodeRef from "SecStaticCodeCreateWithPath" is owned; remove borrowed;'],
+      ["Security", `${code} { deinit CFRelease; }): _;`, "",
+        "a SecStaticCodeRef is an Objective-C object, which Z releases itself; remove deinit CFRelease"],
     ] as const) {
       const declaration = resolve(bridged, `${framework}.h.zd`);
       rmSync(declaration, { force: true });
       if (contract) writeFileSync(declaration, `declare module "${framework}/${framework}.h" {\n  ${contract}\n}\n`);
       writeFileSync(resolve(bridged, "main.zs"), `import objc from "std/objc";
+import CF from "CoreFoundation/CoreFoundation.h";
 import CFNetwork from "CFNetwork/CFNetwork.h";
 import CG from "CoreGraphics/CoreGraphics.h";
+import Security from "Security/Security.h";
 function use(in color: CG.CGColorRef, in path: CG.CGPathRef, in any: objc.Object): void {
   ${body}
 }

@@ -184,6 +184,14 @@ export function isPlainValueTypeName(in name: String): boolean {
   return name == "boolean" || isNumericTypeName(name) || isVectorTypeName(name);
 }
 
+// The function that gives the kind of a C type without a class, by Core
+// Foundation's rule: `CGColorGetTypeID` for `CGColorRef`, which the header
+// reader calls the class `ZObject_CGColorRef`. A real class has none.
+export function typeIdFunction(in className: String): String {
+  if (!stringStartsWith(className, "ZObject_") || !stringEndsWith(className, "Ref")) return "";
+  return `${className.copyBytes(8, className.byteLength - 3)}GetTypeID`;
+}
+
 export function stringEndsWith(in value: String, in suffix: String): boolean {
   if (suffix.byteLength > value.byteLength) return false;
   const start = value.byteLength - suffix.byteLength;

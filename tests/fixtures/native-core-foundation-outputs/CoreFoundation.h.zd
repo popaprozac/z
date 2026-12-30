@@ -1,0 +1,5 @@
+declare module "CoreFoundation/CoreFoundation.h" {
+  export function CFStreamCreateBoundPair(
+    alloc: null, out readStream: _ | null { owned; }, out writeStream: _ | null { owned; }, transferBufferSize: _
+  ): _;
+}

@@ -778,6 +778,7 @@ export function prepareNativeObjCSubclassTypes(
         foreignNativeName: `ZNative_${moduleIndex}_${aggregate.name}`,
         foreignCanonicalNativeName: copy signature.foreignCanonicalNativeName,
         foreignUnderlyingType: copy signature.foreignUnderlyingType,
+        foreignHasTypeId: false,
         foreignFlags: signature.foreignFlags,
         foreignText: signature.foreignText,
         foreignResourceRelease: copy signature.foreignResourceRelease,

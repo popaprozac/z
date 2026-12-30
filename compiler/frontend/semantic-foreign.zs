@@ -582,6 +582,7 @@ function objcInterfaceTypeSignature(
     constructors: Array<ModuleMethodSignature>(),
     foreignKind: "objcInterface",
     foreignLayout: "reference",
+    foreignHasTypeId: interface_.hasTypeId,
     foreignNativeName: interface_.nativeName.copyBytes(
       0,
       interface_.nativeName.byteLength
@@ -683,6 +684,7 @@ function objcProtocolTypeSignature(
     deinitThreadAny: false,
     constructorVisibility: "public",
     foreignCanonicalNativeName: "",
+    foreignHasTypeId: false,
     foreignFlags: false,
     foreignText: false,
     foreignDiscriminantMember: "",
@@ -958,7 +960,8 @@ function foreignArgumentPlan(
       value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
     } else if (parameter.pointeeType.byteLength > 0 && contract.callbacks.length == 0) {
       // shortcut: a call that also gives C a closure passes Z's own pointer, until generated functions take closures
-      kind = "integerPointer";
+      // A number has no cast; an object has how ARC takes it.
+      kind = parameter.cxxType.byteLength > 0 ? "objectPointer" : "integerPointer";
       value = copy parameter.pointeeType;
     } else if (parameter.wideText) {
       kind = "wideText";
@@ -1439,6 +1442,7 @@ function foreignTypeSignature(
       0,
       type.underlyingType.byteLength
     ),
+    foreignHasTypeId: false,
     foreignFlags: type.flags,
     foreignText: type.text,
     foreignResourceRelease: type.resourceRelease.copyBytes(

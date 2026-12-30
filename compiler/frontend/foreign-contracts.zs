@@ -35,6 +35,7 @@ import {
   nullableTargetType,
   stringEndsWith,
   stringStartsWith,
+  typeIdFunction,
 } from "./semantic-type-shapes.zs";
 import { Map, Set } from "std/collections";
 import { TextBuffer } from "std/text";
@@ -59,6 +60,8 @@ export struct RawForeignContractParameter {
   literal: String = "";
   // A handle type for a `void *` parameter (`in instance: Button`).
   handleType: String = "";
+  // `owned` or `borrowed`: who releases an object that C hands back here.
+  ownership: String = "";
 }
 
 // `project input: Slice<u8> { data bytes; length count; }`: a pointer and its
@@ -390,6 +393,8 @@ export struct NativeForeignObjCInterfaceContract {
   subclassingRestricted: boolean;
   // Only another framework's headers declare it.
   undeclared: boolean;
+  // Whether a header has `CGColorGetTypeID` for the C type `CGColorRef`.
+  hasTypeId: boolean;
   availability: Array<NativeForeignObjCAvailabilityContract>;
   executorAffinity: String;
   // Several threads may use one object at once.
@@ -665,6 +670,7 @@ function parseParameter(
   }
   let fixedValue = "";
   let release = "";
+  let ownership = "";
   if (atText(cursor, "{")) {
     cursor.index = cursor.index + 1;
     while (!atText(cursor, "}")) {
@@ -680,10 +686,21 @@ function parseParameter(
         try expectText(inout cursor, ";");
         continue;
       }
+      if (fact == "owned" || fact == "borrowed") {
+        if (ownership.byteLength > 0) {
+          throw contractError(cursor, `foreign parameter "${name}" is already ${ownership}`);
+        }
+        if (capability != "out") {
+          throw contractError(cursor, `only an output is owned or borrowed; write out ${name}`);
+        }
+        ownership = copy fact;
+        try expectText(inout cursor, ";");
+        continue;
+      }
       if (fact != "deinit") {
         throw contractError(
           cursor,
-          `native parameter fact must be "fixed" or "deinit", found "${fact}"`
+          `native parameter fact must be "fixed", "deinit", "owned", or "borrowed", found "${fact}"`
         );
       }
       if (release.byteLength > 0) {
@@ -757,6 +774,7 @@ function parseParameter(
     nullOnly,
     fixedValue,
     release,
+    ownership,
     line,
     column,
     literal,
@@ -3591,6 +3609,68 @@ function bridgedArgumentType(in parameter: RawForeignParameter): String {
   return word.byteLength > 0 ? `${word} ${parameter.nativeType}` : "";
 }
 
+// How ARC takes the object that C hands back through this parameter, which the
+// header reader puts after `__bridge_fills`. Any other parameter has none.
+function filledBridge(in parameter: RawForeignParameter): String {
+  if (bridgeWord(parameter.canonicalNativeType) != "__bridge_fills") return "";
+  const resolved = optionalNativeType(parameter.canonicalNativeType);
+  let end: usize = 15;
+  while (end < resolved.byteLength && nativeIdentifierByte(resolved.byteAt(end))) {
+    end = end + 1;
+  }
+  return resolved.copyBytes(15, end);
+}
+
+// The output for it. C may leave it null.
+function filledParameter(
+  in declarations: RawForeignModuleDeclarations,
+  in types: Array<NativeForeignTypeContract>,
+  in parameter: RawForeignParameter,
+  in name: String,
+  in bridge: String
+): NativeForeignParameterContract throws String {
+  const object = namedNativeType(parameter.nativeType);
+  return NativeForeignParameterContract({
+    name: copy name,
+    capability: "out",
+    abiMode: "out",
+    typeName: try foreignValueTypeName(declarations, types, object, parameter.canonicalNativeType),
+    nullOnly: false,
+    fixedValue: "",
+    cxxType: copy bridge,
+    pointeeType: object,
+  });
+}
+
+// The same, from a line of a `.zd`.
+function declaredFilledParameter(
+  in declarations: RawForeignModuleDeclarations,
+  in types: Array<NativeForeignTypeContract>,
+  in contract: RawForeignFunctionContract,
+  in declared: RawForeignContractParameter,
+  in parameter: RawForeignParameter
+): NativeForeignParameterContract throws String {
+  const object = namedNativeType(parameter.nativeType);
+  if (declared.capability != "out" || !declared.nullable) {
+    throw `"${contract.name}" hands back a ${object}, or null when it fails; write out ${declared.name}: _ | null`;
+  }
+  // shortcut: a call that also gives C a closure passes Z's own pointer, which ARC can't take an object from.
+  if (contract.callbacks.length > 0) throw `"${contract.name}" can't take a callback and hand back a ${object} yet`;
+  let bridge = filledBridge(parameter);
+  if (bridge == "__bridge_unstated") {
+    if (declared.ownership.byteLength == 0) {
+      throw `"${contract.name}" hands back a ${object}, and the header doesn't say who releases it; write out ${declared.name}: _ | null { owned; } or { borrowed; }`;
+    }
+    bridge = declared.ownership == "owned" ? "__bridge_transfer" : "__bridge";
+  } else if (declared.ownership.byteLength > 0) {
+    const stated = bridge == "__bridge_transfer" ? "owned" : "borrowed";
+    if (declared.ownership != stated) {
+      throw `the header says that the ${object} from "${contract.name}" is ${stated}; remove ${declared.ownership};`;
+    }
+  }
+  return try filledParameter(declarations, types, parameter, declared.name, bridge);
+}
+
 // `CFStringRef` in `CFStringRef _Nullable`, which a macro may come before.
 function namedNativeType(in nativeType: String): String {
   let name = "";
@@ -3939,6 +4019,16 @@ function rawObjCMethodContractExists(
       ) return true;
       methodOffset = methodOffset + 1;
     }
+  }
+  return false;
+}
+
+// Whether the header can be asked for the kind of a C type without a class.
+function hasTypeIdFunction(in declarations: RawForeignModuleDeclarations, in className: String): boolean {
+  const name = typeIdFunction(className);
+  if (name.byteLength == 0) return false;
+  for (const overload of declarations.overloads) {
+    if (overload.nativeName == name) return true;
   }
   return false;
 }
@@ -5061,6 +5151,11 @@ function recordOwnedOutput(
 ): void throws String {
   if (parameter.capability != "out") {
     throw `owned native handle output "${parameter.name}" requires the out capability`;
+  }
+  const fills = filledBridge(raw);
+  if (fills.byteLength > 0) {
+    const object = namedNativeType(raw.nativeType);
+    throw `a ${object} is an Objective-C object, which Z releases itself; remove deinit ${parameter.release}`;
   }
   let rawType = copy raw.nativeType;
   let rawCanonical = optionalNativeType(raw.canonicalNativeType);
@@ -6717,6 +6812,7 @@ function normalizedObjCInterfaces(
       superName,
       subclassingRestricted: declaration.subclassingRestricted,
       undeclared,
+      hasTypeId: hasTypeIdFunction(declarations, declaration.className),
       availability,
       executorAffinity,
       threadShare,
@@ -8256,6 +8352,17 @@ export function normalizeForeignContractsAt(
         parameterIndex = parameterIndex + 1;
         continue;
       }
+      const fills = filledBridge(declarations.parameters[rawParameterIndex]);
+      if (fills.byteLength > 0) {
+        parameters.push(try declaredFilledParameter(
+          declarations, types, contract, contract.parameters[parameterIndex], declarations.parameters[rawParameterIndex]
+        ));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
+      if (contract.parameters[parameterIndex].ownership.byteLength > 0) {
+        throw `"${contract.parameters[parameterIndex].name}" isn't an object that C hands back; remove ${contract.parameters[parameterIndex].ownership};`;
+      }
       if (
         isWideText(declarations.parameters[rawParameterIndex])
         && (contract.parameters[parameterIndex].capability == "in" || contract.parameters[parameterIndex].capability == "value")
@@ -8934,8 +9041,25 @@ export function normalizeForeignContractsAt(
     }
     let inferredParameters = Array<NativeForeignParameterContract>();
     let representable = true;
+    let unstated = "";
     let parameterIndex: usize = 0;
     while (parameterIndex < overload.parameterCount) {
+      const fills = filledBridge(declarations.parameters[overload.parameterStart + parameterIndex]);
+      if (fills.byteLength > 0) {
+        const name = match (in declarations.parameters[overload.parameterStart + parameterIndex].name) {
+          some(written) => copy written;
+          none => `argument${parameterIndex}`;
+        };
+        if (fills == "__bridge_unstated" && unstated.byteLength == 0) {
+          const object = namedNativeType(declarations.parameters[overload.parameterStart + parameterIndex].nativeType);
+          unstated = `"${declaration.qualifiedName}" hands back a ${object}, and the header doesn't say who releases it; a .zd line for it says so with out ${name}: _ | null { owned; } or { borrowed; }`;
+        }
+        inferredParameters.push(try filledParameter(
+          declarations, types, declarations.parameters[overload.parameterStart + parameterIndex], name, fills
+        ));
+        parameterIndex = parameterIndex + 1;
+        continue;
+      }
       if (isWideText(declarations.parameters[overload.parameterStart + parameterIndex])) {
         const name = match (in declarations.parameters[overload.parameterStart + parameterIndex].name) {
           some(written) => copy written;
@@ -8961,6 +9085,10 @@ export function normalizeForeignContractsAt(
       parameterIndex = parameterIndex + 1;
     }
     if (!representable) continue;
+    if (unstated.byteLength > 0) {
+      leftOutFunctions.push(ModuleLeftOutMethod({ name: copy declaration.qualifiedName, reason: unstated }));
+      continue;
+    }
     const returnBridge = bridgeWord(overload.returnCanonicalNativeType);
     if (returnBridge == "__bridge_unstated") {
       const returned = namedNativeType(overload.returnNativeType);
