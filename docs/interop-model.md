@@ -1159,7 +1159,7 @@ const first: shell.IShellLinkW = try links.GetAt(0); // links is an IObjectArray
   `CLSID`, is a constant of the type `GUID`, also when an included header has it.
   It goes where a method, or a function that returns `HRESULT`, takes a
   `REFCLSID`, a `REFIID` or a `REFGUID`. A plain `const GUID *` may be an array,
-  so a call that takes one is left out.
+  so a call that takes one is left out until a line says it is one.
 - **Linking.** Windows keeps the values of its ids in the library `uuid`.
 
 The `null` above needs [a line](#what-the-header-cant-say):
@@ -1209,6 +1209,9 @@ declare module "WebView2.h" {
   export function ICoreWebView2Environment.CreateWebResourceResponse(
     in content: _ | null, statusCode: _, reasonPhrase: _, headers: _): _;
 
+  // A `const D2D1_RECT_F *` is one struct, not an array.
+  export function ID2D1RenderTarget.PushAxisAlignedClip(in clipRect: _, antialiasMode: _): _;
+
   // The code matters: the call returns it and throws nothing.
   export function IStream.Commit(grfCommitFlags: _): HRESULT;
 
@@ -1230,6 +1233,9 @@ declare module "WebView2.h" {
   empty, and an object is null. So an object is written `out item: _ | null`.
 - **Modes.** An object or a handle is `in`, a handler is `move`, and text, ids
   and numbers have no mode.
+- **A struct that C reads through a `const` pointer** is `in`, and is lent for
+  the call. Without a line the pointer may lead to an array, so Z leaves the call
+  out.
 - **A handle that the program must drop** has `deinit` on its output, as for any
   C function: `out thumbnail: _ | null { deinit CloseThumbnail; }`. Without it
   the handle is a view. Objects and text need none, for Z drops them.
@@ -1258,7 +1264,7 @@ What Z can't do yet:
   buffers of characters or bytes, `VARIANT`, and, without a line, more than one
   output.
 - A header doesn't tell an array of numbers, structs or texts from a single one,
-  and a line can't say so either. Don't call a method whose last parameter is such an
+  and a line can't say that it is an array. Don't call a method whose last parameter is such an
   array: Z passes room for one.
 - A handler can't be left out some of the time, or allow other threads.
 - An object can't be sent to another thread, or held by an `async` function

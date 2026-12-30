@@ -8338,10 +8338,11 @@ function recordComMethodCall(
       while (index < evidence.callResolutions[resolution].parameterTypes.length) {
         const type = copy evidence.callResolutions[resolution].parameterTypes[index];
         const mode = copy evidence.callResolutions[resolution].parameterModes[index];
-        const identity = index < evidence.callResolutions[resolution].comCall.arguments.length
-          && evidence.callResolutions[resolution].comCall.arguments[index] == "identity";
-        // C takes an object as the pointer it is, and an id by its address.
-        modes.push(mode == "in" && type != "cstring" && !identity ? "inValue" : mode);
+        const address = index < evidence.callResolutions[resolution].comCall.arguments.length
+          && evidence.callResolutions[resolution].comCall.arguments[index] == "address";
+        // C takes an object as the pointer it is, and an id or a struct by its
+        // address.
+        modes.push(mode == "in" && type != "cstring" && !address ? "inValue" : mode);
         types.push(type);
         index = index + 1;
       }

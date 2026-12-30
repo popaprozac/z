@@ -568,8 +568,9 @@ export struct ModuleComCall {
   slot: String = "";
   // It returns an HRESULT, and a negative one is thrown.
   status: boolean = false;
-  // `value`, `text`, `hstring`, `bstr`, `identity`, `handler`, `output` or
-  // `null`, for each argument after the object.
+  // `value`, `text`, `hstring`, `bstr`, `address`, `handler`, `output` or
+  // `null`, for each argument after the object. C reads an `address`, an id or
+  // a struct, through a constant pointer.
   arguments: Array<String> = Array<String>();
   handlers: Array<ModuleComHandler> = Array<ModuleComHandler>();
   outputs: Array<ModuleComOutput> = Array<ModuleComOutput>();

@@ -1,5 +1,6 @@
 // What a header can't say about a COM call, said in its `.zd`: a result or an
-// argument that may be null, a success code that matters, and named outputs.
+// argument that may be null, a success code that matters, named outputs, and a
+// struct that C reads through a pointer.
 import console from "std/console";
 import com from "./native-com-corrections.h";
 
@@ -73,6 +74,25 @@ function outputs(): void throws com.HRESULT {
   if (widest != null) console.log(`${width} ${wide} ${try widest.get_Name()} owners ${root.CountOwners(null)}`);
 }
 
+function clip(in node: com.INode2, in area: com.NodeArea): void {
+  match (attempt node.Clip(area)) {
+    success(size) => console.log(`clipped ${size}`);
+    failure(status) => console.log(`nothing left ${status}`);
+  }
+}
+
+// Each line says that the pointer leads to one struct.
+function areas(): void throws com.HRESULT {
+  const node = try com.CreateNode("area");
+  const whole = com.NodeArea({ left: 0.0, right: 10.0 });
+  node.SetArea(whole);
+  const wide = com.NodeArea({ left: 2.0, right: 8.5 });
+  const narrow = com.NodeArea({ left: 0.0, right: 1.0 });
+  clip(node, wide);
+  clip(node, narrow);
+  console.log(`measured ${try com.MeasureArea(whole, 0.25)}`);
+}
+
 // Plain functions that follow COM's rules.
 function functions(): void throws com.HRESULT {
   const root = try com.CreateNode("root");
@@ -111,6 +131,7 @@ function main(): i32 {
   match (attempt icons()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt codes()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt outputs()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt areas()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt handlers()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt functions()) { success => {} failure(status) => console.log(`thrown ${status}`); }
   console.log(`left ${com.node_live_objects()} ${com.node_live_texts()}`);

@@ -2424,13 +2424,21 @@ function rawRecordPointer(
   return Option<RawRecordPointer>.none;
 }
 
+// `const Area *const` as `const Area *`: whether a function may change its own
+// parameter is nothing to its callers.
+function withoutTrailingConst(in nativeType: String): String {
+  if (!stringEndsWith(nativeType, "*const")) return copy nativeType;
+  return nativeType.copyBytes(0, nativeType.byteLength - 5);
+}
+
 // The struct that a pointer parameter points to, also through a name for the
 // pointer itself: Windows' `LPRECT` is `RECT *`.
 function parameterRecordPointer(
   in declarations: RawForeignModuleDeclarations,
   in parameter: RawForeignParameter
 ): Option<RawRecordPointer> {
-  const written = rawRecordPointer(declarations, parameter.nativeType);
+  const passed = withoutTrailingConst(parameter.nativeType);
+  const written = rawRecordPointer(declarations, passed);
   match (in written) {
     some(pointer) => return Option.some(RawRecordPointer({
       typeIndex: pointer.typeIndex,
@@ -2439,7 +2447,8 @@ function parameterRecordPointer(
     none => {}
   }
   const meant = optionalNativeType(parameter.canonicalNativeType);
-  return rawRecordPointer(declarations, meant);
+  const plain = withoutTrailingConst(meant);
+  return rawRecordPointer(declarations, plain);
 }
 
 function normalizedForeignTypeIndex(
@@ -2820,9 +2829,11 @@ function collectParameterHandleTypes(
       if (parameter.capability != "in" || parameter.release.byteLength > 0) continue;
       if (rawIndex >= overload.parameterCount) continue;
       const raw = view declarations.parameters[overload.parameterStart + rawIndex];
-      const written = bareNativeSpelling(raw.nativeType);
+      const passed = withoutTrailingConst(raw.nativeType);
+      const written = bareNativeSpelling(passed);
       const resolvedRaw = callbackRawResolvedType(raw);
-      const resolved = bareNativeSpelling(resolvedRaw);
+      const resolvedPassed = withoutTrailingConst(resolvedRaw);
+      const resolved = bareNativeSpelling(resolvedPassed);
       if (
         callbackPointerCandidate(resolved)
         && !callbackPointerToRecord(declarations, written, resolved)
@@ -7154,6 +7165,31 @@ function statusTypeName(in types: Array<NativeForeignTypeContract>): String {
   };
 }
 
+// The struct that a constant pointer leads to, or "". A header's `REF…` types
+// add a last `const`, which says nothing about the struct.
+function lentRecordName(
+  in declarations: RawForeignModuleDeclarations,
+  in parameter: RawForeignParameter,
+  in types: Array<NativeForeignTypeContract>
+): String {
+  // A method's parameter has only its resolved type.
+  let resolved = resolvedParameterType(parameter);
+  if (stringEndsWith(resolved, "*const")) resolved = resolved.copyBytes(0, resolved.byteLength - 5);
+  let raw = copy parameter;
+  raw.canonicalNativeType = Option.some(resolved);
+  match (parameterRecordPointer(declarations, raw)) {
+    some(pointer) => {
+      if (pointer.mutablePointer) return "";
+      const name = copy declarations.types[pointer.typeIndex].qualifiedName;
+      return match (normalizedForeignTypeIndex(types, name)) {
+        some(index) => types[index].kind == "record" ? copy name : "";
+        none => "";
+      };
+    }
+    none => return "";
+  }
+}
+
 // Why Z leaves out a COM method that takes `parameter`.
 function untypedArgument(in parameter: RawForeignParameter, position: usize): String {
   const name = match (in parameter.name) {
@@ -7304,6 +7340,8 @@ function comParameter(
   in interfaces: Map<String, usize>,
   in parameter: RawForeignParameter,
   position: usize,
+  // A line says that a constant pointer leads to one struct, not to an array.
+  lends: boolean,
   inout types: Array<NativeForeignTypeContract>,
   inout call: ModuleComCall
 ): NativeForeignParameterContract throws String {
@@ -7328,9 +7366,10 @@ function comParameter(
   else if (identity.byteLength > 0) {
     typeName = copy identity;
     capability = "in";
-    kind = "identity";
+    kind = "address";
   } else {
     const object = pointedInterface(types, interfaces, resolved);
+    const record = lentRecordName(declarations, parameter, types);
     let handler = ModuleComHandler({
       argument: position, interfaceName: "", identity: "", parameters: Array<String>(),
     });
@@ -7339,7 +7378,8 @@ function comParameter(
       kind = "handler";
       call.handlers.push(handler);
     } else if (object.byteLength > 0) typeName = object;
-    else typeName = passedHandleName(parameter.nativeType, resolved, inout types);
+    // `LPCRECT` names a pointer to a struct, not a handle.
+    else if (record.byteLength == 0) typeName = passedHandleName(parameter.nativeType, resolved, inout types);
     // Any other pointer is a handle once a declaration owns one.
     if (typeName.byteLength == 0) {
       const pointer = withoutLeadingConst(parameter.nativeType);
@@ -7356,12 +7396,18 @@ function comParameter(
           // A text that the method gives back, which nothing here can drop.
           const given = givenText(parameter.nativeType, resolved);
           if (given.byteLength > 0) try requireTextFunctions(declarations, given);
-          throw `its ${untypedArgument(parameter, position)}`;
+          if (record.byteLength == 0) throw `its ${untypedArgument(parameter, position)}`;
+          if (!lends) {
+            throw `its argument "${name}" (${parameter.nativeType}) may be one ${record} or an array of them; a .zd line with in ${name}: _ says it is one`;
+          }
+          typeName = copy record;
+          capability = "in";
+          kind = "address";
         }
       }
     }
   }
-  const abiMode = kind == "identity" ? "in" : capability == "in" ? "inValue" : "value";
+  const abiMode = kind == "address" ? "in" : capability == "in" ? "inValue" : "value";
   call.arguments.push(kind);
   return NativeForeignParameterContract({
     name,
@@ -7465,18 +7511,19 @@ function describedComParameter(
       fixedValue: "",
     });
   }
-  let mapped = try comParameter(declarations, interfaces, parameter, position, inout types, inout call);
+  const lends = declared.capability == "in";
+  let mapped = try comParameter(declarations, interfaces, parameter, position, lends, inout types, inout call);
   // C reads text and an id through a pointer, and a line may leave `in` off.
   const text = mapped.typeName == "cstring";
-  const identity = mapped.abiMode == "in";
-  if (declared.capability != mapped.capability && !(text && declared.capability == "in")
-    && !(identity && declared.capability == "value")) {
+  const address = mapped.abiMode == "in";
+  if (declared.capability != mapped.capability && !(text && lends)
+    && !(address && declared.capability == "value")) {
     throw mapped.capability == "value"
       ? `parameter "${declared.name}" is passed by value; write ${declared.name}: _`
       : `parameter "${declared.name}" requires the ${mapped.capability} capability`;
   }
   if (declared.nullable) {
-    if (mapped.capability != "in" || identity) {
+    if (mapped.capability != "in" || address) {
       throw `parameter "${declared.name}" cannot be sometimes null; write ${declared.name}: null when it always is`;
     }
     mapped.typeName = `${mapped.typeName} | null`;
@@ -7680,7 +7727,7 @@ function comFunction(
   let mapped = Array<NativeForeignParameterContract>();
   let index: usize = 0;
   while (index < count) {
-    mapped.push(try comParameter(declarations, interfaces, parameters[parameterStart + index], index, inout types, inout call));
+    mapped.push(try comParameter(declarations, interfaces, parameters[parameterStart + index], index, false, inout types, inout call));
     index = index + 1;
   }
   return comContract(name, nativeName, returnType, "", mapped, call, types);

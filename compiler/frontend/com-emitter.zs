@@ -357,7 +357,7 @@ export function appendComFunction(
     const whole = place >= parameterTypes.length
       && isCountedText(call.arguments[place - parameterTypes.length]);
     const lent = place >= parameterTypes.length
-      && call.arguments[place - parameterTypes.length] == "identity";
+      && call.arguments[place - parameterTypes.length] == "address";
     if (whole) output.append(`Z_String parameter_${index}`);
     else if (lent) output.append(`const ${parameterTypes[index]} *parameter_${index}`);
     else output.append(filled ? `${parameterTypes[index]} *parameter_${index}` : `${parameterTypes[index]} parameter_${index}`);

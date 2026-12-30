@@ -1,6 +1,7 @@
 // Objects in the shape that Windows headers give COM's to C, with the calls
 // that a header alone describes wrong: a result or an argument that may be
-// null, a success code that matters, and more than one output.
+// null, a success code that matters, more than one output, and a struct that
+// might be an array.
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
@@ -22,6 +23,8 @@ typedef struct _GUID {
 typedef GUID IID;
 #define REFIID const IID *
 typedef struct HICON__ *HICON;
+typedef struct NodeArea { double left; double right; } NodeArea;
+typedef const NodeArea *LPCNODEAREA;
 
 typedef struct IUnknown IUnknown;
 typedef struct INode INode;
@@ -72,6 +75,8 @@ typedef struct INode2Vtbl {
   HRESULT (*Measure)(INode2 *This, double *width, BOOL *wide, INode **widest);
   ULONG (*CountOwners)(INode2 *This, INode *);
   HRESULT (*get_Depth)(INode2 *This, ULONG *depth);
+  void (*SetArea)(INode2 *This, const NodeArea *area);
+  HRESULT (*Clip)(INode2 *This, LPCNODEAREA area, double *size);
 } INode2Vtbl;
 struct INode2 { const struct INode2Vtbl *lpVtbl; };
 
@@ -122,6 +127,7 @@ typedef struct Node {
   HICON icon;
   ULONG steps;
   BOOL fresh;
+  NodeArea area;
 } Node;
 
 static inline Node *node_of(INode2 *This) { return (Node *)(void *)This; }
@@ -221,10 +227,20 @@ static inline HRESULT node_get_depth(INode2 *This, ULONG *depth) {
   }
   return 0;
 }
+static inline void node_set_area(INode2 *This, const NodeArea *area) { node_of(This)->area = *area; }
+// What both areas cover, unless that is nothing.
+static inline HRESULT node_clip(INode2 *This, LPCNODEAREA area, double *size) {
+  NodeArea *own = &node_of(This)->area;
+  if (area->right <= own->left) return (HRESULT)0x80070057u;
+  if (area->left > own->left) own->left = area->left;
+  if (area->right < own->right) own->right = area->right;
+  *size = own->right - own->left;
+  return 0;
+}
 static const struct INode2Vtbl node_table = {
   node_query, node_add, node_release, node_get_name, node_put_name, node_get_parent, node_put_parent,
   node_get_icon, node_put_icon, node_refresh, node_next, node_get_header, node_measure,
-  node_count_owners, node_get_depth,
+  node_count_owners, node_get_depth, node_set_area, node_clip,
 };
 
 static inline HRESULT CreateNode(LPCWSTR name, INode2 **node) {
@@ -240,6 +256,11 @@ static inline HRESULT CreateNode(LPCWSTR name, INode2 **node) {
 }
 
 static inline BOOL node_is_icon(HICON icon) { return icon != NULL; }
+
+static inline HRESULT MeasureArea(const NodeArea *const area, double scale, double *size) {
+  *size = (area->right - area->left) * scale;
+  return 0;
+}
 
 // The node itself when it has the name, or its parent. Null when neither has.
 static inline HRESULT FindNode(LPCWSTR name, INode *from, INode **found) {
