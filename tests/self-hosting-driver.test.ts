@@ -7679,6 +7679,29 @@ function main(): i32 {
       const allowed = useNewer("check", body, minimum);
       assert.equal(allowed.status, 0, `${body}: ${allowed.stderr}`);
     }
+    // `if available` asks the system, and its block may use what is as old.
+    const guarded = resolve(projectRoot, "tests/fixtures/native-newer-declarations");
+    const guardedRun = spawnSync(driver, ["run", guarded], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(guardedRun.status, 0, guardedRun.stderr);
+    assert.equal(guardedRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(resolve(guarded, "expected.txt"), "utf8"));
+    const guardedSource = readFileSync(resolve(guarded, "main.zs"), "utf8");
+    copyFileSync(resolve(guarded, "z.json"), resolve(newerProject, "z.json"));
+    for (const [written, changed, message] of [
+      ["if available (native.ZNLamp.pulse) console", "console", "\"pulse:\" requires macos 13.5, but the deployment target is macos 13.0; use it inside `if available (...) { ... }`"],
+      ["native.zn_plain(0)", "native.zn_recent(0)", "\"zn_recent\" requires macos 13.5"],
+      ["native.zn_plain(0)", "native.zn_future(0)", "\"zn_future\" requires macos 99.0"],
+      ["{lamp.pulse(3)}", "{lamp.hover(3)}", "\"hover:\" requires macos 99.0, but the deployment target is macos 13.0 and this block asks only for macos 13.5"],
+      ["console.log(\"no glass\")", "native.ZNGlass.alloc()", "\"native.ZNGlass\" requires macos 13.5"],
+      ["if available (native.ZNGlass)", "if available (native.ZNMissing)", "\"native.ZNMissing\" is not a class, method, property or function that an imported Apple header declares"],
+      ["if available (native.ZNGlass)", "if available (native.zn_plain)", "the header doesn't say which macos brought \"native.zn_plain\", so there is nothing to ask"],
+      ["if available (native.ZNGlass)", "if available (native.ZNGlass && true)", "names one type, member or function of an Apple header"],
+    ] as const) {
+      assert.ok(guardedSource.includes(written), written);
+      writeFileSync(resolve(newerProject, "main.zs"), guardedSource.replace(written, changed));
+      const refused = spawnSync(driver, ["check", newerProject], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+      assert.equal(refused.status, 1, changed);
+      assert.ok(refused.stderr.includes(message), `${changed}: ${refused.stderr}`);
+    }
     const ran = useNewer("run", "native.zn_recent(1);\n  lamp.pulse(1);\n  lamp.warmth = 3;", "13.5");
     assert.equal(ran.status, 0, ran.stderr);
   }

@@ -303,6 +303,7 @@ export struct ModuleSemanticEvidence {
   staticMethodValues: Array<ModuleStaticMethodValue> = Array<ModuleStaticMethodValue>();
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
+  availabilityChecks: Array<ModuleAvailabilityCheck> = Array<ModuleAvailabilityCheck>();
   // How often something checked so far needed thread.main and was on it.
   mainThreadUses: usize = 0;
   // Each closure passed as an Objective-C block, by offset: 0 where any thread
@@ -728,6 +729,14 @@ export struct ModuleForeignUnionMatch {
 export struct ModuleObjCParameterProtocolSignature {
   parameterIndex: usize;
   protocolName: String;
+}
+
+// One `if available (...)`, by the offset of its condition: the version of the
+// target platform that its block may use, and the question in C.
+export struct ModuleAvailabilityCheck {
+  offset: usize;
+  version: String;
+  condition: String;
 }
 
 export struct ModuleObjCAvailabilitySignature {

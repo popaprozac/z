@@ -111,7 +111,8 @@ export function prepareObjCSelectorReferences(
     };
     if (selected.visibility == "private" && !activeOwnerMatchesMethod(modules, moduleIndex, bindings, selected)) throw selectorError(module, tree, index, "selector method is private to its type");
     if (selected.visibility == "internal" && (modules[moduleIndex].packageIdentity.byteLength == 0 || modules[moduleIndex].packageIdentity != modules[selected.ownerModuleIndex].packageIdentity)) throw selectorError(module, tree, index, "selector method is internal to its package");
-    try requireNativeAvailability(module, selected.objectiveCAvailability, selected.objectiveCSelector, reference.line, reference.column);
+    const available = valueBindingType(bindings, "__z_native_available");
+    try requireNativeAvailability(module, selected.objectiveCAvailability, selected.objectiveCSelector, available, reference.line, reference.column);
     if (!matchesCallback(modules, moduleIndex, selected, callback.signature)) throw selectorError(module, tree, index, "objc.selector method does not match the registration callback signature");
     if (valueBindingType(bindings, "__z_native_executor_context") != "thread.main") throw selectorError(module, tree, index, "native selector registration requires thread.main");
     evidence.objectiveCSelectors.push(ModuleObjCSelectorResolution({ offset: call.offset, line: call.line, column: call.column,

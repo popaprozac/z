@@ -1,0 +1,9 @@
+a function of that name
+glass 8
+no hologram
+pulse 30
+warmth 7 3
+recent 7
+not yet 3
+closure 42
+waited 35

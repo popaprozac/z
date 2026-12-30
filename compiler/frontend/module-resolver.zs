@@ -3,7 +3,7 @@ import { checkInterrupted } from "./check-interrupt.zs";
 import { TextBuffer } from "std/text";
 import { requireNumericLiteralRange } from "./semantic-expression-types.zs";
 import { validateWrappingShiftCount } from "./semantic-numeric-constants.zs";
-import { requireNativeAvailability, requireFunctionAvailability, requireNativeReferenceAvailability } from "./semantic-native-availability.zs";
+import { availabilityCheck, compareNativeVersions, requireNativeAvailability, requireFunctionAvailability, requireNativeReferenceAvailability } from "./semantic-native-availability.zs";
 import { planNativeObjCSubclass, planNativeObjCSubclasses } from "./semantic-objc-subclass-plans.zs";
 import { prepareObjCSelectorReferences, resolveObjCActionReference, validateObjCSelectorTargets } from "./semantic-objc-selectors.zs";
 import { validateNativeObjCSubclassRawAccess } from "./semantic-objc-subclass-hygiene.zs";
@@ -8454,7 +8454,8 @@ function inferCxxConstructorCall(
     );
   }
   const symbol = view modules[found.moduleIndex].symbols[found.symbolIndex];
-  try requireFunctionAvailability(module, symbol, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
+  const available = valueBindingType(bindings, "__z_native_available");
+  try requireFunctionAvailability(module, symbol, available, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
   const signature = match (in symbol.functionSignature) {
     some(signature) => rebaseModuleFunctionSignature(modules, found.moduleIndex, moduleIndex, signature);
     none => throw resolutionError(
@@ -9436,8 +9437,10 @@ function inferCallableSymbolCall(
             inout evidence
           );
           if (callKind == "foreign") {
+            const available = valueBindingType(bindings, "__z_native_available");
             try requireFunctionAvailability(
-              module, modules[location.moduleIndex].symbols[location.symbolIndex], tree.nodes[index].line, tree.nodes[index].column
+              module, modules[location.moduleIndex].symbols[location.symbolIndex], available,
+              tree.nodes[index].line, tree.nodes[index].column
             );
             recordForeignCallFacts(
               tree,
@@ -12787,6 +12790,11 @@ function inferExpressionNodeKind(
     return "String";
   }
   if (kind == ExpressionKind.booleanExpression) return "boolean";
+  if (kind == ExpressionKind.availableExpression) {
+    const check = try availabilityCheck(module, modules, moduleIndex, node.value, node.offset, node.line, node.column);
+    evidence.availabilityChecks.push(check);
+    return "boolean";
+  }
   if (kind == ExpressionKind.nullExpression) return "null";
   if (kind == ExpressionKind.weakExpression && children.length == 1) {
     const target = try inferExpressionNodeType(
@@ -14027,8 +14035,9 @@ function inferExpressionNodeKind(
         }
         const nativeSubclassContext = valueBindingType(bindings, "__z_native_objc_subclass_base");
         if (nativeSubclassContext.byteLength > 0 || field.objectiveCGetter.byteLength > 0) {
-          try requireNativeReferenceAvailability(module, modules, moduleIndex, receiverValueType, node.line, node.column);
-          try requireNativeAvailability(module, field.objectiveCAvailability, field.name, node.line, node.column);
+          const available = valueBindingType(bindings, "__z_native_available");
+          try requireNativeReferenceAvailability(module, modules, moduleIndex, receiverValueType, available, node.line, node.column);
+          try requireNativeAvailability(module, field.objectiveCAvailability, field.name, available, node.line, node.column);
         }
         match (typeSymbolLocation(modules, moduleIndex, receiverValueType)) {
           some(location) => {
@@ -19696,8 +19705,9 @@ function inferExpressionNodeKind(
                 ? "objcSuperInitializer" : "objcSuper";
             }
             if (method.objectiveCSelector.byteLength > 0) {
-              try requireNativeReferenceAvailability(module, modules, moduleIndex, ownerType, tree.nodes[index].line, tree.nodes[index].column);
-              try requireNativeAvailability(module, method.objectiveCAvailability, method.objectiveCSelector, tree.nodes[index].line, tree.nodes[index].column);
+              const available = valueBindingType(bindings, "__z_native_available");
+              try requireNativeReferenceAvailability(module, modules, moduleIndex, ownerType, available, tree.nodes[index].line, tree.nodes[index].column);
+              try requireNativeAvailability(module, method.objectiveCAvailability, method.objectiveCSelector, available, tree.nodes[index].line, tree.nodes[index].column);
             }
             if (nativeBase.byteLength > 0 && method.objectiveCSelector.byteLength > 0) {
               if ((method.objectiveCConsumesSelf && callKind != "objcSuperInitializer")
@@ -21436,8 +21446,9 @@ function checkStatement(
                   if (field.nativeSubclassStorage) assignmentObjectiveCProperty = false;
                   const nativeSubclassContext = valueBindingType(bindings, "__z_native_objc_subclass_base");
                   if (nativeSubclassContext.byteLength > 0 || field.objectiveCGetter.byteLength > 0) {
-                    try requireNativeReferenceAvailability(module, modules, moduleIndex, receiverType, arena.nodes[index].line, arena.nodes[index].column);
-                    try requireNativeAvailability(module, field.objectiveCAvailability, field.name, arena.nodes[index].line, arena.nodes[index].column);
+                    const available = valueBindingType(bindings, "__z_native_available");
+                    try requireNativeReferenceAvailability(module, modules, moduleIndex, receiverType, available, arena.nodes[index].line, arena.nodes[index].column);
+                    try requireNativeAvailability(module, field.objectiveCAvailability, field.name, available, arena.nodes[index].line, arena.nodes[index].column);
                   }
                   if (
                     field.objectiveCGetter.byteLength > 0
@@ -22072,6 +22083,15 @@ function checkStatement(
             false,
             inout elseBindings
           );
+          if (tree.nodes[root].kind == ExpressionKind.availableExpression) {
+            const before = valueBindingType(bindings, "__z_native_available");
+            for (const check of evidence.availabilityChecks) {
+              if (check.offset != tree.nodes[root].offset) continue;
+              if (before.byteLength > 0 && compareNativeVersions(before, check.version) >= 0) break;
+              addValueBinding(inout thenBindings, "__z_native_available", check.version);
+              break;
+            }
+          }
         }
         none => {}
       }

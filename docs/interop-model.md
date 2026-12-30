@@ -46,7 +46,8 @@ versions also produce `Z0802`, while applicable deprecations produce the
 nonfatal `Z0804` warning. The same minimum reaches Clang header import, generated
 native compilation, and local Swift compilation. With no explicit target, the
 bootstrap preserves version metadata but does not invent a deployment target.
-Runtime availability guards are not yet synthesized.
+`if available (AppKit.NSGlassEffectView)` allows newer declarations in its block
+and asks the system at run time (native-only; see the language reference).
 
 The Clang producer also runs the preprocessor in declaration-preserving mode for
 the requested header. Active object-like integer-literal macros defined directly

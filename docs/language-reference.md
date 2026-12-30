@@ -6306,8 +6306,36 @@ after that minimum version or obsoleted by it are unavailable; applicable
 deprecations produce warnings. The same minimum version reaches header import,
 generated native compilation, and local Swift compilation. If no target is
 configured, Z does not invent one for version comparisons. Stage 0 accepts only
-the host platform; cross-compilation and runtime availability guards remain
-future work.
+the host platform, and cross-compilation remains future work.
+
+A program can still use something newer than its minimum version where the
+system has it. `if available` asks while the program runs:
+
+```zs
+if available (AppKit.NSGlassEffectView) {
+  window.contentView = AppKit.NSGlassEffectView.alloc().init();
+} else {
+  window.contentView = plain;
+}
+```
+
+The parentheses hold one name that an Apple header declares: a class, a method
+or property of a class (`AppKit.NSView.prefersCompactControlSizeMetrics`), or a
+C function. Z takes the version that brought it from the header. Inside the
+block, everything up to that version may be used, so one check covers a whole
+feature; anything newer is still an error, and a second check inside the block
+allows it. The closures and async code written in the block may use the same.
+
+- A name whose header gives no version is an error: there is nothing to ask.
+- Where the minimum version is already as new, the answer is always yes. That
+  is not an error, because a library can't know the minimum version of the
+  program that uses it.
+- `available` is a word only between `if` and `(`. It stays an ordinary name
+  everywhere else.
+- The condition stands alone: it doesn't combine with `&&`, `||` or `!`, and
+  `if available` doesn't produce a value.
+
+`if available` is native-only.
 
 Native library selection is explicit project configuration:
 

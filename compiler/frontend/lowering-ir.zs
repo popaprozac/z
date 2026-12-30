@@ -20715,6 +20715,15 @@ function lowerExpressionNode(
       labels
     );
   }
+  if (tree.nodes[index].kind == ExpressionKind.availableExpression) {
+    for (const check of evidence.availabilityChecks) {
+      if (check.offset != tree.nodes[index].offset) continue;
+      return pushExpression(
+        inout output, LoweredExpressionKind.foreignValue, check.condition, Array<usize>(), Array<String>()
+      );
+    }
+    throw "native lowering lost an availability check";
+  }
   if (tree.nodes[index].kind == ExpressionKind.booleanExpression) {
     return pushExpression(
       inout output,
@@ -31439,7 +31448,8 @@ function testExpressionTypeName(
   if (tree.nodes[index].kind == ExpressionKind.stringExpression) {
     return Option.some("String");
   }
-  if (tree.nodes[index].kind == ExpressionKind.booleanExpression) {
+  if (tree.nodes[index].kind == ExpressionKind.booleanExpression
+    || tree.nodes[index].kind == ExpressionKind.availableExpression) {
     return Option.some("boolean");
   }
   if (tree.nodes[index].kind == ExpressionKind.callExpression) {

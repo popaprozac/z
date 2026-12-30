@@ -9240,6 +9240,12 @@ function appendExpressionItself(
       == LoweredExpressionKind.foreignValue
   ) {
     if (declaration.expressions[index].hiddenByLocal) output.append("z_header_");
+    // Clang lets nothing jump into a block that it guards itself, and a paused
+    // function goes on where it stopped.
+    if (asksAvailability(declaration.expressions[index])) {
+      const generates = match (in declaration.generatorResult) { some(_) => true; none => false; };
+      if (declaration.asynchronous || generates) output.append("(bool)");
+    }
     output.append(declaration.expressions[index].value);
     if (
       declaration.expressions[index].hiddenByLocal
@@ -18819,6 +18825,20 @@ function appendCallableOwnerEnvironmentTypes(
       }
       index = index + 1;
     }
+}
+
+function asksAvailability(in expression: LoweredExpression): boolean {
+  return expression.kind == LoweredExpressionKind.foreignValue
+    && stringStartsWith(expression.value, "__builtin_available(");
+}
+
+function programAsksAvailability(in program: LoweredProgram): boolean {
+  for (const declaration of program.functions) {
+    for (const expression of declaration.expressions) {
+      if (asksAvailability(expression)) return true;
+    }
+  }
+  return false;
 }
 
 function appendCallableHelpers(
@@ -36930,9 +36950,18 @@ function emitLoweredC(
   try appendTaskScopeScheduleHelpers(inout output, program);
   try appendAsyncMethodAwaitStartPrototypes(inout output, program);
   appendGeneratorHandleHelpers(inout output, program);
+  // The body of a closure or an async function is a C function of its own,
+  // where clang can't see the `if` around it. Z has checked what it uses.
+  // shortcut: a header's constant is not among that, so one newer than the
+  // minimum goes unseen here, until the header reader records its version.
+  const asksAvailability = programAsksAvailability(program);
+  if (asksAvailability) {
+    output.append("#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wunguarded-availability-new\"\n#pragma clang diagnostic ignored \"-Wunguarded-availability\"\n#pragma clang diagnostic ignored \"-Wunsupported-availability-guard\"\n");
+  }
   try appendYieldFrameHelpers(inout output, program);
   try appendGeneratorHelpers(inout output, program);
   try appendCallableHelpers(inout output, program);
+  if (asksAvailability) output.append("#pragma clang diagnostic pop\n");
   try appendAsyncCallableAwaitHelpers(inout output, program);
   try appendAsyncMethodAwaitHelpers(inout output, program);
   try appendPersistentAsyncParentHelpers(inout output, program);
