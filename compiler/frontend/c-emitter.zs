@@ -41,6 +41,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
   collectStatementTree,
+  reportsForeignError,
   userMethodTarget,
 } from "./lowering-ir.zs";
 import { ParsedModule } from "./module-symbols.zs";
@@ -35169,6 +35170,9 @@ function appendObjCFailureRuntime(inout output: TextBuffer): void {
 }
 
 function programCatchesObjCErrors(in program: LoweredProgram): boolean {
+  for (const foreign of program.foreignFunctions) {
+    if (reportsForeignError(foreign.arguments)) return true;
+  }
   for (const declaration of program.functions) {
     for (const expression of declaration.expressions) {
       if (expression.objectiveCErrorResult.byteLength > 0) return true;
@@ -36308,7 +36312,12 @@ function emitLoweredC(
     appendForeignObjects(inout output, foreign);
     appendForeignText(inout output, foreign);
     const holdsReturn = returned.byteLength > 0 && returned != "void" && finishesForeignCall(foreign);
-    if (returned.byteLength == 0) output.append(`  ${errorType} status = `);
+    const reports = reportsForeignError(foreign.arguments);
+    if (reports) {
+      const object = foreign.resultBridge.byteLength > 0;
+      output.append(`  CFErrorRef z_error = NULL;\n  ${object ? "id" : "bool"} returned = `);
+      if (object) output.append(`(${foreign.resultBridge} id)`);
+    } else if (returned.byteLength == 0) output.append(`  ${errorType} status = `);
     else {
       if (holdsReturn) output.append(`  ${returned} returned = `);
       else output.append(returned == "void" ? "  " : "  return ");
@@ -36358,6 +36367,14 @@ function emitLoweredC(
     appendForeignTextRelease(inout output, foreign);
     if (returned.byteLength > 0) {
       output.append(holdsReturn ? "  return returned;\n}\n\n" : "}\n\n");
+      continue;
+    }
+    if (reports) {
+      const result = view foreign.resultType;
+      output.append("  NSError *failure = (__bridge_transfer NSError *)z_error;\n");
+      output.append(`  if (returned) return (Z_${result}){ .tag = Z_${result}Tag_success`);
+      if (foreign.resultBridge.byteLength > 0) output.append(", .payload = { .success = z_stage1_objc_owned(returned) }");
+      output.append(` };\n  return (Z_${result}){ .tag = Z_${result}Tag_failure, .payload = { .failure = z_stage1_objc_owned(z_stage1_objc_failure(failure, @"${foreign.nativeName}")) } };\n}\n\n`);
       continue;
     }
     output.append("  if (");

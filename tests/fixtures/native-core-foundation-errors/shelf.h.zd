@@ -1,0 +1,3 @@
+declare module "./shelf.h" {
+  export function shelf_check(books: _, out error: _ | null): _;
+}

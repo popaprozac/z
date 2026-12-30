@@ -1052,6 +1052,9 @@ The result alone decides whether the method failed, as Cocoa's rule says: a
 method may write an error and still succeed. A method that fails without giving
 an error throws an `NSError` of domain `z.objc` that names the method.
 
+A C function that ends in a `CFErrorRef *` follows the same rules; see
+[Native interop](language-reference.md#native-interop).
+
 A method keeps its own result, and gives its error through an `out` argument,
 when its result can't mean failure, such as an `NSInteger`, or when the header
 marks it `NS_SWIFT_NOTHROW`. Any other pointer that a method fills with an

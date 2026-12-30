@@ -8166,6 +8166,12 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "made 0 2 color", "missing -1 true", "shared 0.5 0.5", "palette color", "found",
         "swatch blue in a text too long for a pointer", "failed 1", "streams 1 1", "path", "",
       ].join("\n").repeat(2)}signed com.apple.calculator\n0\ntrue\n`],
+      // C functions that end in a `CFErrorRef *` throw it.
+      ["tests/fixtures/native-core-foundation-errors/main.zs", [
+        "a title too long for a pointer: 3", "failed: shelf -4", "no title: shelf 0",
+        "z.objc 0: shelf_close failed without giving an error", "warned", "count 0: shelf -2", "check true true",
+        "NSCocoaErrorDomain 260", "",
+      ].join("\n").repeat(2)],
       // What `out` and `inout` accept, and a null check's end at a call.
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
@@ -8396,6 +8402,9 @@ function main(): i32 { return 0; }
         'the header says that the SecStaticCodeRef from "SecStaticCodeCreateWithPath" is owned; remove borrowed;'],
       ["Security", `${code} { deinit CFRelease; }): _;`, "",
         "a SecStaticCodeRef is an Objective-C object, which Z releases itself; remove deinit CFRelease"],
+      ["CoreFoundation", "", "CF.CFURLResourceIsReachable(url);", "throwing call requires `attempt` or `try`"],
+      ["CoreFoundation", "export function CFURLResourceIsReachable(in url: _, out error: _ | null { borrowed; }): _;", "",
+        'the header says that the CFErrorRef from "CFURLResourceIsReachable" is owned; remove borrowed;'],
     ] as const) {
       const declaration = resolve(bridged, `${framework}.h.zd`);
       rmSync(declaration, { force: true });
@@ -8405,7 +8414,7 @@ import CF from "CoreFoundation/CoreFoundation.h";
 import CFNetwork from "CFNetwork/CFNetwork.h";
 import CG from "CoreGraphics/CoreGraphics.h";
 import Security from "Security/Security.h";
-function use(in color: CG.CGColorRef, in path: CG.CGPathRef, in any: objc.Object): void {
+function use(in color: CG.CGColorRef, in path: CG.CGPathRef, in any: objc.Object, in url: CF.CFURLRef): void {
   ${body}
 }
 function main(): i32 { return 0; }
