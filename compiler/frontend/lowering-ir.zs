@@ -45614,6 +45614,26 @@ function namedTypeKind(kind: ModuleSymbolKind): boolean {
     || kind == ModuleSymbolKind.typeAliasSymbol;
 }
 
+// The type of a field in a header's struct, or of a property of one of its
+// classes. SDK classes repeat property types heavily, so `known` keeps those.
+function headerFieldType(
+  in program: Program,
+  in types: Array<LoweredImportedType>,
+  inout known: Map<String, LoweredType>,
+  in name: String,
+  record: boolean
+): LoweredType throws String {
+  if (record) return try loweredForeignFieldType(types, name);
+  const found = known.get(name);
+  match (in found) {
+    some(type) => return LoweredType({ kind: type.kind, name: copy type.name });
+    none => {}
+  }
+  const type = try lowerModuleTypeName(program, types, name);
+  known.set(copy name, copy type);
+  return type;
+}
+
 function importedTypesForModule(
   in program: Program,
   in graph: ModuleGraph,
@@ -45781,13 +45801,6 @@ function importedTypesForModule(
     foreignObjCTypeNames.add(copy type.nativeTypeName);
     types.push(copy type);
   }
-  // SDK interfaces repeat property types heavily. Resolve each spelling once
-  // per imported-type table shape, retaining exact-name precedence and the
-  // ordinary diagnostics. Appending a type can change lookup precedence, so
-  // discard the memo whenever the table grows. Field population itself does
-  // not change the name/kind/target evidence used by lowerModuleTypeName.
-  let propertyTypeMemo = Map<String, LoweredType>();
-  let propertyTypeMemoLength = types.length;
   for (const symbol of graph.modules[moduleIndex].symbols) {
     if (
       (
@@ -45804,58 +45817,8 @@ function importedTypesForModule(
             && (signature.foreignKind == "objcInterface" || signature.foreignKind == "objcSubclass")
             && signature.foreignNativeName.byteLength > 0
           ) {
-            // Source subclasses precede imported scalar/record declarations in
-            // symbol order. Populate their inherited properties after the ABI
-            // types below, not as if those properties were inline Z storage.
-            if (signature.foreignKind == "objcSubclass") continue;
-            let importedIndex: usize = 0;
-            while (
-              importedIndex < types.length
-              && types[importedIndex].localName != symbol.name
-            ) {
-              importedIndex = importedIndex + 1;
-            }
-            if (importedIndex >= types.length) {
-              throw `native lowering lost Objective-C type ${symbol.name}`;
-            }
-            let fields = Array<LoweredField>();
-            for (const field of signature.fields) {
-              if (propertyTypeMemoLength != types.length) {
-                propertyTypeMemo = Map<String, LoweredType>();
-                propertyTypeMemoLength = types.length;
-              }
-              const cached = propertyTypeMemo.get(field.typeName);
-              const fieldType = match (in cached) {
-                some(type) => LoweredType({ kind: type.kind, name: copy type.name });
-                none => {
-                  const type = try lowerModuleTypeName(
-                    program,
-                    types,
-                    field.typeName
-                  );
-                  propertyTypeMemo.set(copy field.typeName, copy type);
-                  select type;
-                }
-              };
-              fields.push(LoweredField({
-                name: field.name.copyBytes(0, field.name.byteLength),
-                type: fieldType,
-                optionalField: false,
-                borrowedView: false,
-                defaultTarget: "",
-                classProperty: field.classProperty,
-                objectiveCGetter: field.objectiveCGetter.copyBytes(
-                  0,
-                  field.objectiveCGetter.byteLength
-                ),
-                objectiveCSetter: field.objectiveCSetter.copyBytes(
-                  0,
-                  field.objectiveCSetter.byteLength
-                ),
-                objectiveCNativeType: copy field.objectiveCNativeType,
-              }));
-            }
-            types[importedIndex].fields = move fields;
+            // Listed above. Its properties come below.
+            continue;
           } else if (
             symbol.kind == ModuleSymbolKind.enumSymbol
             &&
@@ -45961,23 +45924,6 @@ function importedTypesForModule(
             symbol.kind == ModuleSymbolKind.structSymbol
             && signature.foreignNativeName.byteLength > 0
           ) {
-            let fields = Array<LoweredField>();
-            for (const field of signature.fields) {
-              const fieldType = match (attempt loweredForeignFieldType(
-                types,
-                field.typeName
-              )) {
-                success(type) => type;
-                failure(error) => throw `${error} in field "${symbol.name}.${field.name}"`;
-              };
-              fields.push(LoweredField({
-                name: field.name.copyBytes(0, field.name.byteLength),
-                type: fieldType,
-                optionalField: false,
-                borrowedView: false,
-                defaultTarget: field.foreignSize ? `sizeof(${signature.foreignNativeName})` : "",
-              }));
-            }
             types.push(LoweredImportedType({
               localName: symbol.name.copyBytes(0, symbol.name.byteLength),
               targetName: signature.foreignNativeName.copyBytes(
@@ -45997,7 +45943,7 @@ function importedTypesForModule(
                 0,
                 signature.foreignResourceRelease.byteLength
               ),
-              fields,
+              fields: Array<LoweredField>(),
               variants: Array<LoweredVariant>(),
               payloadBearing: false,
               underlyingType: "",
@@ -46145,23 +46091,48 @@ function importedTypesForModule(
       }));
     }
   }
+  // The fields of a header's structs and the properties of its classes, now that
+  // every type they name is listed: a name imported by itself comes before the
+  // rest of its header.
+  let propertyTypes = Map<String, LoweredType>();
   for (const symbol of graph.modules[moduleIndex].symbols) {
     match (in symbol.typeSignature) {
       some(signature) => {
-        if (signature.foreignKind != "objcSubclass" || genericNativeSubclass(signature)) continue;
+        const subclass = signature.foreignKind == "objcSubclass";
+        if (genericNativeSubclass(signature) || (!subclass && symbol.foreignHeader.byteLength == 0)) continue;
+        let typeIndex = types.length;
+        while (typeIndex > 0) {
+          if (types[typeIndex - 1].localName == symbol.name
+            && types[typeIndex - 1].nativeTypeName == signature.foreignNativeName) break;
+          typeIndex = typeIndex - 1;
+        }
+        const record = typeIndex > 0 && types[typeIndex - 1].kind == LoweredTypeKind.foreignStructType;
+        const object = typeIndex > 0 && types[typeIndex - 1].kind == LoweredTypeKind.foreignObjCType;
+        if (!subclass && !record && !object) continue;
         let fields = Array<LoweredField>();
         for (const field of signature.fields) {
+          const fieldType = match (attempt headerFieldType(
+            program, types, inout propertyTypes, field.typeName, record
+          )) {
+            success(type) => type;
+            failure(error) => throw `${error} in field "${symbol.name}.${field.name}"`;
+          };
           fields.push(LoweredField({
             name: copy field.name,
-            type: try lowerModuleTypeName(program, types, field.typeName),
-            optionalField: false, borrowedView: false, defaultTarget: "",
+            type: fieldType,
+            optionalField: false, borrowedView: false,
+            defaultTarget: record && field.foreignSize ? `sizeof(${signature.foreignNativeName})` : "",
             classProperty: field.classProperty,
             objectiveCGetter: copy field.objectiveCGetter,
             objectiveCSetter: copy field.objectiveCSetter,
             objectiveCNativeType: copy field.objectiveCNativeType,
           }));
         }
-        let typeIndex: usize = 0;
+        if (!subclass) {
+          types[typeIndex - 1].fields = move fields;
+          continue;
+        }
+        typeIndex = 0;
         while (typeIndex < types.length) {
           if (types[typeIndex].nativeObjCSubclass
             && types[typeIndex].nativeTypeName == signature.foreignNativeName) {

@@ -8278,6 +8278,9 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
         "square 3", "side -9", "items 7 2", "",
       ].join("\n")],
+      // A struct and classes imported by name alone, without the header types
+      // that their fields and properties use. This was an internal error.
+      ["tests/fixtures/native-selective-headers.zs", "13 true true\ntrue true\n"],
       // Closures that change what is around them, where that is allowed.
       ["tests/fixtures/native-closure-changes.zs", [
         "before item 1", "before item 2", "before item 3", "before item 8", "after 1 item 7", "kept item 2 2",
