@@ -790,6 +790,8 @@ function foreignFunctionSignature(
     }
   }
   let typeParameters = Array<String>();
+  let foreignAvailability = Array<ModuleObjCAvailabilitySignature>();
+  for (const fact of contract.availability) { foreignAvailability.push(objcAvailabilitySignature(fact)); }
   // Not a name of the header's, which may have a type of the same name.
   let returnType = copy contract.returnType;
   if (contract.comCall.asks) typeParameters.push(copy askedInterface);
@@ -809,6 +811,7 @@ function foreignFunctionSignature(
     invalidatesLifetimes,
     foreignResultAcquire: copy contract.resultAcquire,
     comCall: copy contract.comCall,
+    foreignAvailability,
     returnType,
     errorType,
     variadic: contract.variadic,

@@ -954,6 +954,8 @@ export struct ModuleFunctionSignature {
   // the call takes Z's own, by "share" or "claim".
   foreignResultAcquire: String = "";
   comCall: ModuleComCall = ModuleComCall({});
+  // The systems a C function exists on, on its own symbol's signature only.
+  foreignAvailability: Array<ModuleObjCAvailabilitySignature> = Array<ModuleObjCAvailabilitySignature>();
 }
 
 export struct ModuleGraph {

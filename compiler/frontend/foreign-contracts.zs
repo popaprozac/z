@@ -232,6 +232,8 @@ export struct NativeForeignFunctionContract {
   comCall: ModuleComCall = ModuleComCall({});
   // "thread.main" when the header or `.zd` contract says it runs only on main.
   executorAffinity: String = "";
+  // The systems the header says it exists on.
+  availability: Array<NativeForeignObjCAvailabilityContract> = Array<NativeForeignObjCAvailabilityContract>();
 }
 
 export struct NativeForeignCallbackContract {
@@ -6114,6 +6116,27 @@ function normalizedObjCAvailability(
   });
 }
 
+function functionAvailability(
+  in declarations: RawForeignModuleDeclarations, start: usize, count: usize
+): Array<NativeForeignObjCAvailabilityContract> {
+  let facts = Array<NativeForeignObjCAvailabilityContract>();
+  let index: usize = 0;
+  while (index < count) {
+    const fact = view declarations.availability[start + index];
+    facts.push(NativeForeignObjCAvailabilityContract({
+      platform: copiedOptionalText(fact.platform),
+      introduced: copiedOptionalText(fact.introduced),
+      deprecated: fact.deprecated,
+      deprecatedVersion: copiedOptionalText(fact.deprecatedVersion),
+      obsoleted: copiedOptionalText(fact.obsoleted),
+      unavailable: fact.unavailable,
+      message: copiedOptionalText(fact.message),
+    }));
+    index = index + 1;
+  }
+  return facts;
+}
+
 function normalizedObjCPropertyAvailability(
   in availability: RawForeignObjCPropertyAvailability
 ): NativeForeignObjCAvailabilityContract {
@@ -9110,6 +9133,11 @@ export function normalizeForeignContractsAt(
       invalidatesLifetimes,
       resultAcquire,
       executorAffinity: foreignAffinity(contract.executorAffinity, declarations.overloads[overloadIndex].executorAffinity),
+      availability: functionAvailability(
+        declarations,
+        declarations.overloads[overloadIndex].availabilityStart,
+        declarations.overloads[overloadIndex].availabilityCount
+      ),
     }));
   }
   place = ContractPlace({});
@@ -9251,6 +9279,7 @@ export function normalizeForeignContractsAt(
         ),
         resultAcquire: copy returnBridge,
         executorAffinity: foreignAffinity("", overload.executorAffinity),
+        availability: functionAvailability(declarations, overload.availabilityStart, overload.availabilityCount),
       }));
       failure(_) => {}
     }

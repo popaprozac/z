@@ -151,6 +151,73 @@ function attributeAvailability(in text: String): Option<CAvailability> {
   return Option.none;
 }
 
+// `API_AVAILABLE(macos(10.13), ios(11))`, `API_DEPRECATED("why", macos(10.13, 14))`
+// or `API_UNAVAILABLE(macos)`, written at `start` of `file`. With `_BEGIN` after
+// the name, one is about everything up to its end.
+function macroAvailability(inout sources: HeaderSources, in file: String, start: usize): Array<CAvailability> {
+  let result = Array<CAvailability>();
+  if (file.byteLength == 0) return result;
+  const source = headerSource(inout sources, file);
+  const length = sources.texts[source].length;
+  if (start >= length) return result;
+  const text = sourceText(sources, source, start, length - start > 4096 ? start + 4096 : length);
+  const nameEnd = wordEnd(text, 0);
+  const word = text.copyBytes(0, nameEnd);
+  const name = word.endsWith("_BEGIN") ? word.copyBytes(0, nameEnd - 6) : copy word;
+  const unavailable = name == "API_UNAVAILABLE";
+  const deprecated = name == "API_DEPRECATED" || name == "API_DEPRECATED_WITH_REPLACEMENT";
+  if (!unavailable && !deprecated && name != "API_AVAILABLE") return result;
+  let message = Option<String>.none;
+  let index = skipSpaces(text, nameEnd);
+  if (index == text.byteLength || text.byteAt(index) != 40) return result;
+  index = index + 1;
+  while (index < text.byteLength && text.byteAt(index) != 41) {
+    if (text.byteAt(index) == 34) {
+      const quoted = quotedText(text, index + 1);
+      match (in quoted) {
+        some(words) => { index = index + words.byteLength + 2; }
+        none => { return result; }
+      }
+      message = quoted;
+      continue;
+    }
+    const platformEnd = wordEnd(text, index);
+    if (platformEnd == index) {
+      index = index + 1;
+      continue;
+    }
+    const platform = text.copyBytes(index, platformEnd);
+    index = skipSpaces(text, platformEnd);
+    let versions = Array<String>();
+    if (index < text.byteLength && text.byteAt(index) == 40) {
+      while (index < text.byteLength && text.byteAt(index) != 41) {
+        const version = skipSpaces(text, index + 1);
+        versions.push(text.copyBytes(version, versionEnd(text, version)));
+        index = version;
+        while (index < text.byteLength && text.byteAt(index) != 41 && text.byteAt(index) != 44) {
+          index = index + 1;
+        }
+      }
+      index = index + 1;
+    }
+    if (!unavailable && versions.length == 0) continue;
+    result.push(CAvailability({
+      platform: Option.some(lowercase(platform)),
+      introduced: versionAt(versions, 0),
+      deprecated,
+      deprecatedVersion: versionAt(versions, 1),
+      unavailable,
+      message: copy message,
+    }));
+  }
+  return result;
+}
+
+function versionAt(in versions: Array<String>, index: usize): Option<String> {
+  if (index >= versions.length || versions[index].byteLength == 0) return Option.none;
+  return Option.some(copy versions[index]);
+}
+
 // `API_AVAILABLE(macos(10.13), ios(11))` before the declaration's semicolon,
 // for a system whose headers expand it to nothing.
 function writtenAvailability(
@@ -215,6 +282,9 @@ export function declarationAvailability(
   in file: String
 ): Array<CAvailability> {
   let result = Array<CAvailability>();
+  // Apple's macros keep the versions out of the attribute that clang points at,
+  // and give an attribute for each system.
+  let seen = Option<usize>.none;
   let child = index + 1;
   while (child < nodes[index].end) {
     if (nodes[child].kind == "UnavailableAttr" || nodes[child].kind == "DeprecatedAttr") {
@@ -228,12 +298,26 @@ export function declarationAvailability(
       const text = attributeText(inout sources, nodes[child], file);
       match (attributeAvailability(text)) {
         some(availability) => { result.push(availability); }
-        none => {}
+        none => {
+          match (nodes[child].start) {
+            some(start) => {
+              const known = match (seen) { some(offset) => offset == start; none => false; };
+              if (!known) {
+                const items = macroAvailability(inout sources, file, start);
+                for (const item of items) { result.push(copy item); }
+              }
+              seen = Option.some(start);
+            }
+            none => {}
+          }
+        }
       }
     }
     child = nodes[child].end;
   }
   if (result.length > 0 || file.byteLength == 0) return result;
+  // What follows a class's name are its members.
+  if (nodes[index].kind == "ObjCInterfaceDecl") return result;
   return writtenAvailability(inout sources, nodes[index], file);
 }
 
