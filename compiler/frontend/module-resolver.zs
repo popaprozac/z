@@ -40,6 +40,7 @@ import {
 import { placeInConstant, requireConstantData, waitsForConstant } from "./semantic-constants.zs";
 import { nativeInitializerSelector, optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
 import {
+  bridgedMethodType,
   fillsObjCObjects,
   methodCallShapeWithOptional,
   namedMethodShapes,
@@ -5546,6 +5547,10 @@ function appendObjCProtocolAdapterPlan(
           if (fillsObjCObjects(requirement)) throw objcCodedError(module, tree, ownerNode, code,
             `Objective-C protocol method "${requirement.objectiveCSelector}" gives its error or an object through a pointer, which a Z method can't do yet`
           );
+          const bridged = bridgedMethodType(requirement);
+          if (bridged.byteLength > 0) throw objcCodedError(module, tree, ownerNode, code,
+            `Objective-C protocol method "${requirement.objectiveCSelector}" takes or gives a ${bridged}, which a Z method can't do yet`
+          );
           let nativeParameterTypes = Array<String>();
           for (const nativeType of requirement.objectiveCParameterNativeTypes) {
             nativeParameterTypes.push(nativeType.copyBytes(
@@ -8252,6 +8257,11 @@ function missingForeignMember(
   );
   const relative = path.copyBytes(namespaceRootLength(path), path.byteLength);
   const name = relative.byteLength > 0 ? `${relative}.${memberName}` : memberName.copyBytes(0, memberName.byteLength);
+  for (const function_ of modules[moduleIndex].symbols[namespaceIndex].foreignLeftOutFunctions) {
+    if (function_.name == name) {
+      return resolutionError(ModuleResolveErrorKind.missingExport, module.path, function_.reason, line, column);
+    }
+  }
   return resolutionError(
     ModuleResolveErrorKind.missingExport,
     module.path,
@@ -14364,6 +14374,7 @@ function inferExpressionNodeKind(
       }
       const targetName = typeExpressionName(tree, children[1]);
       let targetIsObjectiveCClass = false;
+      let targetHasNoClass = false;
       if (targetName.byteLength > 0) {
         match (typeSymbolLocation(modules, moduleIndex, targetName)) {
           some(location) => {
@@ -14378,6 +14389,7 @@ function inferExpressionNodeKind(
                   }
                   targetIsObjectiveCClass = signature.foreignKind == "objcInterface"
                     || signature.foreignKind == "objcSubclass";
+                  targetHasNoClass = stringStartsWith(signature.foreignNativeName, "ZObject_");
                 }
                 none => {}
               }
@@ -14386,6 +14398,10 @@ function inferExpressionNodeKind(
           none => {}
         }
       }
+      // shortcut: nothing asks for a C type's own kind yet, as `CFGetTypeID` does.
+      if (targetHasNoClass) throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `instanceof can't check for a ${sourceTypeDisplayName(modules, moduleIndex, targetName)}: it is a C type without an Objective-C class`,
+        tree.nodes[children[1]].line, tree.nodes[children[1]].column);
       // A built-in type such as `i32` names no symbol; only a header type
       // without attached metadata is left for a later check.
       if (

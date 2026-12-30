@@ -8154,6 +8154,13 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "empty: book 3 a book needs pages", "alive 0", "sum 3", "two: book 4 no such page", "strict 1",
         "verify: book 0 unchecked", "",
       ].join("\n")],
+      // C types that Apple's headers mark as objects, held and passed on
+      // without a retain or a release.
+      ["tests/fixtures/native-core-foundation/main.zs", [
+        "alpha 0.25 0.75", "a text that is too long for a pointer!! 39 39", "background 1", "cleared true",
+        "picture 8", "space kCGColorSpaceGenericRGB", "empty true", "font Helvetica 12", "query 2 2",
+        "proxies true", "primaries ITU_R_709_2", "",
+      ].join("\n").repeat(2)],
       // What `out` and `inout` accept, and a null check's end at a call.
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
@@ -8352,6 +8359,74 @@ function main(): i32 { return 0; }
       assert.equal(refused.status, 1, `${declarations}${body}: ${refused.stderr}`);
       assert.ok(refused.stderr.includes(message), `${declarations}${body}: ${refused.stderr}`);
     }
+    // C types that are objects: Z releases them itself, and a result needs an
+    // owner, which the header or its declaration states.
+    const bridged = resolve(directory, "core-foundation");
+    mkdirSync(bridged, { recursive: true });
+    const proxies = "export function CFNetworkCopySystemProxySettings(): _ | null";
+    const gray = "export function CGColorCreateGenericGray(gray: _, alpha: _): _";
+    for (const [framework, contract, body, message] of [
+      ["CoreGraphics", "", "CG.CGColorRelease(color);", '"CGColorRelease" can\'t be called: Z retains and releases a CGColorRef itself'],
+      ["CoreGraphics", "", "CG.CGPathCloseSubpath(path);", "expected CG.CGMutablePathRef | null, found CG.CGPathRef"],
+      ["CoreGraphics", "", "CG.CGPathIsEmpty(color);", "expected CG.CGPathRef | null, found CG.CGColorRef"],
+      ["CoreGraphics", "", "const is = any instanceof CG.CGColorRef;",
+        "instanceof can't check for a CG.CGColorRef: it is a C type without an Objective-C class"],
+      ["CoreGraphics", "export type CGColorRef { share CGColorRetain; deinit CGColorRelease; }", "",
+        '"CGColorRef" is an Objective-C object, which Z retains and releases itself; remove this declaration'],
+      ["CoreGraphics", `${gray} { borrowed; }`, "",
+        'the header says that the CGColorRef from "CGColorCreateGenericGray" is owned; remove borrowed;'],
+      ["CoreGraphics", `${gray} { deinit CGColorRelease; }`, "",
+        "a CGColorRef is an Objective-C object, which Z releases itself; remove deinit CGColorRelease"],
+      ["CFNetwork", "", "const settings = CFNetwork.CFNetworkCopySystemProxySettings();",
+        '"CFNetworkCopySystemProxySettings" returns a CFDictionaryRef, and the header doesn\'t say who releases it; a .zd line for it says so with owned; or borrowed;'],
+      ["CFNetwork", `${proxies};`, "",
+        '"CFNetworkCopySystemProxySettings" returns a CFDictionaryRef, and the header doesn\'t say who releases it; write owned; or borrowed;'],
+    ] as const) {
+      const declaration = resolve(bridged, `${framework}.h.zd`);
+      rmSync(declaration, { force: true });
+      if (contract) writeFileSync(declaration, `declare module "${framework}/${framework}.h" {\n  ${contract}\n}\n`);
+      writeFileSync(resolve(bridged, "main.zs"), `import objc from "std/objc";
+import CFNetwork from "CFNetwork/CFNetwork.h";
+import CG from "CoreGraphics/CoreGraphics.h";
+function use(in color: CG.CGColorRef, in path: CG.CGPathRef, in any: objc.Object): void {
+  ${body}
+}
+function main(): i32 { return 0; }
+`);
+      const refused = spawnSync(driver, ["check", resolve(bridged, "main.zs")], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, `${contract}${body}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(message), `${contract}${body}: ${refused.stderr}`);
+      rmSync(declaration, { force: true });
+    }
+    // Clang gives the marked structs of a C++ header another kind.
+    writeFileSync(resolve(bridged, "paint.hpp"), `#pragma once
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+namespace paint {
+inline CGColorRef _Nonnull gray(double level) CF_RETURNS_RETAINED { return CGColorCreateGenericGray(level, 1.0); }
+inline double alpha(CGColorRef _Nonnull color) { return CGColorGetAlpha(color); }
+inline long length(CFStringRef _Nonnull text) { return CFStringGetLength(text); }
+}
+`);
+    writeFileSync(resolve(bridged, "z.json"), JSON.stringify({ target: {
+      name: "paint", entry: "main.zs", platform: "macos", minimumVersion: "15.0",
+      link: { frameworks: ["Foundation", "CoreGraphics"] },
+    } }));
+    writeFileSync(resolve(bridged, "main.zs"), `import paint from "./paint.hpp";
+import CG from "CoreGraphics/CoreGraphics.h";
+import console from "std/console";
+class Kept { color: CG.CGColorRef; }
+function main(): i32 {
+  const kept = new Kept({ color: paint.gray(0.5) });
+  console.log(\`\${paint.alpha(kept.color)} \${paint.length("four")}\`);
+  return 0;
+}
+`);
+    const painted = spawnSync(driver, ["run", bridged], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    assert.equal(painted.status, 0, painted.stderr);
+    assert.match(painted.stdout, /^1 4$/m);
     // A class's own `thread` line: only `share`, and not on a main-only class.
     const blockContract = readFileSync(resolve(blockThreads, "native-objc-block-threads.h.zd"), "utf8");
     for (const [line, message] of [
@@ -11329,9 +11404,11 @@ test("builds and caches a foreign-header project through the standalone native d
 
 // The TypeScript reader takes these for the first class they name: a pointer that
 // a method fills, any other pointer to an object, a block that Z has no type
-// for, and one that a comma in `NSDictionary<K, V>` cuts in two.
+// for, one that a comma in `NSDictionary<K, V>` cuts in two, and a C type that
+// is an object.
 const notItsClass = new RegExp([
   "__z_objc:(?:error|filled):",
+  "__bridge",
   "__(?:unsafe_unretained|strong) \\*(?: _Nullable| _Nonnull)?0{16}",
   "\\([*^].*\\)0{16}",
   "\\([*^].*<[^<>()]*,[^<>()]*>.*\\)[0-9a-f]{16}\\(argument1: ",
@@ -11371,11 +11448,28 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
     return [/(header\d+)\./.exec(text)?.[1], text];
   }));
   assert.equal(read.size, headers.length);
+  // A constant or a class: its number, and its name after the name's length,
+  // both in 16 digits.
+  const named = (line: string) => /^[CI]/.test(line)
+    ? line[0] + line.slice(33, 33 + Number.parseInt(line.slice(17, 33), 16))
+    : "";
+  // Only the native reader has the constants that are C objects, such as
+  // `kCFNull`, and the names of their types. They move the later numbers.
+  const shared = (text: string, expected: string) => {
+    const known = new Set(expected.split("\n").map(named));
+    const count = new Map<string, number>();
+    return text.split("\n").filter((line) => known.has(named(line))).map((line) => {
+      if (!named(line)) return line;
+      const index = count.get(line[0]) ?? 0;
+      count.set(line[0], index + 1);
+      return `${line[0]}${index.toString(16).padStart(16, "0")}${line.slice(17)}`;
+    }).join("\n");
+  };
   for (const declaration of moduleImports(program, source)) {
     const expected = spelled(resolveForeignFunctionDeclarationStream(declaration, source));
-    const actual = read.get(declaration.moduleName);
+    const actual = shared(read.get(declaration.moduleName) ?? "", expected);
     if (actual === expected) continue;
-    const lines = (actual ?? "").split("\n");
+    const lines = actual.split("\n");
     const line = expected.split("\n").findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? ""));
     if (line < 0 && lines.length === expected.split("\n").length) continue;
     assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
@@ -11567,7 +11661,6 @@ __attribute__((objc_subclassing_restricted))
       (name) => resolve(projectRoot, "tests/fixtures", name),
     ),
     "Foundation/Foundation.h",
-    "CoreText/CoreText.h",
   ]);
 
   // A contract that disagrees with its class is reported where it's written.

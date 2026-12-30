@@ -6,6 +6,7 @@ import {
   RawForeignObjCParameter,
   RawForeignObjCProperty,
   RawForeignObjCPropertyAvailability,
+  RawForeignOverload,
   RawForeignParameter,
   RawForeignType,
 } from "./foreign-declaration-protocol.zs";
@@ -32,6 +33,7 @@ import {
   nativeFunctionTypeName,
   nativeObjCObjectTypeName,
   nullableTargetType,
+  stringEndsWith,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
 import { Map, Set } from "std/collections";
@@ -189,7 +191,8 @@ export struct NativeForeignParameterContract {
   fixedValue: String;
   // The string argument a call must pass to choose this declaration.
   literal: String = "";
-  // The C++ integer type a call gives this argument; see exactCxxInteger.
+  // What a call casts this argument to: the C++ integer type of
+  // exactCxxInteger, or the C type of an object (bridgedArgumentType).
   cxxType: String = "";
   // For a byte buffer's pointer and length: the C type each is passed as, and
   // for the length, the pointer's position.
@@ -218,7 +221,8 @@ export struct NativeForeignFunctionContract {
   overloaded: boolean = false;
   nativeSignature: String = "";
   // How Z takes its own reference to a result of a shared handle type it was
-  // not given one with: "share" for `borrowed;`, "claim" for `unclaimed;`.
+  // not given one with: "share" for `borrowed;`, "claim" for `unclaimed;`. For
+  // a C type that is an object: the cast that ARC takes it with.
   resultAcquire: String = "";
   comCall: ModuleComCall = ModuleComCall({});
   // "thread.main" when the header or `.zd` contract says it runs only on main.
@@ -372,11 +376,20 @@ export struct NativeForeignObjCMethodContract {
   representable: boolean;
 }
 
+// `CFStringRef`, a header's other name for the class `NSString`, or for any
+// object when the class is `id`.
+export struct NativeForeignObjCAliasContract {
+  name: String;
+  className: String;
+}
+
 export struct NativeForeignObjCInterfaceContract {
   name: String;
   nativeName: String;
   superName: String;
   subclassingRestricted: boolean;
+  // Only another framework's headers declare it.
+  undeclared: boolean;
   availability: Array<NativeForeignObjCAvailabilityContract>;
   executorAffinity: String;
   // Several threads may use one object at once.
@@ -417,7 +430,10 @@ export readonly class NativeForeignContractSet {
   types: Array<NativeForeignTypeContract>;
   constants: Array<NativeForeignConstantContract>;
   functions: Array<NativeForeignFunctionContract>;
+  // Functions a program can't call, each with the whole message that says why.
+  leftOutFunctions: Array<ModuleLeftOutMethod>;
   objectiveCInterfaces: Array<NativeForeignObjCInterfaceContract>;
+  objectiveCAliases: Array<NativeForeignObjCAliasContract>;
   objectiveCProtocols: Array<NativeForeignObjCProtocolContract>;
 }
 
@@ -3330,7 +3346,8 @@ function foreignInferredParameter(
   let abiMode = "value";
   if (capability == "in") abiMode = "inValue";
   else if (capability == "inout") abiMode = "reference";
-  const cxxType = capability == "value" ? exactCxxInteger(declarations, rawParameter, typeName) : "";
+  let cxxType = bridgedArgumentType(rawParameter);
+  if (cxxType.byteLength == 0 && capability == "value") cxxType = exactCxxInteger(declarations, rawParameter, typeName);
   return NativeForeignParameterContract({
     name: parameterName,
     capability,
@@ -3539,7 +3556,8 @@ function unqualifiedObjCNativeType(in nativeType: String): String {
       const word = nativeType.copyBytes(start, index);
       if (word != "_Nonnull" && word != "_Nullable" && word != "_Null_unspecified"
         && word != "__strong" && word != "__weak" && word != "__unsafe_unretained"
-        && word != "__autoreleasing" && word != "NS_RETURNS_RETAINED" && word != "NS_RETURNS_NOT_RETAINED") {
+        && word != "__autoreleasing" && word != "NS_RETURNS_RETAINED" && word != "NS_RETURNS_NOT_RETAINED"
+        && !stringStartsWith(word, "__bridge")) {
         output.append(word);
       }
     } else {
@@ -3548,6 +3566,59 @@ function unqualifiedObjCNativeType(in nativeType: String): String {
     }
   }
   return output.finish();
+}
+
+// How ARC takes a C type that is an object, such as `CFStringRef`: the word that
+// the header reader puts before the class such a type resolves to. Any other
+// type has none.
+function bridgeWord(in canonicalNativeType: Option<String>): String {
+  match (in canonicalNativeType) {
+    some(resolved) => {
+      if (!stringStartsWith(resolved, "__bridge")) return "";
+      let end: usize = 0;
+      while (end < resolved.byteLength && nativeIdentifierByte(resolved.byteAt(end))) {
+        end = end + 1;
+      }
+      return resolved.copyBytes(0, end);
+    }
+    none => { return ""; }
+  }
+}
+
+// What a call casts such an argument to.
+function bridgedArgumentType(in parameter: RawForeignParameter): String {
+  const word = bridgeWord(parameter.canonicalNativeType);
+  return word.byteLength > 0 ? `${word} ${parameter.nativeType}` : "";
+}
+
+// `CFStringRef` in `CFStringRef _Nullable`, which a macro may come before.
+function namedNativeType(in nativeType: String): String {
+  let name = "";
+  let start: usize = 0;
+  while (start < nativeType.byteLength) {
+    let end = start;
+    while (end < nativeType.byteLength && nativeIdentifierByte(nativeType.byteAt(end))) {
+      end = end + 1;
+    }
+    // Nullability starts with an underscore.
+    if (end > start && nativeType.byteAt(start) != 95) name = nativeType.copyBytes(start, end);
+    start = end + 1;
+  }
+  return name;
+}
+
+// Why a call to this function would release an object that Z releases itself,
+// as `CFRelease` and `CGColorRetain` do, or an empty string.
+function countsReferences(in declarations: RawForeignModuleDeclarations, in overload: RawForeignOverload): String {
+  if (overload.parameterCount != 1) return "";
+  const parameter = view declarations.parameters[overload.parameterStart];
+  const word = bridgeWord(parameter.canonicalNativeType);
+  if (word.byteLength == 0) return "";
+  const name = copy overload.nativeName;
+  const counts = stringEndsWith(name, "Retain") || stringEndsWith(name, "Release")
+    || name == "CFAutorelease" || name == "CFMakeCollectable";
+  if (!counts) return "";
+  return `"${name}" can't be called: Z retains and releases a ${namedNativeType(parameter.nativeType)} itself`;
 }
 
 // `NSArray *` for `NSArray<NSString *> *`: what a collection holds is erased,
@@ -3872,6 +3943,19 @@ function rawObjCMethodContractExists(
   return false;
 }
 
+// Whether a function of the header takes or returns this C type as an object.
+function bridgesType(in declarations: RawForeignModuleDeclarations, in name: String): boolean {
+  for (const overload of declarations.overloads) {
+    const word = bridgeWord(overload.returnCanonicalNativeType);
+    if (word.byteLength > 0 && namedNativeType(overload.returnNativeType) == name) return true;
+  }
+  for (const parameter of declarations.parameters) {
+    const word = bridgeWord(parameter.canonicalNativeType);
+    if (word.byteLength > 0 && namedNativeType(parameter.nativeType) == name) return true;
+  }
+  return false;
+}
+
 // A lifecycle contract names either a C record (a value resource released by
 // a C function) or a C++ value type, whose facts the producer already checked
 // against the header, as Stage 0's collectNamedTypes.
@@ -3882,6 +3966,11 @@ function validateValueLifecycleContracts(
 ): void throws String {
   for (const contract of contracts.types) {
     place = ContractPlace({ line: contract.line, column: contract.column });
+    const managed = contract.copyable || contract.movable || contract.deinitDeclared
+      || contract.share.byteLength > 0 || contract.parent.byteLength > 0;
+    if (managed && bridgesType(declarations, contract.name)) {
+      throw `"${contract.name}" is an Objective-C object, which Z retains and releases itself; remove this declaration`;
+    }
     if (!contract.copyable && !contract.movable && !contract.deinitDeclared) {
       const threaded = contract.threadShare || contract.threadTransfer || contract.threadDeinit;
       if ((threaded || contract.executorAffinity.byteLength > 0)
@@ -4421,6 +4510,10 @@ function appendOwnedHandleType(
   in release: String,
   inout types: Array<NativeForeignTypeContract>
 ): void throws String {
+  if (stringStartsWith(canonicalNativeType, "__bridge")) {
+    const object = namedNativeType(nativeType);
+    throw `a ${object} is an Objective-C object, which Z releases itself; remove deinit ${release}`;
+  }
   const typedefCanonical = typedefHandleCanonical(nativeType, canonicalNativeType);
   if (
     pointerStarCount(nativeType) != 1
@@ -6580,6 +6673,7 @@ function normalizedObjCInterfaces(
       some(name) => superName = name.copyBytes(0, name.byteLength);
       none => {}
     }
+    const undeclared = match (in declaration.sourceFile) { some(_) => false; none => true; };
     let executorAffinity = "";
     let threadShare = false;
     match (in declaration.executorAffinity) {
@@ -6622,6 +6716,7 @@ function normalizedObjCInterfaces(
       ),
       superName,
       subclassingRestricted: declaration.subclassingRestricted,
+      undeclared,
       availability,
       executorAffinity,
       threadShare,
@@ -8224,6 +8319,7 @@ export function normalizeForeignContractsAt(
             typeName,
             nullOnly: false,
             fixedValue: "",
+            cxxType: bridgedArgumentType(declarations.parameters[rawParameterIndex]),
           }));
           parameterIndex = parameterIndex + 1;
           continue;
@@ -8464,6 +8560,10 @@ export function normalizeForeignContractsAt(
     let sharedHandleResult = false;
     let resultAcquire = "";
     let returnsSharedHandle = false;
+    const counts = countsReferences(declarations, declarations.overloads[overloadIndex]);
+    if (counts.byteLength > 0) throw counts;
+    const returnBridge = contract.returnKind == "status" || contract.returnKind == "view-cstring"
+      ? "" : bridgeWord(declarations.overloads[overloadIndex].returnCanonicalNativeType);
     const sharedReturnCanonical = optionalNativeType(
       declarations.overloads[overloadIndex].returnCanonicalNativeType
     );
@@ -8574,6 +8674,34 @@ export function normalizeForeignContractsAt(
         throw `native borrowed text producer "${contract.name}" cannot declare a deinitializer`;
       }
       nativeReturnType = "cstring";
+    } else if (returnBridge.byteLength > 0) {
+      const returned = namedNativeType(declarations.overloads[overloadIndex].returnNativeType);
+      if (contract.resultBorrowedFrom.byteLength > 0 || contract.resultOwnership == "unclaimed") {
+        throw `"${contract.name}" returns a ${returned}, whose ownership is either owned; or borrowed;`;
+      }
+      if (returnBridge != "__bridge_unstated") {
+        const stated = returnBridge == "__bridge_transfer" ? "owned" : "borrowed";
+        if (contract.resultOwnership.byteLength > 0 && contract.resultOwnership != stated) {
+          throw `the header says that the ${returned} from "${contract.name}" is ${stated}; remove ${contract.resultOwnership};`;
+        }
+        resultAcquire = copy returnBridge;
+      } else if (contract.resultOwnership.byteLength > 0) {
+        resultAcquire = contract.resultOwnership == "owned" ? "__bridge_transfer" : "__bridge";
+      } else {
+        throw `"${contract.name}" returns a ${returned}, and the header doesn't say who releases it; write owned; or borrowed;`;
+      }
+      const object = try foreignValueTypeName(
+        declarations,
+        types,
+        declarations.overloads[overloadIndex].returnNativeType,
+        declarations.overloads[overloadIndex].returnCanonicalNativeType
+      );
+      const present = nullableTargetType(object);
+      // A header that says nothing about null leaves it to the line.
+      const nullable = contract.returnNullable
+        || stringContainsBytes(declarations.overloads[overloadIndex].returnNativeType, "_Nullable");
+      nativeReturnType = present.byteLength > 0 ? copy present : copy object;
+      if (nullable) nativeReturnType = `${nativeReturnType} | null`;
     } else if (returnsSharedHandle) {
       // C cannot say whether a result carries a reference for the caller, so
       // the declaration must: `owned;` adopts it, `borrowed;` takes another,
@@ -8732,7 +8860,7 @@ export function normalizeForeignContractsAt(
       if (contract.returnNullable) returnType = `${returnType} | null`;
     } else if (borrowedHandleResult) {
       returnType = `view ${nativeReturnType}`;
-    } else if (contract.resultRelease.byteLength == 0 && !sharedHandleResult) {
+    } else if (contract.resultRelease.byteLength == 0 && !sharedHandleResult && returnBridge.byteLength == 0) {
       let resourceRelease = "";
       match (normalizedForeignTypeIndex(types, nativeReturnType)) {
         some(typeIndex) => {
@@ -8776,6 +8904,7 @@ export function normalizeForeignContractsAt(
   }
   place = ContractPlace({});
   try markLiteralOverloads(inout functions);
+  let leftOutFunctions = Array<ModuleLeftOutMethod>();
   for (const declaration of declarations.functions) {
     if (rawContractFunctionExists(contracts, declaration.qualifiedName)) continue;
     // A C++ overload set keeps every representable overload under one
@@ -8796,6 +8925,11 @@ export function normalizeForeignContractsAt(
         success(contract) => overloads.push(contract);
         failure(_) => {}
       }
+      continue;
+    }
+    const counts = countsReferences(declarations, overload);
+    if (counts.byteLength > 0) {
+      leftOutFunctions.push(ModuleLeftOutMethod({ name: copy declaration.qualifiedName, reason: counts }));
       continue;
     }
     let inferredParameters = Array<NativeForeignParameterContract>();
@@ -8827,6 +8961,15 @@ export function normalizeForeignContractsAt(
       parameterIndex = parameterIndex + 1;
     }
     if (!representable) continue;
+    const returnBridge = bridgeWord(overload.returnCanonicalNativeType);
+    if (returnBridge == "__bridge_unstated") {
+      const returned = namedNativeType(overload.returnNativeType);
+      leftOutFunctions.push(ModuleLeftOutMethod({
+        name: copy declaration.qualifiedName,
+        reason: `"${declaration.qualifiedName}" returns a ${returned}, and the header doesn't say who releases it; a .zd line for it says so with owned; or borrowed;`,
+      }));
+      continue;
+    }
     const inferredReturn = attempt foreignValueTypeName(
       declarations,
       types,
@@ -8856,6 +8999,7 @@ export function normalizeForeignContractsAt(
           0,
           overload.nativeSignature.byteLength
         ),
+        resultAcquire: copy returnBridge,
         executorAffinity: foreignAffinity("", overload.executorAffinity),
       }));
       failure(_) => {}
@@ -8878,6 +9022,10 @@ export function normalizeForeignContractsAt(
     contracts,
     inout place
   );
+  let objectiveCAliases = Array<NativeForeignObjCAliasContract>();
+  for (const alias of declarations.objectiveCAliases) {
+    objectiveCAliases.push(NativeForeignObjCAliasContract({ name: copy alias.exportName, className: copy alias.className }));
+  }
   let framework = "";
   match (in declarations.framework) {
     some(name) => framework = name.copyBytes(0, name.byteLength);
@@ -8893,7 +9041,9 @@ export function normalizeForeignContractsAt(
     types,
     constants,
     functions,
+    leftOutFunctions,
     objectiveCInterfaces,
+    objectiveCAliases,
     objectiveCProtocols,
   });
 }

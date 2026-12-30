@@ -6,6 +6,7 @@ import { declarationAvailability } from "./c-availability.zs";
 import {
   CConstant,
   CHeader,
+  CSource,
   addConstant,
   appendAvailability,
   appendFlag,
@@ -18,8 +19,9 @@ import {
   hasChild,
   nodeSource
 } from "./c-header.zs";
-import { skipSpaces, wordEnd } from "./c-spelling.zs";
+import { BridgedType, bridgedName, skipSpaces, wordEnd } from "./c-spelling.zs";
 import { ClangNode, hasFact } from "./clang-nodes.zs";
+import { bridgeCoreFoundation, isClassless, resultBridge } from "./core-foundation.zs";
 import { headerSource, sourceText } from "./header-sources.zs";
 import { trimmedNativeSpelling } from "../frontend/foreign-contracts.zs";
 import { ObjCType, objcType, protocolQualifiers, statesNullability } from "./objc-spelling.zs";
@@ -80,9 +82,14 @@ export function collectObjectiveC(inout header: CHeader): ObjCHeader {
     if (header.nodes[index].kind == "ObjCCategoryDecl") result.categories.push(index);
     index = index + 1;
   }
+  bridgeCoreFoundation(inout header, result.classes.indices);
   index = 0;
   while (index < header.nodes.length) {
     if (header.nodes[index].kind == "VarDecl" && header.nodes[index].storage == "extern") {
+      if (addBridgedConstant(inout header, index)) {
+        index = index + 1;
+        continue;
+      }
       const type_ = nodeType(header, result.classes, "", index);
       if (type_.object) {
         const constant = CConstant({
@@ -99,16 +106,40 @@ export function collectObjectiveC(inout header: CHeader): ObjCHeader {
   return result;
 }
 
+// Adds `extern const CFStringRef kSecClass`, which C hands over as the object it
+// is, and says whether this was one.
+function addBridgedConstant(inout header: CHeader, index: usize): boolean {
+  const name = bridgedName(header.bridged, header.nodes[index].written);
+  const className = match (header.bridged.types.get(name)) {
+    some(found) => copy found.className;
+    none => { return false; }
+  };
+  // shortcut: a constant that may be any object is left out, as an `id` one is.
+  if (className == "id") return true;
+  const target = isClassless(className) ? "id" : `${className} *`;
+  const constant = CConstant({
+    name: copy header.nodes[index].name,
+    native: `((__bridge ${target})${header.nodes[index].name})`,
+    typeName: `${header.moduleName}.${className}`,
+    sourceKind: "variable",
+    source: nodeSource(header.nodes[index]),
+  });
+  addConstant(inout header, constant);
+  return true;
+}
+
 function nodeType(in header: CHeader, in classes: ObjCNames, in receiver: String, index: usize): ObjCType {
   const node = view header.nodes[index];
-  return objcType(
-    header,
-    classes.indices,
-    receiver,
-    node.written,
-    node.canonical,
-    node.kind == "ParmVarDecl"
-  );
+  const parameter = node.kind == "ParmVarDecl";
+  let type_ = objcType(header, classes.indices, receiver, node.written, node.canonical, parameter);
+  if (!type_.bridged) return type_;
+  let bridge = "__bridge";
+  if (!parameter) bridge = resultBridge(header.nodes, index);
+  else if (hasChild(header.nodes, index, "CFConsumedAttr")) bridge = "__bridge_retained";
+  type_.native = `${bridge} ${type_.native}`;
+  // Nothing says whether the caller has to release it.
+  if (bridge.byteLength == 0) type_.name = "";
+  return type_;
 }
 
 function isMethod(in node: ClangNode): boolean {
@@ -619,12 +650,66 @@ function appendProtocol(
   }
 }
 
-// Writes the header's protocols, then its classes.
+// Writes a class that the header doesn't declare, which only has a name.
+function appendUndeclaredClass(inout output: TextBuffer, in header: CHeader, in name: String, classIndex: usize): void {
+  const type_ = match (header.bridged.types.get(name)) {
+    some(found) => copy found;
+    none => BridgedType({ className: copy name });
+  };
+  const classless = isClassless(type_.className);
+  const exportName = classless ? copy name : copy type_.className;
+  const parent = classless ? copy type_.parent : "";
+  output.append("I");
+  appendNumber(inout output, classIndex);
+  appendText(inout output, exportName);
+  appendText(inout output, `${header.moduleName}.${type_.className}`);
+  appendText(inout output, type_.className);
+  appendName(inout output, parent);
+  appendFlag(inout output, true);
+  // Without a place, C needs a declaration of the class.
+  const source = classless ? nodeSource(header.nodes[type_.node]) : CSource({});
+  appendSource(inout output, source);
+  output.append("0");
+  appendNumber(inout output, 0);
+  appendNumber(inout output, 0);
+  appendNumber(inout output, 0);
+  output.append("\n");
+}
+
+// `CFStringRef`, another name for `NSString`. Its export name isn't its class's.
+function appendClassAlias(inout output: TextBuffer, in header: CHeader, in name: String, in type_: BridgedType, classIndex: usize): void {
+  output.append("I");
+  appendNumber(inout output, classIndex);
+  appendText(inout output, name);
+  appendText(inout output, `${header.moduleName}.${name}`);
+  appendText(inout output, type_.className);
+  appendName(inout output, "");
+  appendFlag(inout output, false);
+  const source = nodeSource(header.nodes[type_.node]);
+  appendSource(inout output, source);
+  output.append("0");
+  appendNumber(inout output, 0);
+  appendNumber(inout output, 0);
+  appendNumber(inout output, 0);
+  output.append("\n");
+}
+
+// Writes the header's protocols, then its classes, then other names for them.
 export function appendObjectiveC(inout output: TextBuffer, inout header: CHeader, in objc: ObjCHeader): void {
   let classes = TextBuffer();
   let index: usize = 0;
   while (index < objc.classes.nodes.length) {
     appendClass(inout classes, inout header, objc, index);
+    index = index + 1;
+  }
+  const undeclared = copy header.bridged.undeclared;
+  for (const name of undeclared) {
+    appendUndeclaredClass(inout classes, header, name, index);
+    index = index + 1;
+  }
+  for (const { key, value } of header.bridged.types) {
+    if (isClassless(value.className)) continue;
+    appendClassAlias(inout classes, header, key, value, index);
     index = index + 1;
   }
   index = 0;

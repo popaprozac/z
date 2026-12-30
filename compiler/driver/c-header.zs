@@ -7,6 +7,7 @@ import { namesWideText } from "../frontend/foreign-contracts.zs";
 import { normalizedModulePath } from "../frontend/module-paths.zs";
 import { CAvailability, declarationAvailability, runsOnMain } from "./c-availability.zs";
 import {
+  BridgedTypes,
   Typedefs,
   builtinTypeName,
   declaredSpelling,
@@ -48,6 +49,8 @@ export struct CSource {
 
 export struct CConstant {
   name: String;
+  // What C writes for it, when that isn't its name.
+  native: String = "";
   typeName: String;
   sourceKind: String;
   source: CSource;
@@ -138,6 +141,8 @@ export struct CHeader {
   swiftModule: String = "";
   scopes: CxxScopes = CxxScopes({});
   typedefs: Typedefs = Typedefs({});
+  // The C types that are Objective-C objects when the program runs.
+  bridged: BridgedTypes = BridgedTypes({});
   types: Array<CNamedType> = Array<CNamedType>();
   // By each name that Z or the header gives a type.
   typeIndices: Map<String, usize> = Map<String, usize>();
@@ -780,7 +785,8 @@ function appendConstants(inout output: TextBuffer, in header: CHeader): void {
     output.append("C");
     appendNumber(inout output, index);
     appendText(inout output, constant.name);
-    appendText(inout output, constant.name);
+    const native = constant.native.byteLength > 0 ? copy constant.native : copy constant.name;
+    appendText(inout output, native);
     appendText(inout output, constant.typeName);
     appendText(inout output, constant.sourceKind);
     appendSource(inout output, constant.source);

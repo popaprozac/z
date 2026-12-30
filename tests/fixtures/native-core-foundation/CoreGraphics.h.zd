@@ -1,0 +1,5 @@
+declare module "CoreGraphics/CoreGraphics.h" {
+  export function CGBitmapContextCreate(
+    data: null, width: _, height: _, bitsPerComponent: _, bytesPerRow: _, in space: _ | null, bitmapInfo: _
+  ): _ | null;
+}

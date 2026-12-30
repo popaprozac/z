@@ -471,20 +471,44 @@ A typed release is declared with its parameter `move`
 the handle, which its C signature alone cannot, since a reader such as
 `int vendor_read(Vendor *handle)` has the same shape. `deinit` naming a typed
 function not declared that way is an error.
-`const void *` takes any handle, as `CFRelease(CFTypeRef)` does; `void *`, as
-`free` takes, accepts only a handle whose pointee is not `const`. A release
-that takes a plain `void *` is named by `deinit` only and is not itself
-declared, because no single
+A release that takes `const void *` takes any handle; one that takes `void *`, as
+`free` does, accepts only a handle whose pointee is not `const`. Such a release
+is named by `deinit` only and is not itself declared, because no single
 Z type fits its parameter:
 
 ```zs
-declare module "CoreText/CoreText.h" {
-  export function CFStringCreateWithCString(alloc: null, cStr: _, encoding: _): _ | null {
-    deinit CFRelease;
+declare module "./vendor.h" {
+  export function vendor_report(in vendor: _): _ | null {
+    deinit free;
   }
-  export function CTFontManagerRegisterFontsForURL(in fontURL: _, scope: _, error: null): _;
 }
 ```
+
+## Apple's C objects
+
+A C type that Apple's headers mark as an object, such as `CFStringRef` or
+`CGColorRef`, is an Objective-C object in Z. ARC retains and releases it, so its
+type, `CFRelease`, and most functions need no declaration at all. See
+[Native interop](language-reference.md#native-interop) for the types.
+
+Some older headers don't say who releases a result. Calling such a function is
+an error that names it, even where `Create` or `Copy` in its name suggests the
+answer. Its declaration then says:
+
+```zs
+declare module "CFNetwork/CFNetwork.h" {
+  export function CFNetworkCopySystemProxySettings(): _ | null {
+    owned;
+  }
+}
+```
+
+- `owned;` takes over a reference that the caller has to release.
+- `borrowed;` takes a new one, and leaves the object's owner alone.
+
+Write what the function's documentation says: `owned;` on a borrowed object
+releases it twice. Where the header does say, a line that disagrees is an error.
+So are `deinit CFRelease`, `share`, and `extends` for these types.
 
 ## Shared handles
 
@@ -542,8 +566,7 @@ async function's frame.
 ## Handles that extend another
 
 Many C libraries have one kind of object inside another: every `GtkButton` is
-a `GtkWidget`, every `CFStringRef` a `CFTypeRef`, every `uv_tcp_t` a
-`uv_handle_t`. C has only casts for this. A declaration states it, and says
+a `GtkWidget`, every `uv_tcp_t` a `uv_handle_t`. C has only casts for this. A declaration states it, and says
 how to ask an object what it is:
 
 ```zs
@@ -572,14 +595,13 @@ if (child instanceof gtk.GtkButton) {
 ```
 
 - The parent is a handle: a type with `share`, or one whose functions declare
-  how it is freed. A typedef of an untyped pointer, such as `CFTypeRef`
-  (`const void *`), can be one too. The child is freed,
+  how it is freed. A typedef of an untyped pointer, such as
+  `typedef const void *VendorObject;`, can be one too. The child is freed,
   shared, and claimed the same way, and runs on the same thread, so its block
   states none of that.
 - The test after `when` is a call of the header's functions, or two values
   compared with `==`. It may use `this`, the header's integer and enum
-  constants, and nothing else. `CFGetTypeID(this) == CFStringGetTypeID()` and
-  `uv_handle_get_type(this) == UV_TCP` are tests.
+  constants, and nothing else. `uv_handle_get_type(this) == UV_TCP` is a test.
 - Null is never any type, so `instanceof` also proves that a nullable handle
   is there.
 - A type with no `when` can still go up to its parent. Nothing can go down to
@@ -744,8 +766,9 @@ These are semantic mappings, not textual rewrites:
 | C number output (`int *`, `unsigned long *`, or a typedef of one) | `out value: _` | The integer type as wide as C's; a call that leaves a `long` or `long long` unwritten gives 0 |
 | C opaque returned handle | Return `_ \| null { deinit close; }` | Nullable owned handle with deterministic cleanup |
 | C reference-counted object (GObject) | `export type T { share ref; claim ref_sink; deinit unref; }` plus `owned;`, `borrowed;`, or `unclaimed;` results | Copyable owned handle: each copy takes a reference, each owner releases one |
-| C object that starts with another (GTK widgets, CoreFoundation types, libuv handles) | `export type Child extends Parent { when is_child(this); }` | The child goes where the parent is wanted; `value instanceof Child` asks the object |
-| C pointer typedef handle (`CFStringRef`, `CGContextRef`) | Return `_ \| null { deinit CFRelease; }` | The typedef names the Z handle; other spellings of the same C pointer type, including `T *` outputs, are the same handle |
+| C object that starts with another (GTK widgets, libuv handles) | `export type Child extends Parent { when is_child(this); }` | The child goes where the parent is wanted; `value instanceof Child` asks the object |
+| C type that Apple's headers mark as an object (`CFStringRef`, `CGColorRef`) | None; `owned;` or `borrowed;` on a result whose owner the header doesn't state | The Objective-C class it is bridged to, or a type of its own; ARC keeps it |
+| C pointer typedef handle (`EventHotKeyRef`) | Return `_ \| null { deinit vendor_close; }` | The typedef names the Z handle; other spellings of the same C pointer type, including `T *` outputs, are the same handle |
 | C borrowed opaque handle | Return `_ \| null { borrowed; }` | Exact header-derived pointer identity as a nullable local view; null-check and pass to `in`, but do not store, capture, return, consume, or lift into owned `Option` storage |
 | C child pointer borrowed from a handle | Return `_ \| null { borrowed from owner; }` | Owner-provenanced nullable view; it may be forwarded as `Option<view T>`, while the owner remains immovable and live for every use |
 | Pointer-bearing discriminated-union payload | `lifetime storage;`, an `export type` field `project ... { borrowed from storage; }`, and `invalidates storage;` on replacing calls | View-only native payload: safe fields plus the contracted borrowed text projection are readable without allocation; raw pointers and by-value use remain unavailable |

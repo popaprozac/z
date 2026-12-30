@@ -215,6 +215,7 @@ export struct LoweredField {
   classProperty: boolean = false;
   objectiveCGetter: String = "";
   objectiveCSetter: String = "";
+  objectiveCNativeType: String = "";
 }
 
 export struct LoweredStruct {
@@ -688,6 +689,8 @@ export struct LoweredExpression {
   objectiveCFilledTypes: Array<String> = Array<String>();
   // The native type of what such a message returns, or "" for void.
   objectiveCSentType: String = "";
+  // How ARC takes what it returns, when that is a C type.
+  objectiveCSentBridge: String = "";
   // A call whose result is `view T`: a pointer to the borrowed value.
   resultView: boolean = false;
   // C emission of a general async frame: this node reads the frame temporary
@@ -949,6 +952,8 @@ export struct LoweredForeignFunction {
   comCall: ModuleComCall = ModuleComCall({});
   // What a call that cannot fail returns.
   returnType: Option<LoweredType> = Option<LoweredType>.none;
+  // How ARC takes a returned C type that is an object: `__bridge_transfer`.
+  resultBridge: String = "";
 }
 
 export struct LoweredForeignResource {
@@ -1060,6 +1065,10 @@ export struct LoweredProgram {
   traits: Array<LoweredTrait> = Array<LoweredTrait>();
   // Whether a file imports std/simd, which every use of a vector needs.
   usesVectors: boolean = false;
+  // Whether a file imports an Apple framework's header, and the classes that C
+  // has to be told of.
+  usesFrameworks: boolean = false;
+  objectiveCUndeclaredClasses: Array<String> = Array<String>();
 }
 
 function importsVectors(in program: Program): boolean {
@@ -14341,9 +14350,32 @@ function resolvedCxxMethodName(
   return copy evidence.callResolutions[resolutionIndex].cppMethodName;
 }
 
-// The argument, given its exact C++ integer type when the call must say it.
+// `__bridge` in `__bridge CGColorRef`: how ARC takes or gives a C type that is
+// an object. Any other type has none.
+function bridgeWord(in nativeType: String): String {
+  if (!stringStartsWith(nativeType, "__bridge")) return "";
+  let end: usize = 0;
+  while (end < nativeType.byteLength && nativeType.byteAt(end) != 32) {
+    end = end + 1;
+  }
+  return nativeType.copyBytes(0, end);
+}
+
+// A C type that is an object, as that object.
+function bridgedResult(inout output: Array<LoweredExpression>, value: usize, in nativeType: String): usize {
+  const word = bridgeWord(nativeType);
+  return word.byteLength > 0 ? exactCxxArgument(inout output, value, `${word} id`) : value;
+}
+
+// An object, as the C type that a method or property takes.
+function bridgedArgument(inout output: Array<LoweredExpression>, value: usize, in nativeType: String): usize {
+  return stringStartsWith(nativeType, "__bridge") ? exactCxxArgument(inout output, value, nativeType) : value;
+}
+
+// The argument, given its exact C++ integer type when the call must say it, or
+// the C type of an object.
 function exactCxxArgument(inout output: Array<LoweredExpression>, value: usize, in cxxType: String): usize {
-  if (cxxType.byteLength == 0) return value;
+  if (cxxType.byteLength == 0 || output[value].kind == LoweredExpressionKind.nullValue) return value;
   let children = Array<usize>();
   children.push(value);
   return pushExpression(inout output, LoweredExpressionKind.cxxIntegerArgument, cxxType, children, Array<String>());
@@ -14679,6 +14711,9 @@ function lowerObjectiveCMessageCall(
       }
     }
     value = wrapObjCSelectorTarget(evidence, tree, argumentInput, value, inout output);
+    if (parameterNativeTypes.length >= argument) {
+      value = bridgedArgument(inout output, value, parameterNativeTypes[argument - 1]);
+    }
     children.push(value);
     labels.push(parameterModes.length >= argument
       ? parameterModes[argument - 1].copyBytes(
@@ -14735,11 +14770,15 @@ function lowerObjectiveCMessageCall(
     if (reports || fills) {
       if (fills) output[lowered].objectiveCFilledTypes = move filled;
       const returned = try lowerModuleTypeName(program, importedTypes, call.returnType);
-      if (returned.kind == LoweredTypeKind.foreignObjCType) output[lowered].objectiveCSentType = "id";
-      else if (call.objectiveCNativeReturnType != "void") {
+      if (returned.kind == LoweredTypeKind.foreignObjCType) {
+        output[lowered].objectiveCSentType = "id";
+        output[lowered].objectiveCSentBridge = bridgeWord(call.objectiveCNativeReturnType);
+      } else if (call.objectiveCNativeReturnType != "void") {
         output[lowered].objectiveCSentType = copy call.objectiveCNativeReturnType;
       }
+      return lowered;
     }
+    return bridgedResult(inout output, lowered, call.objectiveCNativeReturnType);
   }
   return lowered;
 }
@@ -15058,6 +15097,7 @@ function collectForeignLowering(
         successValues: Array<String>(),
         comCall: copy resolution.comCall,
         returnType: Option.some(returned),
+        resultBridge: bridgeWord(resolution.foreignResultAcquire),
       }));
       continue;
     }
@@ -17387,7 +17427,7 @@ function objectiveCClassPropertyGetterForOwner(
   in importedTypes: Array<LoweredImportedType>,
   in ownerTypeName: String,
   in fieldName: String
-): Option<String> {
+): Option<LoweredField> {
   for (const imported of importedTypes) {
     if (
       imported.kind != LoweredTypeKind.foreignObjCType
@@ -17401,13 +17441,10 @@ function objectiveCClassPropertyGetterForOwner(
         field.classProperty
         && field.name == fieldName
         && field.objectiveCGetter.byteLength > 0
-      ) return Option.some(field.objectiveCGetter.copyBytes(
-        0,
-        field.objectiveCGetter.byteLength
-      ));
+      ) return Option.some(copy field);
     }
   }
-  return Option<String>.none;
+  return Option<LoweredField>.none;
 }
 
 function objectiveCNativeTypeNameForOwner(
@@ -17434,7 +17471,7 @@ function objectiveCGetterForOwner(
   in importedTypes: Array<LoweredImportedType>,
   in ownerTypeName: String,
   in fieldName: String
-): Option<String> {
+): Option<LoweredField> {
   for (const imported of importedTypes) {
     if (
       imported.kind != LoweredTypeKind.foreignObjCType
@@ -17447,20 +17484,17 @@ function objectiveCGetterForOwner(
       if (
         field.name == fieldName
         && field.objectiveCGetter.byteLength > 0
-      ) return Option.some(field.objectiveCGetter.copyBytes(
-        0,
-        field.objectiveCGetter.byteLength
-      ));
+      ) return Option.some(copy field);
     }
   }
-  return Option<String>.none;
+  return Option<LoweredField>.none;
 }
 
 function objectiveCSetterForOwner(
   in importedTypes: Array<LoweredImportedType>,
   in ownerTypeName: String,
   in fieldName: String
-): Option<String> {
+): Option<LoweredField> {
   for (const imported of importedTypes) {
     if (
       imported.kind != LoweredTypeKind.foreignObjCType
@@ -17473,13 +17507,10 @@ function objectiveCSetterForOwner(
       if (
         field.name == fieldName
         && field.objectiveCSetter.byteLength > 0
-      ) return Option.some(field.objectiveCSetter.copyBytes(
-        0,
-        field.objectiveCSetter.byteLength
-      ));
+      ) return Option.some(copy field);
     }
   }
-  return Option<String>.none;
+  return Option<LoweredField>.none;
 }
 
 function fieldIsOptionalForOwner(
@@ -26676,6 +26707,11 @@ function lowerExpressionNode(
       resolutionIndex < evidence.callResolutions.length
       && evidence.callResolutions[resolutionIndex].foreignResultAcquire.byteLength > 0
     ) {
+      const bridge = bridgeWord(evidence.callResolutions[resolutionIndex].foreignResultAcquire);
+      if (bridge.byteLength > 0) {
+        const wrapper = foreignWrapperName(evidence.callResolutions[resolutionIndex]);
+        return wrapper.byteLength > 0 ? call : bridgedResult(inout output, call, bridge);
+      }
       const lowered = match (loweredHandleType(program, importedTypes,
         evidence.callResolutions[resolutionIndex].returnType)) {
         some(type) => type;
@@ -26804,7 +26840,7 @@ function lowerExpressionNode(
         classOwnerTypeName,
         tree.nodes[index].value
       )) {
-        some(getter) => {
+        some(property) => {
           const nativeOwner = match (objectiveCNativeTypeNameForOwner(
             importedTypes,
             classOwnerTypeName
@@ -26822,13 +26858,14 @@ function lowerExpressionNode(
           ));
           let propertyLabels = Array<String>();
           propertyLabels.push("class");
-          return pushExpression(
+          const message = pushExpression(
             inout output,
             LoweredExpressionKind.objectiveCMessageCall,
-            getter,
+            property.objectiveCGetter,
             propertyChildren,
             propertyLabels
           );
+          return bridgedResult(inout output, message, property.objectiveCNativeType);
         }
         none => {}
       }
@@ -26893,7 +26930,7 @@ function lowerExpressionNode(
         receiverTypeName,
         tree.nodes[index].value
       )) {
-        some(getter) => {
+        some(property) => {
           const receiver = try lowerExpression(
             program,
             importedTypes,
@@ -26906,13 +26943,14 @@ function lowerExpressionNode(
           propertyChildren.push(receiver);
           let propertyLabels = Array<String>();
           propertyLabels.push("instance");
-          return pushExpression(
+          const message = pushExpression(
             inout output,
             LoweredExpressionKind.objectiveCMessageCall,
-            getter,
+            property.objectiveCGetter,
             propertyChildren,
             propertyLabels
           );
+          return bridgedResult(inout output, message, property.objectiveCNativeType);
         }
         none => {}
       }
@@ -39421,6 +39459,7 @@ function lowerStatementCore(
     }
   }
   let objectiveCSetter = "";
+  let objectiveCPropertyType = "";
   let expression = Option<usize>.none;
   let directTryReturn = false;
   match (in arena.nodes[index].expression) {
@@ -39449,8 +39488,9 @@ function lowerStatementCore(
                 receiverTypeName,
                 tree.nodes[root].value
               )) {
-                some(setter) => {
-                  objectiveCSetter = move setter;
+                some(property) => {
+                  objectiveCSetter = copy property.objectiveCSetter;
+                  objectiveCPropertyType = copy property.objectiveCNativeType;
                   loweredValue = try lowerExpression(
                     program,
                     importedTypes,
@@ -39950,7 +39990,7 @@ function lowerStatementCore(
     };
     let messageChildren = Array<usize>();
     messageChildren.push(receiver);
-    messageChildren.push(value);
+    messageChildren.push(bridgedArgument(inout expressions, value, objectiveCPropertyType));
     let messageLabels = Array<String>();
     messageLabels.push("instance");
     messageLabels.push("value");
@@ -44946,6 +44986,7 @@ function copyImportedTypeAlias(
         0,
         field.objectiveCSetter.byteLength
       ),
+      objectiveCNativeType: copy field.objectiveCNativeType,
     }));
   }
   let variants = Array<LoweredVariant>();
@@ -45788,6 +45829,7 @@ function importedTypesForModule(
                   0,
                   field.objectiveCSetter.byteLength
                 ),
+                objectiveCNativeType: copy field.objectiveCNativeType,
               }));
             }
             types[importedIndex].fields = move fields;
@@ -46093,6 +46135,7 @@ function importedTypesForModule(
             classProperty: field.classProperty,
             objectiveCGetter: copy field.objectiveCGetter,
             objectiveCSetter: copy field.objectiveCSetter,
+            objectiveCNativeType: copy field.objectiveCNativeType,
           }));
         }
         let typeIndex: usize = 0;
@@ -46106,6 +46149,33 @@ function importedTypesForModule(
       }
       none => {}
     }
+  }
+  // `CFStringRef`, a header's other name for the class `NSString`.
+  for (const symbol of graph.modules[moduleIndex].symbols) {
+    if (symbol.kind != ModuleSymbolKind.typeAliasSymbol || symbol.foreignHeader.byteLength == 0) continue;
+    const target = try lowerModuleTypeName(program, types, symbol.importedName);
+    let class_ = LoweredImportedType({
+      localName: "",
+      targetName: copy target.name,
+      nativeTypeName: copy target.name,
+      kind: target.kind,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+    });
+    for (const type of types) {
+      if (type.localName != symbol.importedName) continue;
+      class_ = copy type;
+      break;
+    }
+    class_.localName = copy symbol.name;
+    types.push(move class_);
   }
   // Visible public or package-internal types can flow through an imported
   // function signature without a second explicit type import in the consuming
@@ -51561,8 +51631,20 @@ function lowerModulesIncludingTests(
   for (const module of parsed) {
     if (importsVectors(module.program)) usesVectors = true;
   }
+  let usesFrameworks = false;
+  let objectiveCUndeclaredClasses = Array<String>();
+  for (const module of graph.modules) {
+    for (const symbol of module.symbols) {
+      if (symbol.foreignFramework) usesFrameworks = true;
+      for (const className of symbol.foreignUndeclaredClasses) {
+        if (!containsString(objectiveCUndeclaredClasses, className)) objectiveCUndeclaredClasses.push(copy className);
+      }
+    }
+  }
   return LoweredProgram({
     usesVectors,
+    usesFrameworks,
+    objectiveCUndeclaredClasses,
     traits,
     foreignHeaders,
     foreignFunctions,

@@ -310,6 +310,40 @@ export function untypedSpelling(in typedefs: Typedefs, in spelling: String): Opt
   return Option.some(resolved);
 }
 
+// A C type that Apple's headers mark as an object, such as `CFStringRef`.
+export struct BridgedType {
+  // The Objective-C class, or `id` for any object. A type without a class has
+  // one that only the compiler knows, named after the type.
+  className: String;
+  // The Z type it extends, or an empty string. Only for a type without a class.
+  parent: String = "";
+  // The typedef's node.
+  node: usize = 0;
+}
+
+export struct BridgedTypes {
+  // By typedef, such as `CFStringRef`.
+  types: Map<String, BridgedType> = Map<String, BridgedType>();
+  // The typedefs whose class the header doesn't declare: every one without a
+  // class, and one for each class that another framework has.
+  undeclared: Array<String> = Array<String>();
+}
+
+// The typedef that a spelling names by itself, as in `CFStringRef _Nullable`.
+// Clang writes a macro before it: `NS_RETURNS_INNER_POINTER CGColorRef`.
+export function bridgedName(in bridged: BridgedTypes, in spelling: String): String {
+  const plain = plainSpelling(spelling);
+  let start: usize = 0;
+  let end = wordEnd(plain, start);
+  while (end > start && end < plain.byteLength && plain.byteAt(end) == 32) {
+    start = end + 1;
+    end = wordEnd(plain, start);
+  }
+  if (end == start || end != plain.byteLength) return "";
+  const name = plain.copyBytes(start, end);
+  return bridged.types.has(name) ? name : "";
+}
+
 export function returnSpelling(in signature: String): String {
   let end: usize = 0;
   while (end < signature.byteLength && signature.byteAt(end) != 40) {

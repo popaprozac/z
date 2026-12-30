@@ -1,0 +1,3 @@
+declare module "CFNetwork/CFNetwork.h" {
+  export function CFNetworkCopySystemProxySettings(): _ | null { owned; }
+}

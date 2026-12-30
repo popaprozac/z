@@ -4,7 +4,7 @@ import { Map } from "std/collections";
 import { TextBuffer } from "std/text";
 import { nativeSpellingHasWord, trimmedNativeSpelling } from "../frontend/foreign-contracts.zs";
 import { CHeader, isUsableValue, onlyMoves } from "./c-header.zs";
-import { builtinTypeName, plainSpelling, skipSpaces, withoutQualifiers, wordEnd } from "./c-spelling.zs";
+import { bridgedName, builtinTypeName, plainSpelling, skipSpaces, withoutQualifiers, wordEnd } from "./c-spelling.zs";
 import { namedPart } from "./cxx-names.zs";
 
 export struct ObjCType {
@@ -15,6 +15,8 @@ export struct ObjCType {
   object: boolean = false;
   // `name` is the object a method fills through this pointer.
   filled: boolean = false;
+  // `native` is a C type that is this object, such as `CGColorRef`.
+  bridged: boolean = false;
 }
 
 function isNullability(in word: String): boolean {
@@ -253,13 +255,15 @@ function blockName(
     none => { return ""; }
   };
   const returned = objcType(header, classes, receiver, parts[0], "", false);
-  if (returned.name.byteLength == 0) return "";
+  // shortcut: a block that takes or gives a C type that is an object has no Z
+  // type; its generated entry would have to cast it.
+  if (returned.name.byteLength == 0 || returned.bridged) return "";
   let output = TextBuffer();
   output.append("(");
   let index: usize = 1;
   while (index < parts.length) {
     const parameter = objcType(header, classes, receiver, parts[index], "", true);
-    if (parameter.name.byteLength == 0 || parameter.filled) return "";
+    if (parameter.name.byteLength == 0 || parameter.filled || parameter.bridged) return "";
     if (index > 1) output.append(", ");
     output.append(`argument${index}: ${parameter.name}`);
     index = index + 1;
@@ -362,6 +366,19 @@ export function objcType(
   const spelling = replacedWord(written, "_Nullable_result", "_Nullable");
   const resolved = replacedWord(canonical, "_Nullable_result", "_Nullable");
   if (isSelector(spelling)) return ObjCType({ native: "SEL", name: "objc.Selector" });
+  const marked = bridgedName(header.bridged, spelling);
+  match (header.bridged.types.get(marked)) {
+    some(found) => {
+      const className = found.className == "id" ? "" : copy found.className;
+      // A result may be null unless the header says otherwise.
+      const mayBeNull = nativeSpellingHasWord(spelling, "_Nullable")
+        || nativeSpellingHasWord(spelling, "_Null_unspecified")
+        || (!parameter && !nativeSpellingHasWord(spelling, "_Nonnull"));
+      const type_ = objectType(header, className, mayBeNull);
+      return ObjCType({ native: marked, name: copy type_.name, object: true, bridged: true });
+    }
+    none => {}
+  }
   const alternative = resolved.byteLength > 0 && resolved != spelling;
   const block = blockName(header, classes, receiver, spelling);
   if (block.byteLength > 0) return ObjCType({ native: spelling, name: block });

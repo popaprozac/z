@@ -13,7 +13,7 @@ import {
   ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, objectiveCClassExtends, objectiveCSuperclass, rebaseTypeName,
   sourceTypeDisplayName, transparentTypeName, typeIsZTrait, typeSymbolLocation, weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
-import { fillsObjCObjects, objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
+import { bridgedMethodType, fillsObjCObjects, objcMethodLabelsMatch, rebaseModuleFunctionSignature } from "./semantic-member-lookups.zs";
 import {
   NativeSuperclassCallSite, inspectNativeSubclassBodies, nativeInitializerSelector,
 } from "./semantic-objc-subclass-bodies.zs";
@@ -263,6 +263,8 @@ export function newEntryABI(
         if (signature.foreignKind == "enum" || signature.foreignKind == "scalar") return copy signature.foreignNativeName;
         if (!result && signature.foreignKind == "objcInterface"
           && signature.foreignNativeName.byteLength > 0 && nullable.byteLength == 0) {
+          // A class that only the compiler knows is any object to C.
+          if (stringStartsWith(signature.foreignNativeName, "ZObject_")) return "id";
           return `${signature.foreignNativeName} *`;
         }
       }
@@ -329,6 +331,10 @@ function validateOverrideContract(
   }
   if (fillsObjCObjects(native)) throw subclassError(module,
     `Objective-C selector "${native.objectiveCSelector}" gives its error or an object through a pointer, which an override can't do yet`,
+    method.line, method.column);
+  const bridged = bridgedMethodType(native);
+  if (bridged.byteLength > 0) throw subclassError(module,
+    `Objective-C selector "${native.objectiveCSelector}" takes or gives a ${bridged}, which an override can't do yet`,
     method.line, method.column);
   let blockResult = false;
   match (nativeFunctionSignature(native.objectiveCNativeResultType)) { some(_) => blockResult = true; none => {} }
@@ -593,7 +599,7 @@ export function validateNativeObjCSubclassDeclaration(
       if (signature.foreignKind != "objcInterface") throw subclassError(module,
         "`extends` must name an imported Objective-C class; ordinary Z inheritance is not supported", base.line, base.column);
       if (signature.foreignObjCSubclassingRestricted) throw subclassError(module,
-        `Objective-C class ${signature.foreignNativeName} forbids subclassing`, base.line, base.column);
+        `Objective-C class ${base.name} forbids subclassing`, base.line, base.column);
     }
     none => throw subclassError(module,
       "`extends` must name an imported Objective-C class; ordinary Z inheritance is not supported", base.line, base.column);

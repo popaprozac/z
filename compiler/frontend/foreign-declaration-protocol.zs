@@ -4,7 +4,7 @@
 // decoder can preserve arbitrary names while walking one bounded stream.
 
 import { Map } from "std/collections";
-import { stringEndsWith } from "./semantic-type-shapes.zs";
+import { stringEndsWith, stringStartsWith } from "./semantic-type-shapes.zs";
 
 export struct RawForeignAvailability {
   functionIndex: usize;
@@ -168,6 +168,13 @@ export struct RawForeignObjCInterface {
   executorAffinity: Option<String>;
 }
 
+// `CFStringRef`, a header's other name for the class `NSString`, or for any
+// object when the class is `id`.
+export struct RawForeignObjCAlias {
+  exportName: String;
+  className: String;
+}
+
 export struct RawForeignObjCProperty {
   ownerIndex: usize;
   propertyIndex: usize;
@@ -296,6 +303,8 @@ export struct RawForeignModuleDeclarations {
   parameters: Array<RawForeignParameter>;
   availability: Array<RawForeignAvailability>;
   objectiveCInterfaces: Array<RawForeignObjCInterface>;
+  // Their records come after every class's.
+  objectiveCAliases: Array<RawForeignObjCAlias> = Array<RawForeignObjCAlias>();
   objectiveCProtocols: Array<RawForeignObjCProtocol>;
   objectiveCProtocolInheritance: Array<String>;
   objectiveCMethods: Array<RawForeignObjCMethod>;
@@ -1156,7 +1165,7 @@ function appendObjCInterface(
   inout module: RawForeignModuleDeclarations
 ): void throws String {
   const interfaceIndex = try readHexUsize(inout cursor);
-  if (interfaceIndex != module.objectiveCInterfaces.length) {
+  if (interfaceIndex != module.objectiveCInterfaces.length + module.objectiveCAliases.length) {
     throw "foreign declaration stream contains an out-of-order Objective-C interface";
   }
   const exportName = try readText(inout cursor);
@@ -1186,6 +1195,11 @@ function appendObjCInterface(
       platform, introduced, deprecated, deprecatedVersion, obsoleted, unavailable, message,
     }));
     availabilityIndex = availabilityIndex + 1;
+  }
+  if (exportName != className && !stringStartsWith(className, "ZObject_")) {
+    module.objectiveCAliases.push(RawForeignObjCAlias({ exportName, className }));
+    try endRecord(inout cursor);
+    return;
   }
   module.objectiveCInterfaces.push(RawForeignObjCInterface({
     interfaceIndex,

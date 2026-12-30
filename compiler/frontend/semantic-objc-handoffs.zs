@@ -4,6 +4,7 @@ import { ModuleCallResolution, ModuleResolveError, ModuleResolveErrorKind, Resol
 import { NativeValueBinding, liveViewBindingForOwner, valueBindingType } from "./semantic-flow-state.zs";
 import { transparentTypeName, typeSymbolLocation } from "./semantic-type-identities.zs";
 import { nativeObjCObjectType } from "./semantic-objc-subclasses.zs";
+import { stringStartsWith } from "./semantic-type-shapes.zs";
 import { optionalSuperclassWrapper } from "./semantic-objc-subclass-bodies.zs";
 
 function boundary(in arena: StatementArena, statement: usize, offset: usize): boolean {
@@ -88,6 +89,10 @@ export function checkedNativeSuperclassHandoff(
   if (call.parameterTypes.length + 1 != tree.nodes[index].children.length
     || call.parameterModes.length != call.parameterTypes.length) return NativeSuperclassHandoff();
   let objects = Array<boolean>();
+  // Its snapshots have the objects' types, not the C types that some are here.
+  for (const nativeType of call.objectiveCParameterNativeTypes) {
+    if (stringStartsWith(nativeType, "__bridge")) return NativeSuperclassHandoff();
+  }
   let argument: usize = 0;
   while (argument < call.parameterTypes.length) {
     const object = nativeObjCObjectType(modules, moduleIndex, call.parameterTypes[argument]);

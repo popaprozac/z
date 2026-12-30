@@ -4,6 +4,7 @@ import {
   NativeForeignContractSet,
   NativeForeignCxxMemberContract,
   NativeForeignFunctionContract,
+  NativeForeignObjCAliasContract,
   NativeForeignObjCAvailabilityContract,
   NativeForeignObjCInterfaceContract,
   NativeForeignObjCMethodContract,
@@ -41,6 +42,7 @@ import {
 import {
   nativeFunctionSignature,
   nativeFunctionTypeName,
+  nativeObjCObjectTypeName,
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
@@ -61,6 +63,7 @@ struct ForeignNameIndices {
   constants: Map<String, usize>;
   types: Map<String, usize>;
   objectiveCInterfaces: Map<String, usize>;
+  objectiveCAliases: Map<String, usize>;
   objectiveCProtocols: Map<String, usize>;
 }
 
@@ -140,6 +143,12 @@ function foreignNameIndices(
     );
     index = index + 1;
   }
+  let objectiveCAliases = Map<String, usize>();
+  index = 0;
+  while (index < contracts.objectiveCAliases.length) {
+    objectiveCAliases.set(copy contracts.objectiveCAliases[index].name, index);
+    index = index + 1;
+  }
   let objectiveCProtocols = Map<String, usize>();
   index = 0;
   while (index < contracts.objectiveCProtocols.length) {
@@ -154,6 +163,7 @@ function foreignNameIndices(
     constants,
     types,
     objectiveCInterfaces,
+    objectiveCAliases,
     objectiveCProtocols,
   });
 }
@@ -1472,6 +1482,10 @@ function attachForeignTypes(
   line: usize,
   column: usize
 ): void {
+  let undeclaredClasses = Array<String>();
+  for (const declaration of contracts.objectiveCInterfaces) {
+    if (declaration.undeclared) undeclaredClasses.push(copy declaration.nativeName);
+  }
   const namespaceIndex = moduleSymbolIndex(
     modules[moduleIndex],
     namespace
@@ -1500,8 +1514,14 @@ function attachForeignTypes(
       offset,
       line,
       column,
+      foreignLeftOutFunctions: copy contracts.leftOutFunctions,
+      foreignFramework: contracts.framework.byteLength > 0,
+      foreignUndeclaredClasses: undeclaredClasses,
     }));
   } else {
+    modules[moduleIndex].symbols[namespaceIndex].foreignLeftOutFunctions = copy contracts.leftOutFunctions;
+    modules[moduleIndex].symbols[namespaceIndex].foreignFramework = contracts.framework.byteLength > 0;
+    modules[moduleIndex].symbols[namespaceIndex].foreignUndeclaredClasses = undeclaredClasses;
     modules[moduleIndex].symbols[namespaceIndex].importedName =
       contracts.moduleSpecifier.copyBytes(
         0,
@@ -1707,9 +1727,36 @@ function attachForeignObjCTypes(
       column,
     }));
   }
+  for (const alias of contracts.objectiveCAliases) {
+    const name = `${namespace}.${alias.name}`;
+    if (moduleSymbolIndex(modules[moduleIndex], name) < modules[moduleIndex].symbols.length) continue;
+    modules[moduleIndex].symbols.push(ModuleSymbol({
+      name,
+      kind: ModuleSymbolKind.typeAliasSymbol,
+      exported: false,
+      packageVisible: false,
+      nativeCExport: false,
+      targetModule: Option<usize>.none,
+      importedName: objcAliasTarget(alias, namespace),
+      valueType: "",
+      functionSignature: Option<ModuleFunctionSignature>.none,
+      typeSignature: Option<ModuleTypeSignature>.none,
+      foreignHeader: copy contracts.moduleSpecifier,
+      foreignSuccessValues: Array<String>(),
+      foreignArguments: Array<ModuleForeignArgument>(),
+      offset,
+      line,
+      column,
+    }));
+  }
   modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
     modules[moduleIndex].symbols
   );
+}
+
+// The Z type that `CFStringRef` or `CFTypeRef` names.
+function objcAliasTarget(in alias: NativeForeignObjCAliasContract, in namespace: String): String {
+  return alias.className == "id" ? copy nativeObjCObjectTypeName : `${namespace}.${alias.className}`;
 }
 
 function attachSelectiveConstant(
@@ -1863,6 +1910,22 @@ function attachSelectiveObjCInterface(
     );
 }
 
+function attachSelectiveObjCAlias(
+  moduleIndex: usize,
+  inout modules: Array<ResolvedModule>,
+  in alias: NativeForeignObjCAliasContract,
+  in header: String,
+  in namespace: String,
+  in localName: String
+): void {
+  const symbolIndex = moduleSymbolIndex(modules[moduleIndex], localName);
+  modules[moduleIndex].symbols[symbolIndex].kind = ModuleSymbolKind.typeAliasSymbol;
+  modules[moduleIndex].symbols[symbolIndex].importedName = objcAliasTarget(alias, namespace);
+  modules[moduleIndex].symbols[symbolIndex].foreignHeader = copy header;
+  modules[moduleIndex].symbols[symbolIndex].targetModule = Option<usize>.none;
+  modules[moduleIndex].symbols[symbolIndex].valueType = "";
+}
+
 function attachSelectiveObjCProtocol(
   moduleIndex: usize,
   inout modules: Array<ResolvedModule>,
@@ -2008,26 +2071,43 @@ function attachModuleContract(
                   localName,
                   index
                 );
-                none => match (indexedForeignName(
-                  indices.objectiveCProtocols,
-                  importedName
-                )) {
-                  some(index) => attachSelectiveObjCProtocol(
+                none => match (indexedForeignName(indices.objectiveCAliases, importedName)) {
+                  some(index) => attachSelectiveObjCAlias(
                     moduleIndex,
                     inout modules,
-                    binding.contracts,
-                    signatures,
-                    namespace,
-                    localName,
-                    index
-                  );
-                  none => throw missingContract(
-                    parsed[moduleIndex],
-                    line,
-                    column,
+                    binding.contracts.objectiveCAliases[index],
                     binding.contracts.moduleSpecifier,
-                    importedName
+                    namespace,
+                    localName
                   );
+                  none => match (indexedForeignName(
+                    indices.objectiveCProtocols,
+                    importedName
+                  )) {
+                    some(index) => attachSelectiveObjCProtocol(
+                      moduleIndex,
+                      inout modules,
+                      binding.contracts,
+                      signatures,
+                      namespace,
+                      localName,
+                      index
+                    );
+                    none => {
+                      for (const function_ of binding.contracts.leftOutFunctions) {
+                        if (function_.name != importedName) continue;
+                        throw moduleResolutionError(ModuleResolveErrorKind.missingExport, parsed[moduleIndex].path,
+                          function_.reason, line, column);
+                      }
+                      throw missingContract(
+                        parsed[moduleIndex],
+                        line,
+                        column,
+                        binding.contracts.moduleSpecifier,
+                        importedName
+                      );
+                    }
+                  }
                 }
               }
             }

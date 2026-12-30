@@ -1,0 +1,3 @@
+declare module "CoreText/CoreText.h" {
+  export function CTFontCreateWithName(in name: _, size: _, matrix: null): _;
+}
