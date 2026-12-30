@@ -28,6 +28,8 @@ export struct ClangNode {
   variadic: boolean = false;
   // The id of the enum that a typedef's type declares.
   ownedEnum: String = "";
+  // The id of the struct or union without a name that it declares.
+  ownedRecord: String = "";
   // An enum's fixed underlying type.
   underlying: String = "";
   // The expansion of a location inside a macro.
@@ -347,7 +349,8 @@ function isKept(in node: ClangNode): boolean {
     || node.kind == "CFReturnsRetainedAttr"
     || node.kind == "CFReturnsNotRetainedAttr"
     || node.kind == "ObjCReturnsInnerPointerAttr"
-    || node.ownedEnum.byteLength > 0;
+    || node.ownedEnum.byteLength > 0
+    || node.ownedRecord.byteLength > 0;
 }
 
 // Reads a node whose opening brace was read, then its children. A node nothing
@@ -390,6 +393,10 @@ function readNode(inout input: JsonInput, inout nodes: Array<ClangNode>): void t
       try readNode(inout input, inout owned);
       if (owned.length > 0 && owned[0].kind == "EnumDecl") {
         nodes[index].ownedEnum = copy owned[0].id;
+      }
+      if (owned.length > 0 && owned[0].name.byteLength == 0
+        && (owned[0].kind == "RecordDecl" || owned[0].kind == "CXXRecordDecl")) {
+        nodes[index].ownedRecord = copy owned[0].id;
       }
     } else if (key == "loc") {
       const place = try readLocation(inout input);

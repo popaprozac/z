@@ -13,6 +13,22 @@ function read(inout timing: native.Timing): boolean {
   }
 }
 
+// Structs that C names by their typedef alone are like the others.
+function versions(): void {
+  let version = native.version_of(3, 4);
+  native.version_raise(inout version);
+  const release: native.Release = native.Version({ major: 3, minor: 9 });
+  console.log(`${version.major}.${version.minor} ${native.version_order(version, release)}`);
+  let span = native.Span({ oldest: version, newest: release });
+  const later = native.version_of(4, 1);
+  console.log(`${native.span_holds(span, release)} ${native.span_holds(span, later)}`);
+  native.span_widen(inout span);
+  console.log(`${span.newest.major} ${native.span_holds(span, later)}`);
+  let all = Array<native.Version>(version, later);
+  all[0].minor = 7;
+  console.log(`${all[0].minor} ${version.minor} ${all.length}`);
+}
+
 struct Settings {
   timing: native.Timing = native.Timing();
   panel: native.Panel;
@@ -40,5 +56,6 @@ function main(): i32 {
   let settings = Settings({ panel });
   settings.panel.width = 10;
   if (read(inout settings.timing)) console.log(`${settings.timing.rate} ${native.panel_area(settings.panel)}`);
+  versions();
   return 0;
 }

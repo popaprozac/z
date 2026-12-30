@@ -11,4 +11,7 @@ declare module "native-partial-structs.h" {
   }
   export function timing_was_read(in timing: _): _;
   export function corner_size(in corner: _): _;
+  export function version_raise(inout version: _): _;
+  export function span_holds(in span: _, version: _): _;
+  export function span_widen(inout span: _): _;
 }

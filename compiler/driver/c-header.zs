@@ -209,7 +209,38 @@ function ownedEnum(in header: CHeader, in enumsById: Map<String, usize>, index: 
   return header.nodes.length;
 }
 
+// C names the struct of `typedef struct { int x; } Point;` by its typedef. The
+// first one gives the name, and one of a pointer to the struct gives none.
+// Clang resolves the type to `Point` alone, so the result says which of these
+// names are a C `struct` and which a `union`.
+function nameRecords(inout header: CHeader): Map<String, String> {
+  const missing = header.nodes.length;
+  let unnamed = Map<String, usize>();
+  let named = Map<String, String>();
+  let index: usize = 0;
+  while (index < missing) {
+    const kind = copy header.nodes[index].kind;
+    if ((kind == "RecordDecl" || kind == "CXXRecordDecl") && header.nodes[index].name.byteLength == 0) {
+      unnamed.set(copy header.nodes[index].id, index);
+    } else if (kind == "TypedefDecl") {
+      let child = index + 1;
+      while (child < header.nodes[index].end) {
+        const record = indexOf(unnamed, header.nodes[child].ownedRecord, missing);
+        if (record < missing && header.nodes[record].name.byteLength == 0) {
+          const name = copy header.nodes[index].name;
+          header.nodes[record].name = copy name;
+          if (header.nodes[record].kind == "RecordDecl") named.set(name, copy header.nodes[record].tag);
+        }
+        child = header.nodes[child].end;
+      }
+    }
+    index = index + 1;
+  }
+  return named;
+}
+
 export function collectTypedefs(inout header: CHeader): void {
+  const named = nameRecords(inout header);
   const missing = header.nodes.length;
   let records = Map<String, usize>();
   let enums = Map<String, usize>();
@@ -256,6 +287,15 @@ export function collectTypedefs(inout header: CHeader): void {
     if (record.byteLength == 0) {
       record = textAfter(target, "union ");
       layout = "union";
+    }
+    if (record.byteLength == 0) {
+      match (named.get(target)) {
+        some(tag) => {
+          record = copy target;
+          layout = copy tag;
+        }
+        none => {}
+      }
     }
     let enumName = textAfter(target, "enum ");
     if (enumName.byteLength == 0) enumName = textAfter(header.nodes[index].written, "enum ");

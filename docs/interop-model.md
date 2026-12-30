@@ -328,7 +328,9 @@ the block. Exact matching native calls remain available, while
 nesting, async functions, suspension, generators, and closure construction. It also
 rejects unsupported by-value layouts rather than exposing generated C names.
 
-A C struct is built like a Z struct, with every field named. Two lines in its
+A C struct is built like a Z struct, with every field named. That includes one
+that C names by its `typedef` alone, as in `typedef struct { … } Name;`, which is
+native-only. Two lines in its
 `.zd` type say what a header can't: which field holds the struct's own size,
 and that the library takes zero for a field nobody set.
 

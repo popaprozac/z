@@ -8264,6 +8264,8 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // A worker awaits calls that only the main thread may make, and that give
       // back Objective-C objects. This wrote C that didn't compile.
       ["tests/fixtures/native-awaited-objects.zs", "hello, worker\nQUIETLY\nworker!\nnothing\ntotal 144\n"],
+      // The system's version, a struct that C names by its typedef alone.
+      ["tests/fixtures/native-system-version.zs", "13 or later\n10.15.7 true\n999.0.0 false\n"],
       // What `out` and `inout` accept, and a null check's end at a call.
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",
@@ -11573,6 +11575,26 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   const named = (line: string) => /^[CI]/.test(line)
     ? line[0] + line.slice(33, 33 + Number.parseInt(line.slice(17, 33), 16))
     : "";
+  // Only the native reader has the structs that C names by their typedef alone.
+  // Each line about a type starts with its number, and they move the later ones.
+  const typedefStructs = new Set<string>();
+  const typeName = (line: string) => {
+    const name = 33 + Number.parseInt(line.slice(17, 33), 16);
+    return line.slice(name + 16, name + 16 + Number.parseInt(line.slice(name, name + 16), 16));
+  };
+  const sharedTypes = (text: string, expected: string) => {
+    const known = new Set(expected.split("\n").filter((line) => line.startsWith("T")).map(typeName));
+    const numbers = new Map<string, string>();
+    return text.split("\n").flatMap((line) => {
+      if (!/^[TDXYU]/.test(line)) return [line];
+      if (line.startsWith("T")) {
+        if (known.has(typeName(line))) numbers.set(line.slice(1, 17), numbers.size.toString(16).padStart(16, "0"));
+        else typedefStructs.add(typeName(line));
+      }
+      const number = numbers.get(line.slice(1, 17));
+      return number === undefined ? [] : [`${line[0]}${number}${line.slice(17)}`];
+    });
+  };
   // Only the native reader sees which system an `API_AVAILABLE` on the line
   // before a declaration names. It must have the other's marks too. Each names
   // its owner, then its place among the marks. The owner's line ends in how
@@ -11601,7 +11623,7 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   const shared = (text: string, expected: string) => {
     const known = new Set(expected.split("\n").map(named));
     const count = new Map<string, number>();
-    return text.split("\n").filter((line) => known.has(named(line))).map((line) => {
+    return sharedTypes(text, expected).filter((line) => known.has(named(line))).map((line) => {
       if (!named(line)) return line;
       const index = count.get(line[0]) ?? 0;
       count.set(line[0], index + 1);
@@ -11613,7 +11635,8 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
     const { lines: expected, marks } = withoutMarks(stream.split("\n"));
     const { lines, marks: read_ } = withoutMarks(shared(read.get(declaration.moduleName) ?? "", stream));
     assert.deepEqual([...marks].filter((mark) => !read_.has(mark)).slice(0, 5), [], declaration.header);
-    const line = expected.findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? ""));
+    const line = expected.findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? "")
+      && ![...typedefStructs].some((name) => lines[index]?.includes(`.${name}`)));
     if (line < 0 && lines.length === expected.length) continue;
     assert.fail(`${declaration.header} line ${line + 1}: expected ${expected[line]}, read ${lines[line]}`);
   }
