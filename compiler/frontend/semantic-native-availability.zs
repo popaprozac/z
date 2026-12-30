@@ -1,6 +1,6 @@
 import { ParsedModule } from "./module-symbols.zs";
 import {
-  ModuleObjCAvailabilitySignature, ModuleResolveError, ModuleResolveErrorKind,
+  ModuleObjCAvailabilitySignature, ModuleResolveError, ModuleResolveErrorKind, ModuleSymbol,
   ResolvedModule, codedModuleResolutionError,
 } from "./semantic-model.zs";
 import { objectiveCSuperclass, typeSymbolLocation } from "./semantic-type-identities.zs";
@@ -79,6 +79,17 @@ export function requireNativeAvailability(
   }
   // Deprecations are retained metadata, not hard errors. Warning reporting is
   // a separate native diagnostic-parity slice.
+}
+
+export function requireFunctionAvailability(
+  in module: ParsedModule, in symbol: ModuleSymbol, line: usize, column: usize
+): void throws ModuleResolveError {
+  match (in symbol.functionSignature) {
+    some(signature) => {
+      try requireNativeAvailability(module, signature.foreignAvailability, symbol.importedName, line, column);
+    }
+    none => {}
+  }
 }
 
 export function requireNativeReferenceAvailability(

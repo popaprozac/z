@@ -7626,6 +7626,62 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     assert.equal(refused.status, 1, changed || body);
     assert.match(refused.stderr, message, changed || body);
   }
+  // A project that names its oldest system can't use what came later: a C
+  // function, or a method, property or class of an Objective-C header.
+  if (process.platform === "darwin") {
+    const newerProject = resolve(directory, "newer-declarations");
+    mkdirSync(newerProject);
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-newer-declarations/newer.h"), resolve(newerProject, "newer.h"));
+    const useNewer = (command: string, body: string, minimum: string) => {
+      writeFileSync(resolve(newerProject, "z.json"), JSON.stringify({ target: {
+        name: "newer", entry: "main.zs", link: { frameworks: ["Foundation"] },
+        ...(minimum === "" ? {} : { platform: "macos", minimumVersion: minimum }),
+      } }));
+      writeFileSync(resolve(newerProject, "main.zs"), `import native from "./newer.h";
+function main(): i32 {
+  const lamp = native.ZNLamp.alloc().init();
+  lamp.level = 2;
+  ${body}
+  return 0;
+}
+`);
+      return spawnSync(driver, [command, newerProject], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+    };
+    for (const [body, name, version] of [
+      ["native.zn_recent(1);", "zn_recent", "13.5"],
+      ["native.zn_future(1);", "zn_future", "99.0"],
+      ["native.zn_region(1);", "zn_region", "99.0"],
+      ["native.ZNShade.alloc().init().lower(1);", "lower:", "99.0"],
+      ["lamp.pulse(1);", "pulse:", "13.5"],
+      ["const warmth = lamp.warmth;", "warmth", "13.5"],
+      ["lamp.warmth = 3;", "warmth", "13.5"],
+      ["const glass = native.ZNGlass.alloc();", "ZNGlass", "13.5"],
+      ["const depth = native.ZNHologram.depth();", "ZNHologram", "99.0"],
+    ] as const) {
+      const refused = useNewer("check", body, "13.0");
+      assert.equal(refused.status, 1, body);
+      assert.ok(refused.stderr.includes(`${name}" requires macos ${version}, but the deployment target is macos 13.0`), `${body}: ${refused.stderr}`);
+    }
+    const gone = useNewer("check", "native.zn_gone(1);", "13.0");
+    assert.equal(gone.status, 1);
+    assert.match(gone.stderr, /"zn_gone" [^\n]*obsolete/);
+    // This one needs no minimum version: it never exists.
+    for (const minimum of ["13.0", ""]) {
+      const never = useNewer("check", "native.zn_never(1);", minimum);
+      assert.equal(never.status, 1);
+      assert.match(never.stderr, /"zn_never" [^\n]*unavailable/);
+    }
+    for (const [body, minimum] of [
+      ["native.zn_plain(1);\n  native.zn_old(1);\n  lamp.brighten(1);\n  const shade = native.ZNShade.alloc().init();", "13.0"],
+      ["native.zn_recent(1);\n  lamp.pulse(1);\n  lamp.warmth = 3;\n  const glass = native.ZNGlass.alloc().init();\n  glass.tint(1);", "13.5"],
+      ["native.zn_future(1);", ""],
+    ] as const) {
+      const allowed = useNewer("check", body, minimum);
+      assert.equal(allowed.status, 0, `${body}: ${allowed.stderr}`);
+    }
+    const ran = useNewer("run", "native.zn_recent(1);\n  lamp.pulse(1);\n  lamp.warmth = 3;", "13.5");
+    assert.equal(ran.status, 0, ran.stderr);
+  }
   // A C struct that Z writes the size of, and whose other fields start at zero.
   const partialStructs = resolve(projectRoot, "tests/fixtures/native-partial-structs");
   const partialStructsRun = spawnSync(driver, ["run", `${partialStructs}.zs`], {
@@ -11494,6 +11550,29 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   const named = (line: string) => /^[CI]/.test(line)
     ? line[0] + line.slice(33, 33 + Number.parseInt(line.slice(17, 33), 16))
     : "";
+  // Only the native reader sees which system an `API_AVAILABLE` on the line
+  // before a declaration names. It must have the other's marks too. Each names
+  // its owner, then its place among the marks. The owner's line ends in how
+  // many it has, a method's in three flags more, and a class's in its marks.
+  const textEnd = (line: string, at: number) => at + 16 + Number.parseInt(line.slice(at, at + 16), 16);
+  const optionalEnd = (line: string, at: number) => line[at] === "1" ? textEnd(line, at + 1) : at + 1;
+  const withoutMarks = (lines: readonly string[]) => {
+    const marks = new Set<string>();
+    const kept = lines.flatMap((line) => {
+      if (/^[AUVW]/.test(line)) {
+        const place = line[0] === "V" ? textEnd(line, 1) + 32 : 33;
+        marks.add(`${line.slice(0, place)} ${line.slice(place + 16)}`);
+        return [];
+      }
+      if (line[0] === "I") {
+        const names = textEnd(line, textEnd(line, textEnd(line, 17)));
+        const thread = optionalEnd(line, optionalEnd(line, names) + 1) + 48;
+        return [line.slice(0, optionalEnd(line, thread) + 32)];
+      }
+      return [/^[ORX]/.test(line) ? line.slice(0, -16) : line[0] === "J" ? line.slice(0, -19) : line];
+    });
+    return { lines: kept, marks };
+  };
   // Only the native reader has the constants that are C objects, such as
   // `kCFNull`, and the names of their types. They move the later numbers.
   const shared = (text: string, expected: string) => {
@@ -11504,16 +11583,16 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
       const index = count.get(line[0]) ?? 0;
       count.set(line[0], index + 1);
       return `${line[0]}${index.toString(16).padStart(16, "0")}${line.slice(17)}`;
-    }).join("\n");
+    });
   };
   for (const declaration of moduleImports(program, source)) {
-    const expected = spelled(resolveForeignFunctionDeclarationStream(declaration, source));
-    const actual = shared(read.get(declaration.moduleName) ?? "", expected);
-    if (actual === expected) continue;
-    const lines = actual.split("\n");
-    const line = expected.split("\n").findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? ""));
-    if (line < 0 && lines.length === expected.split("\n").length) continue;
-    assert.fail(`${declaration.header} line ${line + 1}: expected ${expected.split("\n")[line]}, read ${lines[line]}`);
+    const stream = spelled(resolveForeignFunctionDeclarationStream(declaration, source));
+    const { lines: expected, marks } = withoutMarks(stream.split("\n"));
+    const { lines, marks: read_ } = withoutMarks(shared(read.get(declaration.moduleName) ?? "", stream));
+    assert.deepEqual([...marks].filter((mark) => !read_.has(mark)).slice(0, 5), [], declaration.header);
+    const line = expected.findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? ""));
+    if (line < 0 && lines.length === expected.length) continue;
+    assert.fail(`${declaration.header} line ${line + 1}: expected ${expected[line]}, read ${lines[line]}`);
   }
   assert.deepEqual(readdirSync(foreign).filter((name) => /^\.staged|\.errors$|\.make$/.test(name)), []);
   return source;
