@@ -239,6 +239,8 @@ export struct Statement {
   // (docs/dispatch-loop-design.md).
   dispatchLine: usize = 0;
   dispatchColumn: usize = 0;
+  // A `const` or `let`: the offset of what ends it, its `;`.
+  endOffset: usize = 0;
   // `if comptime (...)`: the condition is known at compile time, and only
   // the live branch is lowered (comptime.zs).
   compileTime: boolean = false;
@@ -3625,6 +3627,7 @@ function parseProjectedStatement(
       offset: start.offset,
       line: start.line,
       column: start.column,
+      endOffset: tokens[current - 1].offset,
     }));
     return Option.some(index);
   }
