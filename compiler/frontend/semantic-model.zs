@@ -614,6 +614,8 @@ export struct ModuleForeignArgument {
   // parameter an error names.
   callbackFunction: String = "";
   callbackParameter: String = "";
+  // For a number that starts at a byte buffer's length: that buffer's position.
+  room: Option<usize> = Option<usize>.none;
 }
 
 export enum ModuleSymbolKind {

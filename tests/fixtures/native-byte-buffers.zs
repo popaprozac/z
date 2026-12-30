@@ -37,6 +37,25 @@ function store(in bytes: Array<u8>): i32 throws i32 {
   return 0;
 }
 
+// A length that goes to C through a pointer and comes back as another number.
+function take(in bytes: Array<u8>): void {
+  const kept = native.zbuf_open(bytes);
+  if (kept == null) return;
+  let back = Array<u8>();
+  let size;
+  const asked = native.zbuf_take(kept, inout back, out size);
+  console.log(`asked ${asked}: ${size}`);
+  back.appendRepeated(0, size + 2);
+  const taken = native.zbuf_take(kept, inout back, out size);
+  console.log(`taken ${taken}: ${size} of ${back.length}, ${native.zbuf_sum(back.slice(0, size))}`);
+  let few: u8[2] = [0, 0];
+  const short = native.zbuf_take(kept, inout few, out size);
+  console.log(`short ${short}: ${size} ${few[0]}`);
+  let room;
+  const marked = native.zbuf_mark(inout few, out room);
+  console.log(`marked ${marked}: ${room} ${few[1]}`);
+}
+
 function main(): i32 {
   let counter = new Counter({ count: 0 });
   const bytes = numbered(inout counter, 4);
@@ -63,6 +82,7 @@ function main(): i32 {
     success(value) => console.log(`stored ${value}`);
     failure(status) => console.log(`failed ${status}`);
   }
+  take(bytes);
   let large = Array<u8>();
   large.appendRepeated(1, 65);
   const refused = native.zbuf_open(large);

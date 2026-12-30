@@ -942,6 +942,8 @@ function foreignArgumentPlan(
     let thread = "";
     let adapter = "";
     let calledOnce = false;
+    let room = Option<usize>.none;
+    if (parameter.startsAtLength) room = Option.some(visibleSourceForNativeParameter(contract, parameter.bufferIndex));
     if (parameter.abiMode == "callback") {
       kind = "callbackAdapter";
       value = localObjCTypeName(contracts, indices, namespace, parameter.typeName);
@@ -976,6 +978,9 @@ function foreignArgumentPlan(
       calledOnce,
       literal: parameter.literal.copyBytes(0, parameter.literal.byteLength),
       cxxType: copy parameter.cxxType,
+      callbackFunction: parameter.startsAtLength ? copy contract.name : "",
+      callbackParameter: parameter.startsAtLength ? copy contract.parameters[parameter.bufferIndex].name : "",
+      room,
     }));
     nativeIndex = nativeIndex + 1;
   }

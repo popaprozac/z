@@ -15009,6 +15009,7 @@ function resolvedForeignArguments(
       cxxType: copy argument.cxxType,
       callbackFunction: copy argument.callbackFunction,
       callbackParameter: copy argument.callbackParameter,
+      room: copy argument.room,
     }));
   }
   return arguments;
@@ -15160,6 +15161,7 @@ function collectForeignLowering(
         cxxType: copy argument.cxxType,
         callbackFunction: copy argument.callbackFunction,
         callbackParameter: copy argument.callbackParameter,
+        room: copy argument.room,
       }));
     }
     functions.push(LoweredForeignFunction({

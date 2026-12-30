@@ -203,6 +203,8 @@ export struct NativeForeignParameterContract {
   bufferIndex: usize = 0;
   // For a pointer to one of C's `long` types: that type (distinctPointeeType).
   pointeeType: String = "";
+  // An output that starts at the length of the buffer at `bufferIndex`.
+  startsAtLength: boolean = false;
   // UTF-16 text: C gets a converted copy of Z's (isWideText).
   wideText: boolean = false;
 }
@@ -1012,7 +1014,12 @@ function checkBufferProjections(
       if (isData) {
         dataFound = true;
         capability = buffer.mutable ? "inout" : "in";
-      } else lengthFound = true;
+      } else {
+        lengthFound = true;
+        // C reads the room and writes another number back. Only a buffer that
+        // C fills has one.
+        if (buffer.mutable && parameter.capability == "out") capability = "out";
+      }
       if (
         parameter.capability != capability
         || parameter.nullable
@@ -5898,12 +5905,23 @@ function nativeBufferParameter(
       }));
     }
     if (name == buffer.length) {
+      const lengthIndex = try contractParameterIndex(contract.parameters, name);
+      if (contract.parameters[lengthIndex].capability == "out") {
+        return Option<NativeForeignParameterContract>.none;
+      }
       const scalar = attempt scalarTypeNameWithCanonical(declarations, native.nativeType, native.canonicalNativeType);
       const typeName = match (scalar) {
         success(found) => found;
         failure(_) => "";
       };
       if (!isIntegerTypeName(typeName) && typeName != "usize" && typeName != "isize") {
+        if (buffer.mutable) {
+          const resolvedLength = callbackRawResolvedType(native);
+          const number = pointedNumber(resolvedLength);
+          if (number.byteLength > 0) {
+            throw `the length of byte buffer "${buffer.name}" of "${contract.name}" is a pointer that C reads and writes; write \`out ${name}: _\` for it`;
+          }
+        }
         throw `the length of byte buffer "${buffer.name}" of "${contract.name}" requires a C integer, found ${native.nativeType}`;
       }
       const cxxType = exactCxxInteger(declarations, native, typeName);
@@ -5920,6 +5938,14 @@ function nativeBufferParameter(
     }
   }
   return Option<NativeForeignParameterContract>.none;
+}
+
+// The buffer whose length an output starts at, or the parameter count.
+function lengthOutputBuffer(in contract: RawForeignFunctionContract, in name: String): usize throws String {
+  for (const buffer of contract.buffers) {
+    if (name == buffer.length) return try contractParameterIndex(contract.parameters, buffer.data);
+  }
+  return contract.parameters.length;
 }
 
 function nativeCallbackIndexForParameter(
@@ -8528,11 +8554,21 @@ export function normalizeForeignContractsAt(
             if (capability != "in" && shape.constant) {
               throw `${capability} scalar parameter "${contract.parameters[parameterIndex].name}" requires a mutable native pointer, found ${declarations.parameters[rawParameterIndex].nativeType}`;
             }
+            const bufferIndex = try lengthOutputBuffer(contract, contract.parameters[parameterIndex].name);
+            const startsAtLength = bufferIndex < contract.parameters.length;
+            let pointeeType = distinctPointeeType(
+              declarations.parameters[rawParameterIndex], shape.typeName, declarations.cPlusPlus);
+            if (startsAtLength && pointeeType.byteLength == 0) {
+              const resolved = callbackRawResolvedType(declarations.parameters[rawParameterIndex]);
+              pointeeType = pointedNumber(resolved);
+            }
             parameters.push(NativeForeignParameterContract({
               name: contract.parameters[parameterIndex].name.copyBytes(
                 0,
                 contract.parameters[parameterIndex].name.byteLength
               ),
+              startsAtLength,
+              bufferIndex: startsAtLength ? bufferIndex : 0,
               capability: capability.copyBytes(0, capability.byteLength),
               abiMode: capability.copyBytes(0, capability.byteLength),
               typeName: shape.typeName.copyBytes(
@@ -8541,7 +8577,7 @@ export function normalizeForeignContractsAt(
               ),
               nullOnly: false,
               fixedValue: "",
-              pointeeType: distinctPointeeType(declarations.parameters[rawParameterIndex], shape.typeName, declarations.cPlusPlus),
+              pointeeType,
             }));
             parameterIndex = parameterIndex + 1;
             continue;

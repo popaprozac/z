@@ -7,4 +7,8 @@ written 9 9 17 16 4
 read 4: 10
 read 2: 2 3
 failed 3
+asked 1: 4
+taken 0: 4 of 6, 10
+short 1: 4 0
+marked 2: 2 77
 too large
