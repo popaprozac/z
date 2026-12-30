@@ -5338,6 +5338,54 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.notEqual(emptySeparatorRun.status, 0);
   assert.match(emptySeparatorRun.stderr, /Z runtime error: split needs a separator that is not empty/);
+  // Offsets counted in UTF-16 units, as JavaScript, NSString and Windows count.
+  // A byte offset that isn't a place in the text stops the program, as in
+  // copyBytes; a count from outside gives none.
+  const utf16Fixture = resolve(projectRoot, "tests/fixtures/native-utf16-offsets");
+  const utf16Run = spawnSync(driver, ["run", `${utf16Fixture}.zs`], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(utf16Run.status, 0, utf16Run.stderr);
+  assert.equal(utf16Run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${utf16Fixture}.txt`, "utf8"));
+  const utf16Stop = resolve(directory, "utf16-stop.zs");
+  const utf16StopProgram = resolve(directory, "utf16-stop");
+  writeFileSync(utf16Stop, `
+    import console from "std/console";
+    import process from "std/process";
+    function main(): i32 {
+      const text = "a👍b";
+      const given = process.args();
+      if (given.length == 1) console.log(\`\${text.byteToUtf16(3)}\`);
+      if (given.length == 2) console.log(\`\${text.byteToUtf16(7)}\`);
+      if (given.length == 3) console.log(\`\${text.byteToUtf16(1, 5)}\`);
+      if (given.length == 4) console.log(\`\${text.utf16ToByte(1, 2) ?? 0}\`);
+      return 0;
+    }
+  `);
+  const utf16StopBuild = spawnSync(driver, ["build", utf16Stop, utf16StopProgram], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(utf16StopBuild.status, 0, utf16StopBuild.stderr);
+  for (const [count, message] of [
+    [1, "byteToUtf16 cannot count from byte 0 to byte 3 of a text of 6 bytes"],
+    [2, "byteToUtf16 cannot count from byte 0 to byte 7 of a text of 6 bytes"],
+    [3, "byteToUtf16 cannot count from byte 5 to byte 1 of a text of 6 bytes"],
+    [4, "utf16ToByte cannot start at byte 2 of a text of 6 bytes"],
+  ] as const) {
+    const stopped = spawnSync(utf16StopProgram, Array<string>(count).fill("a"), {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.notEqual(stopped.status, 0, message);
+    assert.equal(stopped.stdout, "", message);
+    assert.ok(stopped.stderr.includes(`Z runtime error: ${message}\n`), stopped.stderr);
+  }
+  const utf16Count = resolve(directory, "utf16-count.zs");
+  writeFileSync(utf16Count, 'function main(): i32 {\n  const text = "a";\n  return i32(text.byteToUtf16());\n}\n');
+  const utf16CountRun = spawnSync(driver, ["check", utf16Count], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(utf16CountRun.status, 1);
+  assert.match(utf16CountRun.stderr, /String\.byteToUtf16 expects 1 to 2 argument\(s\), received 0/);
   // `viewBytes` looks at part of a text without copying it, and a function can
   // return such a view: Stage 0 has neither. Its range is checked as the one
   // of `copyBytes` is.
@@ -18578,6 +18626,9 @@ test("completes names, members, imports, and contracts through z lsp", async () 
     assert.deepEqual(await labels(inMain("const shape = Shape.|;")), ["empty", "circle"]);
     const text = await labels(inMain('const text = "a"; text.|;'));
     assert.ok(text.includes("byteLength") && text.includes("startsWith"), text.join(", "));
+    // An argument a method that Z provides can do without shows its default.
+    assert.deepEqual((await complete(mainPath, inMain('const text = "a"; text.utf16|;'))).map((item) => item.detail),
+      ["utf16ToByte(units: usize, start: usize = 0): Option<usize>", "utf16IndexOf(in String): Option<usize>"]);
     const bounded = 'import { Named } from "./shapes.zs";\nfunction show<T: Named>(in value: T): void { value.|; }\n';
     assert.deepEqual(await labels(bounded), ["name"]);
     // Nothing stands before the brace, and a string is no type's name.

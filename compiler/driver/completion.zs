@@ -376,7 +376,7 @@ function signatureText(
     output.append(">");
   }
   output.append("(");
-  output.append(parameterList(graph, moduleIndex, signature.parameterModes, names, signature.parameterTypes));
+  output.append(parameterList(graph, moduleIndex, signature.parameterModes, names, signature.parameterTypes, signature.defaultedParameters));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, signature.returnType));
   if (signature.errorType.byteLength > 0) {
@@ -542,7 +542,8 @@ function builtInMethodNames(): Array<String> {
   return Array<String>(
     "uncheckedAt", "uncheckedSet", "slice", "push", "clear", "pop", "reserveCapacity", "append", "appendRepeated",
     "copyWithin", "appendBytes", "appendAscii", "appendCodePoint", "finish", "byteAt", "copyBytes", "viewBytes", "startsWith",
-    "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split", "has", "get", "set", "update", "add", "remove", "delete",
+    "endsWith", "contains", "byteIndexOf", "lastByteIndexOf", "split",
+    "byteToUtf16", "utf16ToByte", "utf16IndexOf", "has", "get", "set", "update", "add", "remove", "delete",
     "initialize", "state", "reset", "upgrade", "next", "unlock",
     "wrappingAdd", "wrappingSubtract", "wrappingMultiply", "wrappingShiftLeft", "saturatingAdd", "saturatingSubtract",
     "saturatingMultiply", "toBits", "freeze", "store", "sum", "any", "all"

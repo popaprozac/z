@@ -4550,7 +4550,8 @@ function appendStringSearchRuntime(inout output: TextBuffer, in program: Lowered
   const usesFirst = programUsesStringSearch(program, "byte_index_of");
   const usesLast = programUsesStringSearch(program, "last_byte_index_of");
   const usesSplit = programUsesStringSearch(program, "split");
-  if (usesContains || usesFirst || usesSplit) {
+  const usesUtf16Index = programUsesStringSearch(program, "utf16_index_of");
+  if (usesContains || usesFirst || usesSplit || usesUtf16Index) {
     // shortcut: text and needle of n and m bytes that nearly match everywhere
     // take n * m steps; use a two-way search if a program ever feels it.
     output.append(`// Where the needle first starts at or after start, or SIZE_MAX.
@@ -4623,6 +4624,60 @@ static size_t z_string_find(Z_String value, Z_String needle, size_t start) {
     parts[index] = z_string_copy_bytes(value, start, end);
     start = end + separator.length;
   }
+  return result;
+}
+
+`);
+  }
+  if (usesUtf16Index || programUsesStringSearch(program, "byte_to_utf16")) {
+    // A character of four bytes takes two UTF-16 units, any other takes one,
+    // and the bytes after a character's first add none.
+    output.append(`static __attribute__((unused)) size_t z_string_byte_to_utf16(Z_String value, size_t byte, size_t start) {
+  if (start > byte || byte > value.length || !z_string_is_utf8_boundary(value, start) || !z_string_is_utf8_boundary(value, byte)) {
+    fprintf(stderr, "Z runtime error: byteToUtf16 cannot count from byte %zu to byte %zu of a text of %zu bytes\\n", start, byte, value.length);
+    abort();
+  }
+  size_t units = 0;
+  for (size_t at = start; at < byte; at += 1) {
+    const unsigned char unit = (unsigned char)value.data[at];
+    units += (size_t)((unit & 0xC0u) != 0x80u) + (size_t)(unit >= 0xF0u);
+  }
+  return units;
+}
+
+`);
+  }
+  if (programUsesStringSearch(program, "utf16_to_byte")) {
+    output.append(`static __attribute__((unused)) Z___z_Option_usize z_string_utf16_to_byte(Z_String value, size_t units, size_t start) {
+  if (start > value.length || !z_string_is_utf8_boundary(value, start)) {
+    fprintf(stderr, "Z runtime error: utf16ToByte cannot start at byte %zu of a text of %zu bytes\\n", start, value.length);
+    abort();
+  }
+  Z___z_Option_usize result = {};
+  result.tag = Z___z_Option_usizeTag_none;
+  size_t at = start;
+  while (units > 0) {
+    if (at == value.length) return result;
+    const size_t width = (unsigned char)value.data[at] >= 0xF0u ? 2 : 1;
+    // Half of a pair is not a place in the text.
+    if (units < width) return result;
+    units -= width;
+    at += 1;
+    while (at < value.length && ((unsigned char)value.data[at] & 0xC0u) == 0x80u) at += 1;
+  }
+  result.tag = Z___z_Option_usizeTag_some;
+  result.payload.some = at;
+  return result;
+}
+
+`);
+  }
+  if (usesUtf16Index) {
+    output.append(`static __attribute__((unused)) Z___z_Option_usize z_string_utf16_index_of(Z_String value, Z_String needle) {
+  const size_t found = z_string_find(value, needle, 0);
+  Z___z_Option_usize result = {};
+  result.tag = found == SIZE_MAX ? Z___z_Option_usizeTag_none : Z___z_Option_usizeTag_some;
+  if (found != SIZE_MAX) result.payload.some = z_string_byte_to_utf16(value, found, 0);
   return result;
 }
 
@@ -7863,11 +7918,14 @@ function appendExpressionItself(
     declaration.expressions[index].kind == LoweredExpressionKind.stringEqual
     || declaration.expressions[index].kind == LoweredExpressionKind.stringSearch
   ) {
-    if (declaration.expressions[index].children.length != 2) {
+    const operands = declaration.expressions[index].children.length;
+    const searches = declaration.expressions[index].kind == LoweredExpressionKind.stringSearch;
+    if (operands != 2 && !(searches && operands == 3)) {
       throw "native C emission received a malformed String comparison";
     }
-    if (declaration.expressions[index].kind == LoweredExpressionKind.stringSearch) {
-      // `starts_with`, `split` or another helper, with the same two operands.
+    if (searches) {
+      // `starts_with`, `split` or another helper, with the same two operands,
+      // or an offset's conversion, whose operands are the text and two numbers.
       output.append(`z_string_${declaration.expressions[index].value}(`);
     } else {
       if (declaration.expressions[index].value == "!=") output.append("!");
@@ -7875,9 +7933,9 @@ function appendExpressionItself(
     }
     const left = declaration.expressions[index].children[0];
     const right = declaration.expressions[index].children[1];
-    const leftView = declaration.expressions[index].labels.length == 2
+    const leftView = declaration.expressions[index].labels.length == operands
       && declaration.expressions[index].labels[0] == "view";
-    const rightView = declaration.expressions[index].labels.length == 2
+    const rightView = declaration.expressions[index].labels.length == operands
       && declaration.expressions[index].labels[1] == "view";
     if (leftView) output.append("(*(");
     try appendExpression(
@@ -7894,6 +7952,11 @@ function appendExpressionItself(
       right
     );
     if (rightView) output.append("))");
+    if (operands == 3) {
+      const start = declaration.expressions[index].children[2];
+      output.append(", ");
+      try appendExpression(inout output, declaration, start);
+    }
     output.append(")");
     return;
   }

@@ -344,7 +344,8 @@ export function parameterList(
   moduleIndex: usize,
   in modes: Array<String>,
   in names: Array<String>,
-  in types: Array<String>
+  in types: Array<String>,
+  defaulted: usize
 ): String {
   let output = TextBuffer();
   let index: usize = 0;
@@ -359,6 +360,9 @@ export function parameterList(
       output.append(": ");
     }
     output.append(sourceTypeDisplayName(graph.modules, moduleIndex, types[index]));
+    // The last `defaulted` ones may be left off. Only methods that Z provides
+    // are shown this way, and each of their defaults is 0.
+    if (index + defaulted >= types.length) output.append(" = 0");
     index = index + 1;
   }
   return output.finish();

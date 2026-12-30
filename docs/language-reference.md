@@ -2327,7 +2327,8 @@ A local `view Array<T>` supports checked indexing, `length`, and `for...of`
 iteration without copying the growable buffer. A `view String` supports
 comparison, interpolation and typed console formatting, `byteLength`,
 `isEmpty`, `byteAt`, `startsWith`, `endsWith`, `contains`, `byteIndexOf`,
-`lastByteIndexOf` and `split` (native compiler only), the explicit owned
+`lastByteIndexOf`, `split`, `byteToUtf16`, `utf16ToByte` and `utf16IndexOf`
+(native compiler only), the explicit owned
 `copyBytes` operation, and `viewBytes`, which looks at a part of it. These
 operations do not create a second lifetime:
 the container or string view remains tied to the original named owner until its
@@ -5189,6 +5190,34 @@ passed to `copyBytes`. An empty needle matches at the start, and last at the end
 strings, so `"a,,b".split(",")` is `a`, an empty string and `b`. A string without
 the separator gives one part, and so does an empty string. An empty separator
 stops the program.
+
+Three methods convert between byte offsets and UTF-16 offsets, which
+JavaScript, `NSString` ranges, Windows and most editors count in (native
+compiler only). The two agree only for ASCII text:
+
+```z
+const text = "héllo";
+const there = text.byteToUtf16(3);       // 2
+const back = text.utf16ToByte(2);        // some(3), an Option<usize>
+const found = text.utf16IndexOf("l");    // some(2), as JavaScript's indexOf
+```
+
+`byteToUtf16(byte)` counts the UTF-16 units before a byte offset. It stops the
+program when the offset is past the end or inside a character, as `copyBytes`
+does. `utf16ToByte(units)` gives the byte offset that many units into the text.
+A count usually comes from outside the program, so one that is past the end, or
+that falls between the two units of a character such as an emoji, gives `none`.
+A count that ends exactly at the end of the text gives its `byteLength`.
+`utf16IndexOf(needle)` gives where the first match starts, or `none`.
+
+Both conversions take a second argument, a byte offset to count from:
+
+```z
+const column = text.byteToUtf16(cursor, lineStart);        // in this line
+const length = text.byteToUtf16(matchEnd, matchStart);     // of this range
+```
+
+Each call reads the text it counts and allocates nothing.
 
 Public source locations deliberately use one-based lines and columns plus
 zero-based UTF-16 code-unit offsets. UTF-16 is a protocol coordinate—not Z's
