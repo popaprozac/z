@@ -271,6 +271,12 @@ function clangArguments(
   // header is searched for from the importing module.
   arguments.push("-working-directory");
   arguments.push(moduleDirectory);
+  if (language.framework.byteLength > 0) {
+    // Apple's C types name classes that its C frameworks don't include, as
+    // CoreGraphics does with `NSString`.
+    arguments.push("-include");
+    arguments.push("Foundation/Foundation.h");
+  }
   arguments.push("-include");
   arguments.push(copy included);
   return arguments;

@@ -207,6 +207,28 @@ export function fillsObjCObjects(in method: ModuleMethodSignature): boolean {
   return reportsObjCError(method);
 }
 
+// The C type that is an object, such as `CGContextRef`, that a method takes or
+// gives, or an empty string. Z casts these in a call, but not yet in a method
+// that Objective-C calls.
+export function bridgedMethodType(in method: ModuleMethodSignature): String {
+  let types = copy method.objectiveCParameterNativeTypes;
+  types.push(copy method.objectiveCNativeReturnType);
+  for (const type_ of types) {
+    if (!stringStartsWith(type_, "__bridge")) continue;
+    let start: usize = 0;
+    while (start < type_.byteLength && type_.byteAt(start) != 32) {
+      start = start + 1;
+    }
+    start = start + 1;
+    let end = start;
+    while (end < type_.byteLength && type_.byteAt(end) != 32) {
+      end = end + 1;
+    }
+    return type_.copyBytes(start, end);
+  }
+  return "";
+}
+
 export function objcMethodLabelsMatch(
   in method: ModuleMethodSignature,
   in labels: Array<String>

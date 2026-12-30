@@ -6224,11 +6224,10 @@ function isHotKey(in hotKey: Carbon.EventHotKeyRef, data1: i64): boolean {
 The operand is a stored, non-null value of an imported native pointer type:
 
 - a C opaque or pointer typedef handle from header import or a `.zd`
-  contract, including an owned `.zd` resource with `deinit` (such as a Core
-  Foundation object released through `CFRelease`) and a reference-counted
-  `share` handle;
+  contract, including an owned `.zd` resource with `deinit` and a
+  reference-counted `share` handle;
 - an Objective-C object reference, including an instance of a Z class that
-  extends an Objective-C class.
+  extends an Objective-C class, and a C type that is one, such as `CGColorRef`.
 
 The handle is borrowed for the read. It is not retained, released, consumed,
 or moved, and stays usable afterward. As for any `in` parameter, the `in` may
@@ -6432,6 +6431,42 @@ class with `instanceof`; the compiler lowers the check directly to
 `isKindOfClass:` and narrows the true branch to the selected imported class.
 This adds no wrapper allocation and keeps ordinary member access statically
 checked after the guard.
+
+In the native compiler, a C type that Apple's headers mark as an object is an
+Objective-C object too, and ARC keeps it. This covers Core Foundation, Core
+Graphics, Core Text, Security, and every other framework that uses the marks:
+
+```zs
+import AppKit from "AppKit/AppKit.h";
+import CG from "CoreGraphics/CoreGraphics.h";
+
+class Swatch {
+  // Kept like any object: no release, and no declaration file.
+  color: CG.CGColorRef;
+}
+
+function swatch(in color: AppKit.NSColor): Swatch {
+  return new Swatch({ color: color.CGColor });
+}
+```
+
+- A type that is bridged to a class is another name for that class:
+  `CFStringRef` is `NSString`, and `CFMutableDictionaryRef` is
+  `NSMutableDictionary`. `CFTypeRef` is `objc.Object`.
+- A type without a class of its own, such as `CGColorRef`, keeps its name. It
+  goes wherever an `objc.Object` does, and has no members. `CGMutablePathRef`
+  extends `CGPathRef`. `instanceof` can't check for one.
+- A function's result is retained or taken over as the header says, or as Core
+  Foundation's naming rule does where the header follows it: a function with
+  `Create` or `Copy` in its name gives its caller the object. Where the header
+  says neither, the call is an error until a
+  [declaration](z-declarations.md#apples-c-objects) says who releases it.
+- A result is `T | null` unless the header marks it nonnull. A constant, such as
+  `kSecAttrAccount`, is never null.
+- `CFRetain`, `CFRelease`, `CGColorRelease`, and the other functions that only
+  count references can't be called, because Z already does that.
+- A Z class can't yet override or implement a method that takes or returns one
+  of these C types, and a block can't take one.
 
 An owner-tied `.zd` child pointer instead lifts to
 `Option<view native.Child>`. `Option` still means present or absent; `view`

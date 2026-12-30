@@ -1,0 +1,3 @@
+declare module "CoreVideo/CoreVideo.h" {
+  export function CVColorPrimariesGetStringForIntegerCodePoint(colorPrimariesCodePoint: _): _ | null { borrowed; }
+}

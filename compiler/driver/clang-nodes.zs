@@ -340,6 +340,13 @@ function isKept(in node: ClangNode): boolean {
     || node.kind == "NSConsumesSelfAttr"
     || node.kind == "NSConsumedAttr"
     || node.kind == "SwiftErrorAttr"
+    || node.kind == "ObjCBridgeAttr"
+    || node.kind == "ObjCBridgeMutableAttr"
+    || node.kind == "CFAuditedTransferAttr"
+    || node.kind == "CFConsumedAttr"
+    || node.kind == "CFReturnsRetainedAttr"
+    || node.kind == "CFReturnsNotRetainedAttr"
+    || node.kind == "ObjCReturnsInnerPointerAttr"
     || node.ownedEnum.byteLength > 0;
 }
 

@@ -126,6 +126,8 @@ function cType(in type: LoweredType): String throws String {
     if (type.name == "id" || stringStartsWith(type.name, "id<")) {
       return type.name.copyBytes(0, type.name.byteLength);
     }
+    // The class of a C type that has none of its own, such as `CGColorRef`.
+    if (stringStartsWith(type.name, "ZObject_")) return "id";
     return `${type.name} *`;
   }
   if (type.kind == LoweredTypeKind.classType) return `Z_${type.name} *`;
@@ -842,6 +844,8 @@ function appendObjCFilledStorage(inout output: TextBuffer, in declaration: Lower
   }
   if (declaration.expressions[index].objectiveCSentType.byteLength > 0) {
     output.append(`${declaration.expressions[index].objectiveCSentType} _z_sent = `);
+    const bridge = view declaration.expressions[index].objectiveCSentBridge;
+    if (bridge.byteLength > 0) output.append(`(${bridge} id)`);
   }
 }
 
@@ -7383,7 +7387,7 @@ function appendExpressionItself(
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.cxxIntegerArgument) {
     if (declaration.expressions[index].children.length != 1) {
-      throw "native C emission received a malformed C++ integer argument";
+      throw "native C emission received a malformed argument cast";
     }
     output.append(`(${declaration.expressions[index].value})(`);
     try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
@@ -35375,10 +35379,15 @@ function emitLoweredC(
   output.append("#ifndef Z_API\n#define Z_API\n#endif\n");
   // `cold function`: out of line, placed apart, optimized for size.
   output.append("#if defined(__clang__)\n#define Z_COLD_FUNCTION __attribute__((cold, noinline, minsize))\n#elif defined(__GNUC__)\n#define Z_COLD_FUNCTION __attribute__((cold, noinline, optimize(\"Os\")))\n#else\n#define Z_COLD_FUNCTION\n#endif\n");
+  // Its C types are objects of Foundation's classes.
+  if (program.usesFrameworks) output.append("#import <Foundation/Foundation.h>\n");
   for (const header of program.foreignHeaders) {
     output.append("#include \"");
     output.append(header);
     output.append("\"\n");
+  }
+  for (const className of program.objectiveCUndeclaredClasses) {
+    output.append(`@class ${className};\n`);
   }
   appendHiddenHeaderNames(inout output, program);
   if (program.objectiveCSubclasses.length > 0) {
@@ -36288,6 +36297,7 @@ function emitLoweredC(
         some(type) => { if (type.kind == LoweredTypeKind.foreignHandleType) output.append(`(${returned})`); }
         none => {}
       }
+      if (foreign.resultBridge.byteLength > 0) output.append(`(${foreign.resultBridge} id)`);
     }
     output.append(foreign.nativeName);
     output.append("(");

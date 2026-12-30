@@ -834,6 +834,9 @@ function foreignDetail(in graph: ModuleGraph, moduleIndex: usize, in symbol: Mod
     }
     none => {}
   }
+  if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) {
+    return `type ${name} = ${sourceTypeDisplayName(graph.modules, moduleIndex, symbol.importedName)}`;
+  }
   return `${name}: ${sourceTypeDisplayName(graph.modules, moduleIndex, symbol.valueType)}`;
 }
 
@@ -1236,6 +1239,10 @@ function offerHeaderExports(in project: NativeProject, in header: String, inout 
     for (const type of foreign.contracts.objectiveCInterfaces) {
       const detail = `Objective-C class ${type.name}`;
       offerHeaderExport(type.name, CLASS, detail, inout matches);
+    }
+    for (const alias of foreign.contracts.objectiveCAliases) {
+      const detail = `type ${alias.name} = ${alias.className == "id" ? "objc.Object" : copy alias.className}`;
+      offerHeaderExport(alias.name, TYPE_PARAMETER, detail, inout matches);
     }
     for (const type of foreign.contracts.objectiveCProtocols) {
       const detail = `Objective-C protocol ${type.name}`;

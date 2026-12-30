@@ -661,6 +661,12 @@ export struct ModuleSymbol {
   // A Z `overload function`: every function symbol of this module that
   // shares its name is a member of the same set.
   overloaded: boolean = false;
+  // For a header's namespace: its functions that a program can't call, and why.
+  foreignLeftOutFunctions: Array<ModuleLeftOutMethod> = Array<ModuleLeftOutMethod>();
+  // For the same: whether an Apple framework has the header, and the classes of
+  // its C types that only other frameworks declare.
+  foreignFramework: boolean = false;
+  foreignUndeclaredClasses: Array<String> = Array<String>();
 }
 
 export struct ModuleFieldSignature {
