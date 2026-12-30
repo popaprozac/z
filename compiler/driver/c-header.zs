@@ -590,7 +590,8 @@ export function collectConstants(inout header: CHeader): void {
     typeIndex = typeIndex + 1;
   }
   collectUnnamedEnums(inout header, 0);
-  // `static const` values defined in the header itself.
+  // `static const` numbers defined in the header itself, and `extern const`
+  // ones, such as NSFontWeightBold, whose values a library holds.
   const identity = identityType(header);
   let index: usize = 0;
   while (index < header.nodes.length) {
@@ -605,16 +606,17 @@ export function collectConstants(inout header: CHeader): void {
     }
     if (
       header.nodes[index].kind == "VarDecl"
-      && header.nodes[index].storage == "static"
+      && (header.nodes[index].storage == "static" || header.nodes[index].storage == "extern")
       && scopePath(header.scopes, index).byteLength == 0
     ) {
       const constantType = textAfter(header.nodes[index].written, "const ");
       const typeName = constantTypeName(header, header.nodes[index]);
-      if (constantType.byteLength > 0 && typeName.byteLength > 0) {
+      const changes = textAfter(constantType, "volatile ").byteLength > 0;
+      if (constantType.byteLength > 0 && typeName.byteLength > 0 && !changes) {
         const constant = CConstant({
           name: copy header.nodes[index].name,
           typeName: typeName,
-          sourceKind: "variable",
+          sourceKind: header.nodes[index].storage == "extern" ? "extern" : "variable",
           source: nodeSource(header.nodes[index]),
         });
         addConstant(inout header, constant);

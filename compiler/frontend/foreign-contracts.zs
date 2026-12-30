@@ -5688,6 +5688,11 @@ function attachDiscriminatedUnionContracts(
         if (!isIntegerTypeName(constantType) && constantType != tagType) {
           throw `header constant "${value}" is incompatible with discriminator member "${contract.discriminantMember}"`;
         }
+        // C selects a union's member with `case`, before a library is loaded.
+        const rawIndex = try findRawConstant(declarations, value);
+        if (declarations.constants[rawIndex].sourceKind == "extern") {
+          throw `discriminated-union variant "${variant.name}" needs a value the header gives, and "${value}" keeps its own in a library`;
+        }
         values.push(constants[constantIndex].nativeName.copyBytes(
           0,
           constants[constantIndex].nativeName.byteLength

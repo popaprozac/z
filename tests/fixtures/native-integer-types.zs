@@ -57,5 +57,8 @@ function main(): i32 {
   let next: u32 = 0;
   const marked = native.zint_mark(7, out mark, out next);
   console.log(`mark ${marked} ${mark} ${next}`);
+  // Numbers that a library holds.
+  const first: u32 = native.zint_first_mark;
+  console.log(`most ${native.zint_most} ratio ${native.zint_ratio * 2.0} first ${first == mark}`);
   return 0;
 }

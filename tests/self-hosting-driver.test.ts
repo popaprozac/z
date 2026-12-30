@@ -7581,6 +7581,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(otherSystemBuild.status, 0, otherSystemBuild.stderr);
   const otherSystemRun = spawnSync(otherSystem, [], { encoding: "utf8", timeout: 60_000 });
   assert.equal(otherSystemRun.stdout, readFileSync(`${integerTypes}.txt`, "utf8"));
+  // A union's tags are C `case` labels, so a library can't hold their values.
+  const libraryTag = resolve(directory, "library-tag");
+  mkdirSync(libraryTag);
+  const tagHeader = readFileSync(resolve(projectRoot, "tests/fixtures/native-union.h"), "utf8");
+  const headerTag = "#define Z_NATIVE_EVENT_IDLE 0";
+  assert.ok(tagHeader.includes(headerTag));
+  writeFileSync(resolve(libraryTag, "native-union.h"), tagHeader.replace(headerTag, "extern const int Z_NATIVE_EVENT_IDLE;"));
+  copyFileSync(resolve(projectRoot, "tests/fixtures/native-union.h.zd"), resolve(libraryTag, "native-union.h.zd"));
+  writeFileSync(resolve(libraryTag, "main.zs"),
+    'import native from "./native-union.h";\nfunction main(): i32 {\n  native.z_native_pump();\n  return 0;\n}\n');
+  const libraryTagCheck = spawnSync(driver, ["check", resolve(libraryTag, "main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(libraryTagCheck.status, 1);
+  assert.match(libraryTagCheck.stderr,
+    /variant "idle" needs a value the header gives, and "Z_NATIVE_EVENT_IDLE" keeps its own in a library/);
   // Math in every integer type, next to its limits and past them.
   const arithmetic = resolve(projectRoot, "tests/fixtures/native-integer-arithmetic");
   const arithmeticProgram = resolve(directory, "integer-arithmetic");
@@ -8275,6 +8291,8 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-awaited-objects.zs", "hello, worker\nQUIETLY\nworker!\nnothing\ntotal 144\n"],
       // The system's version, a struct that C names by its typedef alone.
       ["tests/fixtures/native-system-version.zs", "13 or later\n10.15.7 true\n999.0.0 false\n"],
+      // AppKit's font weights, numbers whose values only the library has.
+      ["tests/fixtures/native-font-weights.zs", "0 true\nfalse\n"],
       // What `out` and `inout` accept, and a null check's end at a call.
       ["tests/fixtures/native-out-exact-types.zs", [
         "/one", "/moved", "cleared true", "null after the if", "/two", "/two", "/again", "after the loop true", "/kept",

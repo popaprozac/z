@@ -378,6 +378,13 @@ symbolic spelling in generated source and uses Clang's typedef/underlying type
 evidence rather than substituting an integer literal. Namespace-qualified C++
 constant variables remain a future extension of nested foreign lookup.
 
+An `extern const` number is a typed constant as well, such as AppKit's
+`NSFontWeightBold`: the header gives its name and type, and the library holds
+its value. The program reads it while it runs, so it can't initialize a module
+constant or be the tag of a union's variant. A number without `const`, or with
+`volatile`, may change and does not import. Neither does an `extern const`
+struct, such as `CGRectZero`.
+
 Members of an enum with no typedef, such as Carbon's
 `enum { kVK_ANSI_J = 0x26 };`, a fixed `enum : uint16_t { ... }`, or a tagged
 `enum Tag { ... }`, are typed native constants too. Each has the type Clang
