@@ -17698,6 +17698,31 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
       range: { start: lspPosition(header, "z_lsp_ticks"), end: lspPosition(header, "z_lsp_ticks", 1, 11) },
     });
 
+    // The types and constants of a header, named after its namespace or
+    // imported by name, in a type and in an expression.
+    writeFileSync(resolve(project, "gauge.h"), [
+      "typedef struct ZGauge { int level; } ZGauge;",
+      "typedef enum ZTone { ZToneLow = 1, ZToneHigh = 2 } ZTone;",
+      "enum { ZGaugeLimit = 9 };",
+      "",
+    ].join("\n"));
+    const gaugePath = resolve(project, "gauge.zs");
+    const gaugeUri = `file://${gaugePath}`;
+    const gauge = [
+      'import native from "./gauge.h";',
+      'import { ZGauge } from "./gauge.h";',
+      "export struct Panel { left: native.ZGauge; right: ZGauge; tone: native.ZTone; }",
+      "export function limit(): i32 { return native.ZGaugeLimit; }",
+      "",
+    ].join("\n");
+    writeFileSync(gaugePath, gauge);
+    server.notify("textDocument/didOpen", { textDocument: { uri: gaugeUri, languageId: "z", version: 1, text: gauge } });
+    assert.deepEqual(await server.diagnosticsFor(gaugeUri), []);
+    assert.equal(await hover(gaugeUri, gauge, "native.ZGauge", 1, 7), "```z\nstruct ZGauge\n```");
+    assert.equal(await hover(gaugeUri, gauge, "ZGauge;", 2), "```z\nstruct ZGauge\n```");
+    assert.equal(await hover(gaugeUri, gauge, "native.ZTone", 1, 7), "```z\nenum ZTone\n```");
+    assert.match(await hover(gaugeUri, gauge, "ZGaugeLimit"), /^```z\nZGaugeLimit: /);
+
     // `Iterator` is declared in a module the compiler has built in: it hovers
     // as any trait, and there is no file to open.
     const stepsPath = resolve(project, "steps.zs");

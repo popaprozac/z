@@ -805,7 +805,7 @@ function symbolKind(in symbol: ModuleSymbol): usize {
     some(type) => {
       if (type.foreignKind == "objcInterface") return CLASS;
       if (type.foreignKind == "objcProtocol") return INTERFACE;
-      return type.variants.length > 0 ? ENUM : STRUCT;
+      return type.variants.length > 0 || type.foreignKind == "enum" ? ENUM : STRUCT;
     }
     none => {}
   }
@@ -815,7 +815,7 @@ function symbolKind(in symbol: ModuleSymbol): usize {
 
 // How a header's name, `name` being what is left of it after a namespace,
 // reads in a list.
-function foreignDetail(in graph: ModuleGraph, moduleIndex: usize, in symbol: ModuleSymbol, in name: String): String {
+export function foreignDetail(in graph: ModuleGraph, moduleIndex: usize, in symbol: ModuleSymbol, in name: String): String {
   match (in symbol.functionSignature) {
     some(signature) => {
       const text = signatureText(graph, moduleIndex, name, signature, "");
@@ -830,7 +830,7 @@ function foreignDetail(in graph: ModuleGraph, moduleIndex: usize, in symbol: Mod
         return `${affinity}Objective-C class ${name}`;
       }
       if (type.foreignKind == "objcProtocol") return `Objective-C protocol ${name}`;
-      return type.variants.length > 0 ? `enum ${name}` : `struct ${name}`;
+      return type.variants.length > 0 || type.foreignKind == "enum" ? `enum ${name}` : `struct ${name}`;
     }
     none => {}
   }
