@@ -28,6 +28,15 @@ declare module "native-byte-buffers.h" {
     project contents: Slice<u8> { data data; length length; }
   }
   export function zbuf_close(move store: _): _;
+  export function zbuf_take(in store: _, inout to: _, out length: _): _ {
+    project inout destination: Slice<u8> { data to; length length; }
+  }
+  export function zbuf_mark(inout to: _, out length: _): _ {
+    project inout destination: Slice<u8> { data to; length length; }
+  }
+  export function zbuf_pinch(inout to: _, out length: _): _ {
+    project inout destination: Slice<u8> { data to; length length; }
+  }
   export function zbuf_put(in store: _, in data: _, count: _, mode: _ { fixed ZBUF_COPY; }): void throws _ {
     success 0;
     project contents: Slice<u8> { data data; length count; }

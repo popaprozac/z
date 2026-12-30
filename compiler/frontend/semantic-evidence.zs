@@ -618,6 +618,7 @@ export function recordForeignCallFacts(
             cxxType: copy argument.cxxType,
             callbackFunction: copy argument.callbackFunction,
             callbackParameter: copy argument.callbackParameter,
+            room: copy argument.room,
           })
         );
         if (

@@ -294,7 +294,7 @@ discovers the adjacent contract and reads the header itself, with `clang`.
 | `type @thread(main) (in value: NativeObject) => void;` | Assert the callback signature erased by `SEL` | Concrete types and passing capabilities are checked; the callback signature itself comes from native documentation. `@thread(main)` is a requirement, not scheduling or a delivery guarantee |
 | `context option CONSTANT;` | Name the separate native option used to install the opaque callback context | Constant must exist, match the native option type, and differ from the callback option |
 | `owner handle;` | Tie a callback connection to one borrowed native owner parameter | Z prevents the owner from moving or deinitializing while the connection is live |
-| `project input: Slice<u8> { data data; length length; }` in a function body | Replace a native byte pointer plus its length with one named borrowed `Slice<u8>` argument | `in` on the pointer says C only reads the bytes; `project inout` requires a pointer that isn't `const`, and explicit `inout` at the Z call site. A length narrower than 64 bits is checked at each call |
+| `project input: Slice<u8> { data data; length length; }` in a function body | Replace a native byte pointer plus its length with one named borrowed `Slice<u8>` argument | `in` on the pointer says C only reads the bytes; `project inout` requires a pointer that isn't `const`, and explicit `inout` at the Z call site. A length narrower than 64 bits is checked at each call. With `out len: _`, C reads the length through a pointer and writes a number back |
 | `project bytes: Slice<u8> { data buffer; length size * count; }` in a callback body | Project native callback byte parameters into one named borrowed `Slice<u8>` callback argument | Every named callback parameter and its native type are checked against the typedef |
 | `failure N;` in a callback body | Return numeric native value `N` if the Z callback throws | Checked against the nested callback's native return type, not the enclosing foreign function return |
 | `failure CONSTANT;` in a callback body | Return a header-defined native failure value if the Z callback throws | The constant must exist and be compatible with the callback return type; the thrown Z payload is destroyed at the boundary |
@@ -702,6 +702,31 @@ say stops the program:
 ```text
 Z runtime error: "input" given to vendor_hash has more bytes than its C length can say
 ```
+
+Some functions take the length through a pointer: the caller puts the room in,
+and C writes another number back. Write `out` for that parameter:
+
+```z
+declare module "sys/sysctl.h" {
+  export function sysctlbyname(in name: _, inout old: _, out oldlenp: _, newp: null, newlen: _ { fixed 0; }): _ {
+    project inout old: Slice<u8> { data old; length oldlenp; }
+  }
+}
+```
+
+```z
+let bytes = Array<u8>();
+let size;
+sys.sysctlbyname("hw.model", inout bytes, out size, null);
+bytes.appendRepeated(0, size);
+const status = sys.sysctlbyname("hw.model", inout bytes, out size, null);
+```
+
+Z always gives C the slice's own length, and the caller gets the number that C
+left there. What it means is up to the function: the bytes written, the bytes
+needed, or the same length again. It may say more than the slice holds, so take
+the used part with `bytes.slice(0, size)`, which checks it. The slice must be
+`inout`. This is native-only.
 
 An empty slice may give C a null pointer with a length of zero. Retained
 pointers, other element types, multi-factor ordinary lengths, Objective-C

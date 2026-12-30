@@ -51,6 +51,23 @@ static inline ZBufStore *zbuf_open(const unsigned char *data, size_t length) {
 
 static inline void zbuf_close(ZBufStore *store) { free(store); }
 
+// As sysctlbyname does: `length` brings the room, and takes the size away.
+static inline int zbuf_take(ZBufStore *store, void *to, size_t *length) {
+  size_t room = *length;
+  *length = store->count;
+  if (room < store->count) return 1;
+  memcpy(to, store->kept, store->count);
+  return 0;
+}
+
+// As Windows does: a 32-bit length, here one the function leaves alone.
+static inline int zbuf_mark(unsigned char *to, uint32_t *length) {
+  if (*length > 0) to[*length - 1] = 77;
+  return (int)*length;
+}
+
+static inline void zbuf_pinch(char *to, uint8_t *length) { if (*length > 0) to[0] = 1; *length = 1; }
+
 static inline int zbuf_put(ZBufStore *store, const void *data, int count, int mode) {
   if (mode != 7 || count > (int)sizeof(store->kept)) return 3;
   memcpy(store->kept, data, (size_t)count);

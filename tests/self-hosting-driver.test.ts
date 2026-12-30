@@ -7719,6 +7719,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.match(tooLong.stderr, /Z runtime error: "input" given to zbuf_tiny has more bytes than its C length can say/);
   const longest = useBuffers("run", "let bytes = Array<u8>();\n  bytes.appendRepeated(1, 255);\n  native.zbuf_tiny(bytes);");
   assert.equal(longest.status, 0, longest.stderr);
+  // The same for a length that C also writes to.
+  const tooMuchRoom = useBuffers("run", "let bytes = Array<u8>();\n  bytes.appendRepeated(1, 256);\n  let size;\n  native.zbuf_pinch(inout bytes, out size);");
+  assert.notEqual(tooMuchRoom.status, 0);
+  assert.match(tooMuchRoom.stderr, /Z runtime error: "destination" given to zbuf_pinch has more bytes than its C length can say/);
+  const mostRoom = useBuffers("run", "let bytes = Array<u8>();\n  bytes.appendRepeated(1, 255);\n  let size;\n  native.zbuf_pinch(inout bytes, out size);\n  if (size != 1) return 3;");
+  assert.equal(mostRoom.status, 0, mostRoom.stderr);
   for (const [body, message] of [
     ["const bytes: u8[2] = [1, 2];\n  native.zbuf_sum(bytes, 2);", /"zbuf_sum" expects 1 argument\(s\), found 2/],
     ["let bytes: u8[2] = [1, 2];\n  native.zbuf_fill(bytes, 3);", /"zbuf_fill" requires inout <mutable binding> for parameter 1/],
@@ -7742,6 +7748,8 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
     [sum, "project input: Slice<u8> { data data; length missing; }", /names unknown parameter "missing" of "zbuf_sum"/],
     [sum, "project input: Slice<u8> { data data; length data; }", /can be only one part of one byte buffer/],
     [sum, "project inout input: Slice<u8> { data data; length length; }", /requires its parameter to be written `inout data: _`/],
+    ["zbuf_mark(inout to: _, out length: _)", "zbuf_mark(inout to: _, length: _)",
+      /the length of byte buffer "destination" of "zbuf_mark" is a pointer that C reads and writes; write `out length: _` for it/],
     ["zbuf_sum(in data: _, length: _): _ {\n    project input", "zbuf_sum(inout data: _, length: _): _ {\n    project inout input",
       /requires a pointer C may write through, found const unsigned char \*/],
     ["export function zbuf_sum(", "export function zbuf_words(", /requires a pointer to bytes or void, found const int \*/],

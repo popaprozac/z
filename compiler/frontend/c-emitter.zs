@@ -32791,6 +32791,16 @@ function appendByteBufferChecks(inout output: TextBuffer, in foreign: LoweredFor
 function appendForeignNumbers(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
   for (const argument of foreign.arguments) {
     if (argument.kind != "integerPointer") continue;
+    match (argument.room) {
+      some(buffer) => {
+        // C would be told a shorter length than the buffer has.
+        const number = `number_${argument.source}`;
+        output.append(`  ${argument.value} ${number} = (${argument.value})parameter_${buffer}->length;\n`);
+        output.append(`  if (${number} < 0 || (size_t)${number} != parameter_${buffer}->length) {\n    fputs("Z runtime error: \\"${argument.callbackParameter}\\" given to ${argument.callbackFunction} has more bytes than its C length can say\\n", stderr);\n    abort();\n  }\n`);
+        continue;
+      }
+      none => {}
+    }
     const first = argument.mode == "out" ? "0" : `(${argument.value})*parameter_${argument.source}`;
     output.append(`  ${argument.value} number_${argument.source} = ${first};\n`);
   }
