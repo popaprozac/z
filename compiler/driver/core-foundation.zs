@@ -208,9 +208,7 @@ function filledName(in bridged: BridgedTypes, in written: String): String {
   }
   if (at == written.byteLength) return "";
   const object = written.copyBytes(0, at);
-  const name = bridgedName(bridged, object);
-  // shortcut: a `CFErrorRef *` leaves the function out, until it throws.
-  return name == "CFErrorRef" ? "" : name;
+  return bridgedName(bridged, object);
 }
 
 // What such a parameter resolves to: `__bridge_fills`, how ARC takes the
@@ -221,7 +219,8 @@ function filledSpelling(in header: CHeader, parameter: usize): String {
     some(found) => copy found.className;
     none => { return ""; }
   };
-  let bridge = "__bridge_unstated";
+  // Core Foundation gives every error to the caller, and seldom marks it.
+  let bridge = name == "CFErrorRef" ? "__bridge_transfer" : "__bridge_unstated";
   if (hasChild(header.nodes, parameter, "CFReturnsRetainedAttr")) bridge = "__bridge_transfer";
   else if (hasChild(header.nodes, parameter, "CFReturnsNotRetainedAttr")) bridge = "__bridge";
   const target = className == "id" ? "id" : `${className} *`;

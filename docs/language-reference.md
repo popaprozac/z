@@ -6475,7 +6475,17 @@ function swatch(in color: AppKit.NSColor): Swatch {
   ```
 
   The header says who releases it, or a declaration does. A name doesn't count
-  here. A function that hands back a `CFErrorRef` isn't available yet.
+  here.
+- A function that ends in a `CFErrorRef *`, and returns false or null when it
+  fails, throws the `NSError` instead, as a method with an `NSError **` does:
+
+  ```zs
+  try CoreText.CTFontManagerRegisterFontsForURL(url, scope);
+  const reachable = attempt CF.CFURLResourceIsReachable(url);
+  ```
+
+  Any other result can't show a failure, so there the error is an output. A
+  declaration that names the parameter, `out error: _ | null`, makes it one too.
 - A result is `T | null` unless the header marks it nonnull. A constant, such as
   `kSecAttrAccount`, is never null.
 - `CFRetain`, `CFRelease`, `CGColorRelease`, and the other functions that only

@@ -14148,13 +14148,21 @@ function adaptsArguments(in resolution: ModuleCallResolution): boolean {
   return false;
 }
 
+// Whether a call throws the `CFErrorRef` that C hands back last.
+export function reportsForeignError(in arguments: Array<ModuleForeignArgument>): boolean {
+  for (const argument of arguments) {
+    if (argument.kind == "fixed" && argument.value == "&z_error") return true;
+  }
+  return false;
+}
+
 // The generated function that makes a header call whose result isn't what C
 // returns, or "" for a direct call. An interface's methods share its symbol.
 function foreignWrapperName(in resolution: ModuleCallResolution): String {
   if (
     resolution.kind != "foreign"
     || (resolution.foreignSuccessValues.length == 0 && !followsComRules(resolution.comCall)
-      && !adaptsArguments(resolution))
+      && !adaptsArguments(resolution) && !reportsForeignError(resolution.foreignArguments))
   ) return "";
   let name = `z_stage1_foreign_${resolution.targetModuleIndex}_${resolution.targetSymbolIndex}`;
   if (resolution.comCall.slot.byteLength > 0) name = `${name}_${resolution.comCall.slot}`;
@@ -15174,6 +15182,7 @@ function collectForeignLowering(
       arguments,
       successValues,
       comCall: copy resolution.comCall,
+      resultBridge: bridgeWord(resolution.foreignResultAcquire),
     }));
   }
 }

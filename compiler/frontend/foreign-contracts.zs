@@ -3642,6 +3642,20 @@ function filledParameter(
   });
 }
 
+// Whether a function reports failure the way Cocoa's methods do: an error last,
+// and false or null when it fails.
+function reportsError(
+  in overload: RawForeignOverload, in parameters: Array<NativeForeignParameterContract>, in returnType: String
+): boolean {
+  if (overload.variadic || parameters.length == 0) return false;
+  if (parameters[parameters.length - 1].pointeeType != "CFErrorRef") return false;
+  const native = view overload.returnNativeType;
+  if (native == "Boolean" || native == "bool" || native == "_Bool") return true;
+  const word = bridgeWord(overload.returnCanonicalNativeType);
+  const present = nullableTargetType(returnType);
+  return word.byteLength > 0 && present.byteLength > 0;
+}
+
 // The same, from a line of a `.zd`.
 function declaredFilledParameter(
   in declarations: RawForeignModuleDeclarations,
@@ -9104,6 +9118,21 @@ export function normalizeForeignContractsAt(
       overload.returnNativeType,
       overload.returnCanonicalNativeType
     );
+    let errorType = Option<String>.none;
+    let reported = "";
+    match (in inferredReturn) {
+      success(returnType) => {
+        if (reportsError(overload, inferredParameters, returnType)) {
+          const last = inferredParameters.length - 1;
+          errorType = Option.some(nullableTargetType(inferredParameters[last].typeName));
+          const present = nullableTargetType(returnType);
+          reported = present.byteLength > 0 ? copy present : "void";
+          // The generated function holds the error itself.
+          inferredParameters[last].fixedValue = "&z_error";
+        }
+      }
+      failure(_) => {}
+    }
     match (inferredReturn) {
       success(returnType) => overloads.push(NativeForeignFunctionContract({
         name: declaration.qualifiedName.copyBytes(
@@ -9114,8 +9143,8 @@ export function normalizeForeignContractsAt(
           0,
           overload.nativeName.byteLength
         ),
-        returnType,
-        errorType: Option<String>.none,
+        returnType: reported.byteLength > 0 ? reported : returnType,
+        errorType,
         successValues: Array<String>(),
         parameters: inferredParameters,
         callbacks: Array<NativeForeignCallbackContract>(),
