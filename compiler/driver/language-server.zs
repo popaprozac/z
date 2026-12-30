@@ -25,7 +25,7 @@ import {
 } from "../frontend/semantic-model.zs";
 import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
-import { CompletionItem, sourceCompletions, textCompletions } from "./completion.zs";
+import { CompletionItem, foreignDetail, sourceCompletions, textCompletions } from "./completion.zs";
 import { ContractWord, contractCompletions, contractSpecifier, contractWord } from "./contract-completion.zs";
 import {
   SymbolTarget, byteIndexAt, declarationText, declaredSymbol, enclosingBrackets, isIdentifierByte, isSpaceByte,
@@ -604,6 +604,15 @@ function symbolAnswer(in cache: SourceCache, in graph: ModuleGraph, in target: S
   }
   if (symbol.line == 0) return Answer({ markdown: codeMarkdown(symbol.name), definition: Option<SourceSite>.none });
   const path = copy graph.modules[target.moduleIndex].path;
+  // A header's name is declared in no Z source; its line is the import's.
+  if (symbol.foreignHeader.byteLength > 0) {
+    const text = sourceOf(cache, path);
+    const detail = foreignDetail(graph, target.moduleIndex, symbol, symbol.name);
+    return Answer({
+      markdown: codeMarkdown(detail),
+      definition: Option.some(nameSite(text, path, symbol.line, symbol.column, symbol.name)),
+    });
+  }
   if (symbol.kind == ModuleSymbolKind.constantSymbol && symbol.valueType.byteLength > 0) {
     const text = sourceOf(cache, path);
     return Answer({
@@ -1245,6 +1254,29 @@ function localAnswer(in project: NativeProject, moduleIndex: usize, in word: Wor
   }
 }
 
+// A header's name after its namespace, `AppKit.NSString`. The module that
+// imports the header holds it by its whole path.
+function headerNameAnswer(in graph: ModuleGraph, moduleIndex: usize, in text: String, in word: Word): Option<Answer> {
+  let path = copy word.text;
+  let first = copy word;
+  let qualified = true;
+  while (qualified) {
+    match (receiverWord(text, first)) {
+      some(receiver) => {
+        path = `${receiver.text}.${path}`;
+        first = receiver;
+      }
+      none => { qualified = false; }
+    }
+  }
+  const index = moduleSymbolIndex(graph.modules[moduleIndex], path);
+  if (index >= graph.modules[moduleIndex].symbols.length) return Option<Answer>.none;
+  const symbol = view graph.modules[moduleIndex].symbols[index];
+  if (symbol.foreignHeader.byteLength == 0) return Option<Answer>.none;
+  const detail = foreignDetail(graph, moduleIndex, symbol, word.text);
+  return Option.some(Answer({ markdown: codeMarkdown(detail), definition: Option<SourceSite>.none }));
+}
+
 function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex: usize, in text: String, in word: Word): Option<Answer> {
   match (declaredHereAnswer(cache, project, moduleIndex, word)) {
     some(answer) => return Option.some(answer);
@@ -1285,6 +1317,10 @@ function answerAt(in cache: SourceCache, in project: NativeProject, moduleIndex:
   match (receiverWord(text, word)) {
     some(receiver) => {
       match (memberAccessAnswer(cache, project, moduleIndex, receiver, word)) {
+        some(answer) => return Option.some(answer);
+        none => {}
+      }
+      match (headerNameAnswer(graph, moduleIndex, text, word)) {
         some(answer) => return Option.some(answer);
         none => {}
       }
