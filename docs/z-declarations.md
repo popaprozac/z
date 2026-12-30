@@ -791,7 +791,8 @@ These are semantic mappings, not textual rewrites:
 | C variadic `long` | Declaration-only `clong` | Target-width integer checking at the Z surface plus exact `long` ABI lowering |
 | C sentinel/policy argument, or one that is always the same number | Parameter `{ fixed CONSTANT; }` or `{ fixed 0; }` | Argument omitted from the Z call |
 | C handle that is a named `void *` (Windows' `HINTERNET`, `BCRYPT_ALG_HANDLE`) | Return `_ \| null { deinit close; }`, or `out handle: _ \| null { deinit close; }` | An owned handle named by the typedef. C takes any of them for any other; Z doesn't |
-| UTF-16 text a C function reads (`LPCWSTR`, `PCWSTR`) | None needed, or `in text: _` | A `String` or `cstring`, converted for the length of the call. `LPCWCH` is not text: it may not end in a zero |
+| UTF-16 text a C function reads (`LPCWSTR`, `PCWSTR`) | None needed, or `in text: _` | A `String` or `cstring`, converted for the length of the call |
+| The same under a name that doesn't promise a zero at the end (`const wchar_t *`, `LPCWCH`) | `text: _`, which promises it | As above. Without a line, Z leaves the function out |
 | C call-only callback | `in operation: _` plus callback/context pairing when needed | Nonescaping borrowed closure |
 | C callback parameter that points to an opaque struct | Inferred from the callback's C signature; no `.zd` entry | Borrowed handle view for one invocation: `view T \| null`, or `view T` when Clang marks it `_Nonnull` (checked on entry) |
 | C callback handle nullability | `type (in item: _, data: _) => _;` in the callback block: `_` non-null, `_ \| null` nullable | Native only: the header's arity and types, refined for nullability, or for a handle type that extends the header's (checked on entry when it has a `when` test) |

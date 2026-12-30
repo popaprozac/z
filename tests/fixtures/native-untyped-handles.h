@@ -73,4 +73,11 @@ static inline int ZCryptDestroyKey(ZCryptKey key) {
 // No declaration: Z infers that this takes text.
 static inline int ZTextUnits(LPCWSTR text) { return (int)wcslen(text); }
 
+// Plain pointers, as a project writes them in its own header.
+static inline int ZTextParts(const wchar_t *text, const WCHAR *between) {
+  int parts = 1;
+  for (; *text != 0; text += 1) parts += *text == between[0];
+  return parts;
+}
+
 #endif

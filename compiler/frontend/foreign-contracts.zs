@@ -3308,9 +3308,15 @@ export function namesWideText(in nativeType: String): boolean {
   return name == "LPCWSTR" || name == "PCWSTR";
 }
 
-function isWideText(in parameter: RawForeignParameter): boolean {
+// Constant UTF-16 characters under any name. Only a contract line can say that
+// they end in a zero when the name doesn't.
+function pointsToWideText(in parameter: RawForeignParameter): boolean {
   const resolved = resolvedParameterType(parameter);
-  return namesWideText(parameter.nativeType) && compactNativeType(resolved) == "constwchar_t*";
+  return compactNativeType(resolved) == "constwchar_t*";
+}
+
+function isWideText(in parameter: RawForeignParameter): boolean {
+  return namesWideText(parameter.nativeType) && pointsToWideText(parameter);
 }
 
 function wideTextParameter(in name: String, in capability: String): NativeForeignParameterContract {
@@ -8425,7 +8431,7 @@ export function normalizeForeignContractsAt(
         throw `"${contract.parameters[parameterIndex].name}" isn't an object that C hands back; remove ${contract.parameters[parameterIndex].ownership};`;
       }
       if (
-        isWideText(declarations.parameters[rawParameterIndex])
+        pointsToWideText(declarations.parameters[rawParameterIndex])
         && (contract.parameters[parameterIndex].capability == "in" || contract.parameters[parameterIndex].capability == "value")
         && !contract.parameters[parameterIndex].nullable
         && contract.callbacks.length == 0
@@ -9121,11 +9127,15 @@ export function normalizeForeignContractsAt(
         parameterIndex = parameterIndex + 1;
         continue;
       }
-      if (isWideText(declarations.parameters[overload.parameterStart + parameterIndex])) {
-        const name = match (in declarations.parameters[overload.parameterStart + parameterIndex].name) {
+      if (pointsToWideText(declarations.parameters[overload.parameterStart + parameterIndex])) {
+        const text = view declarations.parameters[overload.parameterStart + parameterIndex];
+        const name = match (in text.name) {
           some(written) => copy written;
           none => `argument${parameterIndex}`;
         };
+        if (!isWideText(text) && unstated.byteLength == 0) {
+          unstated = `parameter "${name}" of "${declaration.qualifiedName}" is ${text.nativeType}, and the header doesn't say that the text ends in a zero; a .zd line for it says so with ${name}: _`;
+        }
         inferredParameters.push(wideTextParameter(name, "value"));
         parameterIndex = parameterIndex + 1;
         continue;

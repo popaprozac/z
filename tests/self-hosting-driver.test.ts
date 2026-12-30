@@ -7612,6 +7612,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["fixed -2", "fixed 40000", "", /fixed number 40000 does not fit parameter "level", which is short/],
     ["fixed 0; }, level", "fixed -1; }, level", "", /fixed number -1 does not fit parameter "flags", which is unsigned long/],
     ["provider: null", "provider: _ { fixed 0; }", "", /fixed number 0 requires a C integer; parameter "provider" is LPCWSTR/],
+    ["export function ZTextParts(text: _, in between: _): _;", "", 'native.ZTextParts("a b", " ");',
+      /parameter "text" of "ZTextParts" is const wchar_t \*, and the header doesn't say that the text ends in a zero; a \.zd line for it says so with text: _/],
   ] as const) {
     assert.ok(handleContract.includes(written), written);
     writeFileSync(resolve(handleProject, "native-untyped-handles.h"), handleHeader);
@@ -11456,7 +11458,8 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   assert.equal(result.status, 0, result.stderr);
   const foreign = resolve(project, ".z-cache/foreign");
   // Windows spells a path either way, and only the length is recorded.
-  // Only the native reader says that a function returns a named `void *`.
+  // Only the native reader says that a function returns a named `void *`, and
+  // keeps wide characters from looking like the numbers they are.
   // Only the native reader says that a field's pointer is never null: its type
   // follows two numbers and its name, each text after its length in 16 digits.
   const plainField = (line: string) => {
@@ -11469,7 +11472,8 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
   };
   const spelled = (text: string) => text.replaceAll("\\", "/")
     .replace(/^D.*/gm, plainField)
-    .replace(/^(O.*)1000000000000000(?:6void \*|cconst void \*)/gm, (_, line: string) => `${line}0`);
+    .replace(/^(O.*)1000000000000000(?:6void \*|cconst void \*)/gm, (_, line: string) => `${line}0`)
+    .replace(/^(P.*)10{14}(?:0bconst int \*|16const unsigned short \*|0fconst wchar_t \*)$/gm, (_, line: string) => `${line}0`);
   const read = new Map(readdirSync(foreign).filter((name) => name.endsWith(".zfdcl")).map((name) => {
     // Only the native reader says which classes any thread may use.
     const text = spelled(readFileSync(resolve(foreign, name), "utf8"))

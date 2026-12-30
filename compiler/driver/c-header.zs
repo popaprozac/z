@@ -863,7 +863,12 @@ function appendOverload(
     const canonical = canonicalSpelling(header, header.nodes[parameter].written, header.nodes[parameter].canonical, path);
     const written = match (in canonical) { some(text) => copy text; none => copy native; };
     const wide = returnType == "HRESULT" || namesWideText(native);
-    const resolved = resolvedParameterSpelling(header.typedefs, written, wide);
+    let resolved = resolvedParameterSpelling(header.typedefs, written, wide);
+    // Characters stay characters, for a contract line may say that they are text.
+    if (!wide && resolved.startsWith("const ") && resolved.endsWith(" *")) {
+      const characters = resolvedParameterSpelling(header.typedefs, written, true);
+      if (characters == "const wchar_t *") resolved = copy characters;
+    }
     output.append("P");
     appendNumber(inout output, functionIndex);
     appendNumber(inout output, overloadIndex);
