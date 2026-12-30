@@ -193,6 +193,41 @@ function bridgedSpelling(in bridged: BridgedTypes, in written: String, in bridge
   return `${bridge} ${target}${nullable ? " _Nullable" : ""}`;
 }
 
+// The marked type that C hands back through `SecStaticCodeRef _Nullable *`, or
+// an empty string. C only reads through a pointer to a constant.
+function filledName(in bridged: BridgedTypes, in written: String): String {
+  if (nativeSpellingHasWord(written, "const")) return "";
+  let at: usize = 0;
+  while (at < written.byteLength && written.byteAt(at) != 42) {
+    at = at + 1;
+  }
+  let index = at + 1;
+  while (index < written.byteLength) {
+    if (written.byteAt(index) == 42) return "";
+    index = index + 1;
+  }
+  if (at == written.byteLength) return "";
+  const object = written.copyBytes(0, at);
+  const name = bridgedName(bridged, object);
+  // shortcut: a `CFErrorRef *` leaves the function out, until it throws.
+  return name == "CFErrorRef" ? "" : name;
+}
+
+// What such a parameter resolves to: `__bridge_fills`, how ARC takes the
+// object, and its class. A function's name says nothing about an output.
+function filledSpelling(in header: CHeader, parameter: usize): String {
+  const name = filledName(header.bridged, header.nodes[parameter].written);
+  const className = match (header.bridged.types.get(name)) {
+    some(found) => copy found.className;
+    none => { return ""; }
+  };
+  let bridge = "__bridge_unstated";
+  if (hasChild(header.nodes, parameter, "CFReturnsRetainedAttr")) bridge = "__bridge_transfer";
+  else if (hasChild(header.nodes, parameter, "CFReturnsNotRetainedAttr")) bridge = "__bridge";
+  const target = className == "id" ? "id" : `${className} *`;
+  return `__bridge_fills ${bridge} ${target} _Nullable`;
+}
+
 // Finds the marked types, and says of each C function's what it resolves to.
 export function bridgeCoreFoundation(inout header: CHeader, in classes: Map<String, usize>): void {
   header.bridged = collectBridgedTypes(inout header, classes);
@@ -208,7 +243,8 @@ export function bridgeCoreFoundation(inout header: CHeader, in classes: Map<Stri
       for (const parameter of parameters) {
         const written = copy header.nodes[parameter].written;
         const taken = hasChild(header.nodes, parameter, "CFConsumedAttr") ? "__bridge_retained" : "__bridge";
-        const resolved = bridgedSpelling(header.bridged, written, taken, false);
+        let resolved = bridgedSpelling(header.bridged, written, taken, false);
+        if (resolved.byteLength == 0) resolved = filledSpelling(header, parameter);
         if (resolved.byteLength > 0) header.nodes[parameter].canonical = resolved;
       }
     }

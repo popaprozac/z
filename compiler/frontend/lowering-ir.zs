@@ -14138,10 +14138,12 @@ function wrapOwnedStorageZType(
 // Whether C's arguments aren't the ones Z passes. For a slice given as a
 // pointer and a length, a generated function takes the slice once and checks
 // that the length fits; for a number C fills as its own type, it holds that
-// number; for UTF-16 text, it holds the converted copy.
+// number; for an object C hands back, it holds that for ARC to take; for UTF-16
+// text, it holds the converted copy.
 function adaptsArguments(in resolution: ModuleCallResolution): boolean {
   for (const argument of resolution.foreignArguments) {
-    if (argument.kind == "bufferLength" || argument.kind == "integerPointer" || argument.kind == "wideText") return true;
+    if (argument.kind == "bufferLength" || argument.kind == "integerPointer" || argument.kind == "objectPointer"
+      || argument.kind == "wideText") return true;
   }
   return false;
 }

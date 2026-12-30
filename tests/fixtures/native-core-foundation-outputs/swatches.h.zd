@@ -1,0 +1,6 @@
+declare module "./swatches.h" {
+  export function z_swatch_copy(in name: _, out found: _ | null { owned; }): void throws _ {
+    success 0;
+  }
+  export function z_swatch_peek(out color: _ | null { borrowed; }): _;
+}

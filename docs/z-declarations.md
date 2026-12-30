@@ -434,7 +434,7 @@ released—but its owner is determined by location:
 | Location | Owner created or retained | Example |
 | --- | --- | --- |
 | Function result block | Returned native handle | `(): _ \| null { deinit vendor_close; }` |
-| `out` parameter block | Handle written into caller storage | `out handle: _ \| null { deinit vendor_close; }` |
+| `out` parameter block | Handle written into caller storage | `out handle: _ \| null { deinit vendor_close; }`; for one of [Apple's C objects](#apples-c-objects), `owned;` or `borrowed;` instead |
 | `export type` block | C++/generated value storage, or every reference to a shared handle | `export type Lease { move; deinit; }` |
 | C `callback` block | Escaping callback environment | `deinit release;` names the native destroy-callback parameter; ARC-owned Objective-C blocks omit it |
 | `thread` block | Cross-thread destruction permission | `deinit;` has no name because the ordinary owner already carries its destructor |
@@ -491,7 +491,7 @@ A C type that Apple's headers mark as an object, such as `CFStringRef` or
 type, `CFRelease`, and most functions need no declaration at all. See
 [Native interop](language-reference.md#native-interop) for the types.
 
-Some older headers don't say who releases a result. Calling such a function is
+Some headers don't say who releases an object. Calling such a function is
 an error that names it, even where `Create` or `Copy` in its name suggests the
 answer. Its declaration then says:
 
@@ -500,6 +500,19 @@ declare module "CFNetwork/CFNetwork.h" {
   export function CFNetworkCopySystemProxySettings(): _ | null {
     owned;
   }
+}
+```
+
+An object that comes back through a pointer says it in the output's own block:
+
+```zs
+declare module "CoreFoundation/CoreFoundation.h" {
+  export function CFStreamCreateBoundPair(
+    alloc: null,
+    out readStream: _ | null { owned; },
+    out writeStream: _ | null { owned; },
+    transferBufferSize: _
+  ): _;
 }
 ```
 

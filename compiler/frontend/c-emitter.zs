@@ -67,7 +67,7 @@ import {
   comCallsUseText,
   comHandlerName,
 } from "./com-emitter.zs";
-import { stringStartsWith } from "./semantic-type-shapes.zs";
+import { stringStartsWith, typeIdFunction } from "./semantic-type-shapes.zs";
 import { appendVectorMemory, appendVectorRuntime, programVectorOperations } from "./vector-emitter.zs";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from "./channel-shapes.zs";
@@ -8297,8 +8297,15 @@ function appendExpressionItself(
     if (declaration.expressions[index].children.length != 1) {
       throw "native Objective-C emission received a malformed instanceof expression";
     }
-    output.append("[");
     const receiver = declaration.expressions[index].children[0];
+    const typeId = typeIdFunction(declaration.expressions[index].value);
+    if (typeId.byteLength > 0) {
+      output.append("({ id _z_asked = ");
+      try appendExpression(inout output, declaration, receiver);
+      output.append(`; _z_asked != nil && CFGetTypeID((__bridge CFTypeRef)_z_asked) == ${typeId}(); })`);
+      return;
+    }
+    output.append("[");
     try appendExpression(
       inout output,
       declaration,
@@ -32787,6 +32794,21 @@ function appendForeignNumberResults(inout output: TextBuffer, in foreign: Lowere
   }
 }
 
+// The objects C hands back, in its own types, and then into Z's. ARC can't give
+// C the address of its own.
+function appendForeignObjects(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
+  for (const argument of foreign.arguments) {
+    if (argument.kind == "objectPointer") output.append(`  ${argument.value} object_${argument.source} = NULL;\n`);
+  }
+}
+
+function appendForeignObjectResults(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
+  for (const argument of foreign.arguments) {
+    if (argument.kind != "objectPointer") continue;
+    output.append(`  *parameter_${argument.source} = (${argument.cxxType} id)object_${argument.source};\n`);
+  }
+}
+
 // UTF-16 copies of Z's text, for the length of the call.
 function appendForeignText(inout output: TextBuffer, in foreign: LoweredForeignFunction): void {
   for (const argument of foreign.arguments) {
@@ -32803,7 +32825,8 @@ function appendForeignTextRelease(inout output: TextBuffer, in foreign: LoweredF
 // Whether something is left to do between C's return and Z's.
 function finishesForeignCall(in foreign: LoweredForeignFunction): boolean {
   for (const argument of foreign.arguments) {
-    if (argument.kind == "wideText" || (argument.kind == "integerPointer" && argument.mode != "in")) return true;
+    if (argument.kind == "wideText" || argument.kind == "objectPointer") return true;
+    if (argument.kind == "integerPointer" && argument.mode != "in") return true;
   }
   return false;
 }
@@ -36273,7 +36296,7 @@ function emitLoweredC(
         )
         && foreign.parameterTypes[parameterIndex].kind
           != LoweredTypeKind.cstringType
-      ) output.append(" *");
+      ) output.append(foreign.parameterModes[parameterIndex] == "in" ? " *" : parameterSlotPointer(foreign.parameterTypes[parameterIndex]));
       output.append(" parameter_");
       output.append(`${parameterIndex}`);
       parameterIndex = parameterIndex + 1;
@@ -36282,6 +36305,7 @@ function emitLoweredC(
     output.append(") {\n");
     try appendByteBufferChecks(inout output, foreign);
     appendForeignNumbers(inout output, foreign);
+    appendForeignObjects(inout output, foreign);
     appendForeignText(inout output, foreign);
     const holdsReturn = returned.byteLength > 0 && returned != "void" && finishesForeignCall(foreign);
     if (returned.byteLength == 0) output.append(`  ${errorType} status = `);
@@ -36307,6 +36331,8 @@ function emitLoweredC(
           try appendByteBufferPart(inout output, foreign.arguments[argumentIndex]);
         } else if (foreign.arguments[argumentIndex].kind == "integerPointer") {
           output.append(`&number_${foreign.arguments[argumentIndex].source}`);
+        } else if (foreign.arguments[argumentIndex].kind == "objectPointer") {
+          output.append(`&object_${foreign.arguments[argumentIndex].source}`);
         } else if (foreign.arguments[argumentIndex].kind == "wideText") {
           output.append(`text_${foreign.arguments[argumentIndex].source}`);
         } else {
@@ -36328,6 +36354,7 @@ function emitLoweredC(
     }
     output.append(");\n");
     appendForeignNumberResults(inout output, foreign);
+    appendForeignObjectResults(inout output, foreign);
     appendForeignTextRelease(inout output, foreign);
     if (returned.byteLength > 0) {
       output.append(holdsReturn ? "  return returned;\n}\n\n" : "}\n\n");
