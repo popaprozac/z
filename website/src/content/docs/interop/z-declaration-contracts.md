@@ -262,55 +262,69 @@ function-pointer-shaped sentinel does not become a general Z value.
 
 ## Contract callbacks as one relationship
 
-Callbacks often split one logical operation across a function pointer, context
-pointer, release callback, owner, and native thread rule. A `.zd` block keeps
-those facts together:
+A C library that keeps a callback usually takes three things: the function, a
+context pointer to pass back to it, and a function that releases the context.
+
+```c
+typedef void (*watch_fn)(void *context, const char *path, int32_t kind);
+typedef void (*release_fn)(void *context);
+
+Watcher *watcher_start(watch_fn on_change, void *context, release_fn release);
+```
+
+A `callback` block says how they belong together:
 
 ```z
-export function curl_easy_setopt(
-  in curl: _,
-  option: CURLOPT_WRITEFUNCTION,
-  move write: _
-): connection throws _ {
-  success CURLE_OK;
+declare module "./watch.h" {
+  export function watcher_start(move on_change: _, context: _, release: _): _ | null {
+    deinit watcher_stop;
 
-  callback write {
-    type curl_write_callback;
-    context option CURLOPT_WRITEDATA;
-    owner curl;
-    project bytes: Slice<u8> {
-      data buffer;
-      length size * nitems;
+    callback on_change {
+      context context;
+      deinit release;
+      thread caller;
+      invoked repeatedly;
     }
-    failure CURL_WRITEFUNC_ERROR;
-    thread caller;
-    invoked repeatedly;
   }
+
+  export function watcher_stop(move w: _): _;
+  export function watcher_poll(in w: _): _;
 }
 ```
 
-The Z callback receives one borrowed `Slice<u8>` instead of unrelated pointer,
-size, and count arguments. The returned `native.Connection` owns registration:
-its lifetime keeps the closure and `curl` owner valid, and cleanup unregisters
-before releasing them.
+The caller passes one closure. Z fills in the context and the release function:
+
+```z
+import watch from "./watch.h";
+
+function main(): i32 {
+  let changes = 0;
+  const watcher = watch.watcher_start(move (path, kind) => {
+    changes = changes + 1;
+    console.log(`${String.from(path)} changed (${changes})`);
+  });
+  if (watcher == null) return 1;
+  watch.watcher_poll(watcher);
+  watch.watcher_poll(watcher);
+  return 0;
+}
+```
+
+`move` on the parameter says that C keeps the callback after the call returns. Z
+frees the closure, and everything it captured, when C calls `release`. A callback
+that C only uses during the call takes neither `move` nor a release function.
 
 Callback facts include:
 
 | Fact | Purpose |
 | --- | --- |
-| `context context;` | Pair a callback with its explicit native context argument |
-| `context option CONSTANT;` | Pair separately installed callback/context options |
-| `owner handle;` | Keep the native owner alive while registration is live |
-| `invoked once;` | Permit exactly-once completion/task synthesis |
-| `invoked repeatedly;` | Permit zero or more calls under the stated lifetime |
-| `thread caller;` | Callback runs synchronously or later on the registering caller's thread |
-| `thread any;` | Callback may enter from any registered native thread |
-| `failure VALUE;` | Narrow a thrown Z callback error into the native return status |
-
-`failure` preserves the fact of failure but not an arbitrary Z error payload;
-the native callback ABI has only its status return. Cleanup-bearing callback
-errors can therefore create needless hot-path allocation and are best avoided
-unless a later owner-tied error-preservation contract is available.
+| `context context;` | Name the parameter that carries the closure to C and back |
+| `deinit release;` | Name the parameter that takes the function C calls when it is done |
+| `invoked once;` | C calls it exactly once |
+| `invoked repeatedly;` | C calls it any number of times, or never |
+| `thread caller;` | C calls and releases it on the thread that passed it |
+| `thread any;` | C may call it on any thread, so its captures must be safe to share |
+| `type (in item: Item, data: _) => _;` | Say which handle a `void *` argument is |
 
 ## Borrowed native fields and invalidation
 

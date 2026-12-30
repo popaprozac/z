@@ -209,8 +209,9 @@ spelling does not silently pass through.
 These forms still need Stage 0:
 
 - a typed argument of a C variadic function (`option: CURLOPT_URL`,
-  `in url: cstring`, `value: clong`), with the callback connections that such a
-  call returns;
+  `in url: cstring`, `value: clong`), and what goes with it for a callback:
+  `connection throws _`, `context option`, and `owner`;
+- `failure` and `project` in a callback's body;
 - a `discriminant` whose tag is an integer in the header while its `when` lines
   name enum constants, as SDL's `SDL_Event` has;
 - `async completion`, which turns a completion handler into a `Task`.

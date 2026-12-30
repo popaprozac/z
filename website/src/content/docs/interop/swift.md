@@ -8,6 +8,12 @@ sidebar:
 Swift interop currently uses interfaces Swift itself knows how to generate. Z
 does not pretend to have a complete native Swift ABI implementation.
 
+:::note
+The native `z` refuses a project with a `swift` target for now. From the
+repository, `bun run z run path/to/project` uses the first compiler, which
+supports everything on this page.
+:::
+
 ## Objective-C compatibility headers
 
 Swift classes visible to Objective-C can be imported directly from the

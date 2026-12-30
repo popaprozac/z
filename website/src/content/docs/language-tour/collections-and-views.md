@@ -201,6 +201,59 @@ values.push(40); // valid after remaining's last use
 The compiler rejects reallocation, movement, or destruction of `values` while
 `remaining` is live.
 
+## Work on several numbers at once
+
+A `Vector` from `std/simd` holds several numbers that one processor instruction
+works on together. It suits a loop that does the same thing to every element of
+a large array:
+
+```z
+import { Vector } from "std/simd";
+
+function dot(left: Slice<f32>, right: Slice<f32>): f32 {
+  let total = Vector<f32, 4>.zero;
+  let i: usize = 0;
+  while (i + 4 <= left.length) {
+    total = total + Vector<f32, 4>.load(left, i) * Vector<f32, 4>.load(right, i);
+    i = i + 4;
+  }
+  let sum = total.sum();
+  while (i < left.length) {
+    sum = sum + left[i] * right[i];
+    i = i + 1;
+  }
+  return sum;
+}
+```
+
+The first loop takes four numbers at a time, and the second takes what is left.
+`load` checks once that all four are inside the slice.
+
+There are four types, 16 bytes each: `Vector<f32, 4>`, `Vector<f64, 2>`,
+`Vector<i32, 4>`, and `Vector<u8, 16>`. The same program uses NEON on arm64 and
+SSE2 on x64.
+
+A comparison gives a mask, and `select` picks from two vectors with it:
+
+```z
+function clamp(inout samples: Slice<f32>, most: f32): void {
+  const limit = Vector<f32, 4>.fill(most);
+  let i: usize = 0;
+  while (i + 4 <= samples.length) {
+    const block = Vector<f32, 4>.load(samples, i);
+    const tooLoud = block > limit;
+    tooLoud.select(limit, block).store(inout samples, i);
+    i = i + 4;
+  }
+}
+```
+
+`mask.any()` and `mask.all()` answer for the whole vector. Integer arithmetic is
+checked as everywhere else; `wrappingAdd`, `wrappingSubtract`, and
+`wrappingMultiply` are the forms without the check.
+
+You can't read one number of a vector, combine two masks, or print a vector yet.
+
 ## Maps make lookup ownership visible
 
 ```z

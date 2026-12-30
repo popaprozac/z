@@ -35,7 +35,7 @@ the programs below need it.
 | Area | What the native compiler refuses |
 | --- | --- |
 | Swift | A project with a `swift` target |
-| `.zd` | Typed arguments of a C variadic function, such as `curl_easy_setopt`, a union whose integer tag is compared with enum constants, as in SDL's events, and `async completion` |
+| `.zd` | Typed arguments of a C variadic function, such as `curl_easy_setopt`; a union whose integer tag is compared with enum constants, as in SDL's events; `failure` and `project` for a callback; `async completion` |
 | C++ | A C++ value captured by `thread.spawn` or in a task's result or error; a C++ value inside a template |
 | `unsafe` | A C function whose pointers no `.zd` describes |
 | Async | `task` on a stored async callable that returns a value; a destructuring pattern in a `for await` whose body waits; a view kept in a variable of a function that waits |

@@ -18,10 +18,10 @@ and lets Clang turn that into a program.
 | Memory | Ownership checked at compile time, `in`/`inout`/`out`/`move`, views, deterministic `deinit`, shared classes, and `Weak<T>` |
 | Errors | Typed `throws`, `try`, `attempt`, and `Result<T, E>` |
 | Async and threads | Tasks, scopes, cancellation, timers, channels, `Mutex`, `Once`, threads, and `@thread(main)` isolation |
-| Standard library | Text, collections, JSON, files, processes, environment variables, byte streams, hashing, time, and tests |
+| Standard library | Text, collections, JSON, files, processes, environment variables, byte streams, hashing, vectors, time, and tests |
 | C | Functions, structs, enums, macros, callbacks, and byte buffers straight from a header; ownership and errors from a `.zd` |
 | Objective-C | Objects, blocks, protocols, native subclasses, and `NSError` methods as throwing functions |
-| Windows | COM objects and event handlers from their C headers, `HSTRING`, `BSTR`, and UTF-16 text and paths |
+| Windows | COM objects, asked for by interface, and event handlers from their C headers, `HSTRING`, `BSTR`, and UTF-16 text and paths |
 | C++ and Swift | Selected C++ values, methods, and move-only resources; Swift through the headers it generates |
 | Tools | `check`, `run`, `build`, `test`, `emit`, and `metadata`, and a language server for VS Code and Cursor |
 
@@ -43,6 +43,9 @@ yet.
 - **Swift projects.** The native `z` refuses a project with a `swift` target. Use
   the first compiler for those: `bun run z run path/to/project`, from the
   repository.
+- **Some `.zd` lines.** The native `z` refuses typed arguments of a C variadic
+  function, such as `curl_easy_setopt`, and `async completion`, which turns a
+  completion handler into a task.
 - **Some combinations of features.** Each works on its own, but a few don't work
   together yet, mostly in async functions. The compiler reports those with
   `Z0700` or `Z1000`.

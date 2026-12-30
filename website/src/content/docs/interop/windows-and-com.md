@@ -59,6 +59,43 @@ if (web instanceof WebView2.ICoreWebView2_3) {
 An interface that extends another passes wherever the other is expected, without
 a check.
 
+## Create an object
+
+Many Windows calls let you choose the interface of the object they give. In C
+that takes an interface id and a `void **`. In Z you name the interface, and both
+are gone:
+
+```z
+import shell from "shobjidl.h";
+
+const inThisProcess: u32 = 1; // CLSCTX_INPROC_SERVER
+
+function saveShortcut(in target: String): void throws shell.HRESULT {
+  const link = try shell.CoCreateInstance<shell.IShellLinkW>(shell.CLSID_ShellLink, null, inThisProcess);
+  try link.SetPath(target);
+}
+```
+
+Where the result goes to a place with a type, that type is enough. With an
+`IObjectArray` named `links`:
+
+```z
+const first: shell.IShellLinkW = try links.GetAt(0);
+```
+
+- The object is asked for the interface. If it doesn't have it, the call throws,
+  usually `E_NOINTERFACE`.
+- Ids such as `CLSID_ShellLink` are constants that you can pass on. Their values
+  are in Windows' `uuid` library, so add it to `link.libraries` in `z.json`.
+- The `null` says that no outer object is involved. It needs a line in a `.zd`
+  file, `shobjidl.h.zd` here:
+
+```z
+declare module "shobjidl.h" {
+  export function CoCreateInstance(rclsid: _, pUnkOuter: null, dwClsContext: _): _;
+}
+```
+
 ## Listen to events
 
 Where a method takes an event handler, pass a closure. Z builds the COM object
