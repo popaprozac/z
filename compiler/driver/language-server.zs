@@ -780,7 +780,8 @@ function signatureMarkdown(
   output.append("function ");
   output.append(displayName);
   output.append("(");
-  output.append(parameterList(graph, moduleIndex, signature.parameterModes, Array<String>(), signature.parameterTypes));
+  output.append(parameterList(graph, moduleIndex, signature.parameterModes, signature.parameterNames, signature.parameterTypes,
+    signature.defaultedParameters));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, signature.returnType));
   if (signature.errorType.byteLength > 0) {
@@ -813,7 +814,7 @@ function resolutionMarkdown(
   output.append("function ");
   output.append(displayName);
   output.append("(");
-  output.append(parameterList(graph, moduleIndex, modes, names, types));
+  output.append(parameterList(graph, moduleIndex, modes, names, types, 0));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, resolution.returnType));
   if (resolution.errorType.byteLength > 0) {
@@ -1388,7 +1389,7 @@ function contractSignature(in project: NativeProject, in contractModulePath: Str
         names.push(copy parameter.name);
         types.push(copy parameter.typeName);
       }
-      let signature = `function ${declared.name}(${parameterList(graph, graph.entry, modes, names, types)}): ${sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType)}`;
+      let signature = `function ${declared.name}(${parameterList(graph, graph.entry, modes, names, types, 0)}): ${sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType)}`;
       match (in declared.errorType) {
         some(error) => signature = `${signature} throws ${sourceTypeDisplayName(graph.modules, graph.entry, error)}`;
         none => {}

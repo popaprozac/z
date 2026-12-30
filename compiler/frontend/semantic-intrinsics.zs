@@ -380,9 +380,22 @@ function vectorMethodSignature(in vector: String, in methodName: String): Option
 // What each search method of a String gives, or "" for any other name.
 function stringSearchResult(in methodName: String): String {
   if (methodName == "contains") return "boolean";
-  if (methodName == "byteIndexOf" || methodName == "lastByteIndexOf") return "Option<usize>";
+  if (methodName == "byteIndexOf" || methodName == "lastByteIndexOf" || methodName == "utf16IndexOf") return "Option<usize>";
   if (methodName == "split") return "Array<String>";
   return "";
+}
+
+// `text.byteToUtf16(byte, start)` and `text.utf16ToByte(units, start)`. A call
+// that leaves `start` off counts from the beginning of the text.
+function textOffsetSignature(in methodName: String): ModuleFunctionSignature {
+  const toUtf16 = methodName == "byteToUtf16";
+  let signature = plainSignature(
+    Array<String>(), Array<String>("value", "value"), Array<String>("usize", "usize")
+  );
+  signature.parameterNames = Array<String>(toUtf16 ? "byte" : "units", "start");
+  signature.defaultedParameters = 1;
+  signature.returnType = toUtf16 ? "usize" : "Option<usize>";
+  return move signature;
 }
 
 export function collectionMethodSignature(
@@ -479,6 +492,8 @@ export function collectionMethodSignature(
       parameterModes.push("value");
       parameterTypes.push("usize");
       returnType = methodName == "copyBytes" ? "String" : "view String";
+    } else if (ownerType == "String" && (methodName == "byteToUtf16" || methodName == "utf16ToByte")) {
+      return Option.some(textOffsetSignature(methodName));
     } else if (ownerType == "String" && (methodName == "startsWith" || methodName == "endsWith")) {
       parameterModes.push("in");
       parameterTypes.push("String");

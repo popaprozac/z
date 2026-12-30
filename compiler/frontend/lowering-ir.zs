@@ -23907,10 +23907,13 @@ function lowerExpressionNode(
         }
       }
       // `text.startsWith(prefix)`, `text.split(separator)` and the others that
-      // look for one text's bytes in another. Only on a String: a struct may
-      // have a method of the same name.
+      // look for one text's bytes in another, and the conversions between byte
+      // and UTF-16 offsets. Only on a String: a struct may have a method of the
+      // same name.
       const textSearch = stringSearchHelper(tree.nodes[calleeInput].value);
-      if (tree.nodes[index].children.length == 2 && textSearch.byteLength > 0) {
+      const textOffset = textSearch == "byte_to_utf16" || textSearch == "utf16_to_byte";
+      const textArguments = tree.nodes[index].children.length - 1;
+      if (textSearch.byteLength > 0 && (textArguments == 1 || (textOffset && textArguments == 2))) {
         const affixInput = tree.nodes[index].children[1];
         const textTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
           some(name) => name;
@@ -23932,6 +23935,23 @@ function lowerExpressionNode(
           const textView = stringStartsWith(textTypeName, "view ");
           const affixView = stringStartsWith(affixTypeName, "view ");
           let text = try lowerExpression(program, importedTypes, evidence, tree, receiverInput, inout output);
+          if (textOffset) {
+            if (!textView) text = lendTestText(tree, receiverInput, "String", text, inout output);
+            const offset = try lowerExpressionExpected(program, importedTypes, evidence, tree, affixInput, "usize",
+              inout output);
+            // A call without `start` counts from the beginning of the text.
+            const start = textArguments == 2
+              ? try lowerExpressionExpected(program, importedTypes, evidence, tree, tree.nodes[index].children[2],
+                "usize", inout output)
+              : pushExpression(inout output, LoweredExpressionKind.integerValue, "0", Array<usize>(), Array<String>());
+            return pushExpression(
+              inout output,
+              LoweredExpressionKind.stringSearch,
+              textSearch,
+              Array<usize>(text, offset, start),
+              Array<String>(textView ? "view" : "value", "value", "value")
+            );
+          }
           let affix = try lowerExpressionExpected(program, importedTypes, evidence, tree, affixInput, "String",
             inout output);
           // A String a call or a template made is held for the statement.
@@ -31271,8 +31291,8 @@ function isTextInput(in evidence: ModuleSemanticEvidence, in tree: ExpressionTre
   };
 }
 
-// The runtime helper behind each method that looks for one text in another,
-// or "" for any other name.
+// The runtime helper behind each method that looks for one text in another or
+// converts an offset in it, or "" for any other name.
 function stringSearchHelper(in methodName: String): String {
   if (methodName == "startsWith") return "starts_with";
   if (methodName == "endsWith") return "ends_with";
@@ -31280,6 +31300,9 @@ function stringSearchHelper(in methodName: String): String {
   if (methodName == "byteIndexOf") return "byte_index_of";
   if (methodName == "lastByteIndexOf") return "last_byte_index_of";
   if (methodName == "split") return "split";
+  if (methodName == "utf16IndexOf") return "utf16_index_of";
+  if (methodName == "byteToUtf16") return "byte_to_utf16";
+  if (methodName == "utf16ToByte") return "utf16_to_byte";
   return "";
 }
 

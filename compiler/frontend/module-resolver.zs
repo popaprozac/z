@@ -10113,19 +10113,21 @@ function inferSignatureCallType(
   // A COM method lends its arguments to C as a header's function does.
   const passesToC = callKind == "foreign" || followsComRules(signature.comCall);
   // A call by a declaration's own name may leave off trailing parameters that
-  // declare defaults; a call through a function value passes every one.
+  // declare defaults, and so may one of a method that Z provides; a call
+  // through a function value passes every one, as its type has no defaults.
+  const mayOmitDefaults = callKind == "function" || callKind == "method" || callKind == "staticMethod"
+    || callKind == "value";
   const omitsDefaults = !signature.variadic
     && argumentCount < signature.parameterTypes.length
     && signature.parameterTypes.length - argumentCount <= signature.defaultedParameters
-    && (callKind == "function" || callKind == "method" || callKind == "staticMethod");
+    && mayOmitDefaults;
   if (
     signature.variadic
       ? argumentCount < signature.parameterTypes.length
       : signature.parameterTypes.length != argumentCount && !omitsDefaults
   ) {
     let expectation = signature.variadic ? "at least " : "";
-    if (signature.defaultedParameters > 0 && !signature.variadic
-      && (callKind == "function" || callKind == "method" || callKind == "staticMethod")) {
+    if (signature.defaultedParameters > 0 && !signature.variadic && mayOmitDefaults) {
       expectation = `${signature.parameterTypes.length - signature.defaultedParameters} to `;
     }
     if (callKind == "foreign") throw resolutionError(
@@ -11205,7 +11207,8 @@ function inferSignatureCallType(
   // A call to a member of an overload set names the member by its emitted
   // name, which lowering and generic instances follow.
   const targetName = signature.overloadMember.byteLength > 0 ? copy signature.overloadMember : copy functionName;
-  if (omitsDefaults) {
+  // Lowering gives the default of a method that Z provides itself.
+  if (omitsDefaults && callKind != "value") {
     try recordDefaultArguments(module, modules, tree, callIndex, targetModuleIndex, targetSymbolIndex,
       callKind, functionName, targetName, signature, argumentCount, substitutions, inout evidence);
   }
