@@ -15185,12 +15185,22 @@ function main(): i32 { match (attempt use()) { success => return 0; failure(stat
       /argument "note" of a handler cannot be null in Z; write note: _/],
     ["export function IStartedHandler.Invoke(errorCode: _, in node: _): _;",
       /argument "node" is missing when the status is a failure; write in node: _ \| null/],
+    // A struct that C reads through a pointer is lent, and never missing.
+    ["export function INode2.Clip(area: _): _;",
+      /argument "area" \(LPCNODEAREA\) may be one NodeArea or an array of them; a \.zd line with in area: _ says it is one/],
+    ["export function INode2.SetArea(in area: _ | null): _;", /parameter "area" cannot be sometimes null/],
   ] as Array<[string, RegExp]>) {
     writeFileSync(resolve(project, "page.h.zd"), `declare module "page.h" {\n  ${line}\n}\n`);
     const check = spawnSync(driver, ["check", source], { encoding: "utf8" });
     assert.equal(check.status, 1, `${line}\n${check.stdout}`);
     assert.match(check.stderr, expected, line);
   }
+  // Without a line it may be an array, so the method is left out.
+  rmSync(resolve(project, "page.h.zd"));
+  writeFileSync(source, main("in node: com.INode2", "node.SetArea(com.NodeArea({ left: 0.0, right: 1.0 }));"));
+  const unsaid = spawnSync(driver, ["check", source], { encoding: "utf8" });
+  assert.equal(unsaid.status, 1, unsaid.stdout);
+  assert.match(unsaid.stderr, /has no method SetArea: Z leaves it out, as its argument "area" \(const NodeArea \*\) may be one NodeArea or an array of them/);
   // What a call fills in: Z drops a text and an object itself, and a handle only
   // when a line says how.
   copyFileSync(resolve(projectRoot, "tests/fixtures/native-windows-strings.h"), resolve(project, "strings.h"));
