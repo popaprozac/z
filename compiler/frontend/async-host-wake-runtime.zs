@@ -24,9 +24,11 @@ export function asyncHostWakeRuntime(timers: boolean, hops: boolean, runLoop: bo
   output.append(`
 #if ${hostWakePlatforms()}
 #if defined(__linux__)
+#include <errno.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 struct Z_AsyncHostWake {

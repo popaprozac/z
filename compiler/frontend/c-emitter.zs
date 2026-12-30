@@ -21443,7 +21443,9 @@ static void z_stage1_async_wake_remote(Z_AsyncExecutor *executor, Z_AsyncTask *t
       // Until the timer is due, or a callback the loop ran queued work.
       output.append("#if defined(__APPLE__)\n  if (z_stage1_main_run_loop_waits_here()) {\n    uint64_t now = z_stage1_async_now_ms();\n    while (executor->head == NULL && executor->timers != NULL && executor->timers->wake_at_ms > now) {\n      z_stage1_main_run_loop_enter();\n      z_stage1_main_run_loop_wait((double)(executor->timers->wake_at_ms - now) / 1000.0);\n      now = z_stage1_async_now_ms();\n    }\n    z_stage1_async_release_timers(executor);\n    return;\n  }\n#endif\n");
     }
-    output.append("  const uint64_t now = z_stage1_async_now_ms();\n  if (executor->timers->wake_at_ms > now) z_stage1_async_os_sleep_ms(executor->timers->wake_at_ms - now);\n  z_stage1_async_release_timers(executor);\n}\n\n");
+    // Again after a sleep: Windows' clock moves in steps of about 15 ms, so it
+    // can still be short of the timer.
+    output.append("  uint64_t now = z_stage1_async_now_ms();\n  while (executor->timers->wake_at_ms > now) {\n    z_stage1_async_os_sleep_ms(executor->timers->wake_at_ms - now);\n    now = z_stage1_async_now_ms();\n  }\n  z_stage1_async_release_timers(executor);\n}\n\n");
   }
   output.append("static __attribute__((unused)) void z_stage1_async_remove_queued(Z_AsyncTask *task) {\n");
   output.append("  if (task == NULL || !task->queued) return;\n");
@@ -31235,6 +31237,7 @@ function appendTypeDefinitions(
     usesAsyncFunctionType
     || usesTaskScope
     || usesAsyncThreadAwait
+    || usesExecutorHop
   ) {
     output.append("typedef struct Z_AsyncTask Z_AsyncTask;\n");
     output.append("typedef struct Z_AsyncExecutor Z_AsyncExecutor;\n");
@@ -35346,6 +35349,7 @@ function emitLoweredC(
     || usesProcessExecutablePath
     || usesSleep
     || usesMainDelay
+    || programUsesAsyncExternalCompletion(program)
     || programUsesDerivedJson(program)
   ) {
     // Defining _POSIX_C_SOURCE turns off glibc's default set, which declares realpath.
@@ -35434,7 +35438,7 @@ function emitLoweredC(
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
   if (usesSleep || usesMainDelay) {
-    output.append("#include <time.h>\n");
+    output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n#include <time.h>\n");
   }
   if (programWaitsInMainRunLoop(program)) {
     // The object file asks the linker for CoreFoundation, so a hand-linked

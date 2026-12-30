@@ -4647,6 +4647,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(hostLoopRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "worker hopped to main", "nested drain returned", "worker got 7", "delay fired", "host loop returned", "",
   ].join("\n"));
+  // Each part of the async runtime brings its own types and system headers.
+  for (const alone of ["native-main-drain-alone", "native-thread-await-alone", "native-delay-alone"]) {
+    const fixture = resolve(projectRoot, "tests/fixtures", alone);
+    const run = spawnSync(driver, ["run", `${fixture}.zs`], {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${fixture}.txt`, "utf8"));
+  }
   if (process.platform === "darwin") {
     // Under AppKit's run loop, including a scope dropped by its own job while
     // a run-loop wake drives the scope's executor.
