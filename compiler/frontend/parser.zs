@@ -176,6 +176,9 @@ export enum ExpressionKind {
   executorCaptureExpression,
   // `async scope [name] { ... select value; }` as a value.
   asyncScopeExpression,
+  // The condition of `if available (AppKit.NSGlassEffectView)`: whether the
+  // system the program runs on has what `value` names.
+  availableExpression,
   // Added after checking, never parsed: an argument a call left off, as a
   // call of the hidden function (value) that evaluates its default.
   defaultArgumentExpression,
@@ -2670,6 +2673,32 @@ function parseExpressionTree(
   return ExpressionTree({ nodes, root });
 }
 
+// The names between the parentheses of `if available (...)`, as one node.
+function availableTree(
+  in tokens: Array<Token>, start: usize, end: usize, in asked: Token
+): ExpressionTree throws ParserError {
+  let path = TextBuffer();
+  let current = start;
+  while (true) {
+    if (current >= end || tokens[current].kind != TokenKind.identifier) {
+      throw fail(tokens[current], "`if available` names one type, member or function of an Apple header, such as `AppKit.NSGlassEffectView`");
+    }
+    path.append(tokens[current].text);
+    current = current + 1;
+    if (current == end) break;
+    if (tokens[current].kind != TokenKind.dot) {
+      throw fail(tokens[current], "`if available` names one type, member or function of an Apple header, such as `AppKit.NSGlassEffectView`");
+    }
+    path.append(".");
+    current = current + 1;
+  }
+  let nodes = Array<ExpressionNode>();
+  const root = pushExpressionNode(
+    inout nodes, ExpressionKind.availableExpression, path.finish(), Array<usize>(), Array<String>(), asked
+  );
+  return ExpressionTree({ nodes, root });
+}
+
 function projectExpressionRange(
   in tokens: Array<Token>,
   startIndex: usize,
@@ -3358,11 +3387,19 @@ function parseProjectedStatement(
     const start = snapshot(tokens[current]);
     current = current + 1;
     const compileTime = takeIf(tokens, inout current, TokenKind.comptimeKeyword);
+    // Only `(` may follow `if`, so `available` stays an ordinary name elsewhere.
+    const asked = current;
+    const asks = !compileTime && tokens[asked].kind == TokenKind.identifier && tokens[asked].text == "available";
+    if (asks) current = current + 1;
     const opening = compileTime ? "`(` after `if comptime`" : "`(` after `if`";
     try expectKind(tokens, inout current, TokenKind.leftParen, opening);
     const conditionStart = current;
     const conditionEnd = try parenthesizedExpressionEnd(tokens, current, "an if condition");
-    const condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
+    let condition = try projectExpressionRange(tokens, conditionStart, conditionEnd, inout nodes);
+    if (asks) {
+      const tree = try availableTree(tokens, conditionStart, conditionEnd, tokens[asked]);
+      condition.tree = Option.some(tree);
+    }
     current = conditionEnd + 1;
     let children = Array<usize>();
     const thenBranch = try parseProjectedBranch(tokens, inout current, inout nodes);
@@ -4878,6 +4915,7 @@ export function expressionKindName(kind: ExpressionKind): String {
     executorOnExpression => "executorOn";
     executorCaptureExpression => "executorCapture";
     asyncScopeExpression => "asyncScope";
+    availableExpression => "available";
     defaultArgumentExpression => "defaultArgument";
   };
 }

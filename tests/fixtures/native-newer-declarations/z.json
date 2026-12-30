@@ -1,0 +1,2 @@
+{ "target": { "name": "newer", "entry": "main.zs", "platform": "macos", "minimumVersion": "13.0",
+  "link": { "frameworks": ["Foundation"] } } }
