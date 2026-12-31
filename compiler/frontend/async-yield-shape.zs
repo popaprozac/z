@@ -608,33 +608,38 @@ function syntaxTreeSuspends(in arena: StatementArena, in value: Option<Expressio
   return false;
 }
 
-// A main-affine async function whose suspensions are all top-level
-// `await delay(<integer literal>)` statements (and scope or task joins) with
-// only plain statements ahead of them keeps its linear delay-segment tier,
-// which both main callers and the worker-to-main bridge run. Any other
-// suspending shape takes the general frame when it fits; the bridge's
-// loop/if/match segments remain only for bodies the general frame does not
-// take yet. The caller decides the function is main-affine: by its own
-// `@thread(main)`, or as a method, by its type's.
+// Whether the linear delay-segment tier runs a main-affine function: every
+// wait is a top-level scope or task join, or a top-level
+// `await delay(<integer literal>)` with only plain statements ahead of it. Both
+// main callers and the worker-to-main bridge run that tier.
+export function waitsInStraightLine(in program: Program, in declaration: FunctionDeclaration): boolean {
+  return straightLineWaits(program, declaration, true);
+}
+
+function straightLineWaits(
+  in program: Program, in declaration: FunctionDeclaration, joinsPastControlFlow: boolean
+): boolean {
+  let structured = false;
+  for (const root of declaration.body.roots) {
+    if (statementTreeSuspends(declaration.body, root)) {
+      const joins = isFrameJoinAwait(declaration.body, root);
+      if (!joins && !isLiteralFrameDelay(program, declaration.body, root)) return false;
+      if (structured && !(joins && joinsPastControlFlow)) return false;
+    }
+    const kind = declaration.body.nodes[root].kind;
+    if (kind != StatementKind.expressionStatement && kind != StatementKind.variableStatement
+      && kind != StatementKind.assignmentStatement) structured = true;
+  }
+  return true;
+}
+
+// Whether a main-affine async function runs as a general frame: every one
+// that suspends, when it fits, except one whose delays and joins all come
+// ahead of any control flow. The caller decides the function is main-affine:
+// by its own `@thread(main)`, or as a method, by its type's.
 export function mainAffineUsesGeneralFrame(in program: Program, in declaration: FunctionDeclaration): boolean {
   if (!declaration.asynchronous) return false;
-  if (functionContainsFrameDelay(program, declaration)) {
-    let linear = true;
-    let structured = false;
-    for (const root of declaration.body.roots) {
-      const kind = declaration.body.nodes[root].kind;
-      const control = kind == StatementKind.whileStatement || kind == StatementKind.ifStatement
-        || kind == StatementKind.matchStatement;
-      // The delay tier resumes neither into control flow nor past it.
-      if ((control || structured) && statementTreeSuspends(declaration.body, root)) linear = false;
-      // Nor does it await anything but a literal delay or a join.
-      if (!control && statementTreeSuspends(declaration.body, root)
-        && !isLiteralFrameDelay(program, declaration.body, root) && !isFrameJoinAwait(declaration.body, root)) linear = false;
-      if (kind != StatementKind.expressionStatement && kind != StatementKind.variableStatement
-        && kind != StatementKind.assignmentStatement) structured = true;
-    }
-    if (linear) return false;
-  }
+  if (functionContainsFrameDelay(program, declaration) && straightLineWaits(program, declaration, false)) return false;
   return functionUsesGeneralFrame(program, declaration);
 }
 

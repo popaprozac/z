@@ -27,7 +27,7 @@ import {
   statementFirstTierTailAwaitCount, statementIsFirstTierAwaitLocal,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
-import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4081,79 +4081,6 @@ function mainAffineFirstTierShape(
     || functionUsesFirstTierDoubleAwait(declaration);
 }
 
-// Whether a function suspends somewhere the main delay tier does not: it
-// suspends only at `await delay(...)` and at a root `await x.close()` or
-// `await x.cancel()`.
-function suspendsOutsideMainDelays(in program: Program, in declaration: FunctionDeclaration): boolean {
-  let delayNames = Array<String>();
-  for (const imported of program.imports) {
-    if (imported.header != "std/time") continue;
-    for (const binding of imported.bindings) {
-      if (binding.importedName == "delay") delayNames.push(copy binding.localName);
-    }
-  }
-  const closureOwned = closureOwnedStatements(declaration.body);
-  let index: usize = 0;
-  while (index < declaration.body.nodes.length) {
-    const statement = view declaration.body.nodes[index];
-    index = index + 1;
-    if (closureOwned[index - 1]) continue;
-    const kind = statement.kind;
-    if (kind == StatementKind.yieldStatement || kind == StatementKind.forAwaitStatement
-      || kind == StatementKind.forTryAwaitStatement || kind == StatementKind.asyncScopeStatement) return true;
-    let root = false;
-    for (const candidate of declaration.body.roots) { if (candidate == index - 1) root = true; }
-    const joins = root && kind == StatementKind.expressionStatement;
-    if (syntaxSuspendsOutsideMainDelays(statement.expression, delayNames, joins)
-      || syntaxSuspendsOutsideMainDelays(statement.secondExpression, delayNames, false)) return true;
-  }
-  return false;
-}
-
-function syntaxSuspendsOutsideMainDelays(
-  in syntax: Option<ExpressionSyntax>,
-  in delayNames: Array<String>,
-  joins: boolean
-): boolean {
-  return match (in syntax) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => expressionSuspendsOutsideMainDelays(tree, tree.root, delayNames, joins);
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function expressionSuspendsOutsideMainDelays(
-  in tree: ExpressionTree,
-  index: usize,
-  in delayNames: Array<String>,
-  joins: boolean
-): boolean {
-  const node = view tree.nodes[index];
-  // A nested closure suspends in a frame of its own.
-  if (node.kind == ExpressionKind.closureExpression) return false;
-  if (node.kind == ExpressionKind.spawnExpression) return true;
-  if (node.kind == ExpressionKind.awaitExpression) {
-    if (node.children.length != 1) return true;
-    const call = node.children[0];
-    if (tree.nodes[call].kind != ExpressionKind.callExpression || tree.nodes[call].children.length == 0) return true;
-    const callee = tree.nodes[call].children[0];
-    if (tree.nodes[callee].kind == ExpressionKind.identifierExpression && tree.nodes[call].children.length == 2) {
-      for (const name of delayNames) {
-        if (name == tree.nodes[callee].value) return false;
-      }
-    }
-    if (joins && tree.nodes[call].children.length == 1 && tree.nodes[callee].kind == ExpressionKind.memberExpression
-      && (tree.nodes[callee].value == "close" || tree.nodes[callee].value == "cancel")) return false;
-    return true;
-  }
-  for (const child of node.children) {
-    if (expressionSuspendsOutsideMainDelays(tree, child, delayNames, false)) return true;
-  }
-  return false;
-}
-
 function generatorMethodBoundary(in path: String, in declaration: FunctionDeclaration): ModuleResolveError {
   return loweringBoundary(path, "Z0700",
     `generator method "${declaration.name}" is not executable in the native compiler yet; write a generator function that takes the value as a parameter`,
@@ -4438,9 +4365,9 @@ function validateNativeFunction(
       5
     );
   }
-  // A main-affine function no frame or first tier takes runs on the main
-  // delay tier (mirrors lowering's routing, generously). Generic code lowers
-  // only when used, so it is left to lowering.
+  // A main-affine function no frame or first tier takes runs on the linear
+  // delay tier, or not at all. Generic code lowers only when used, so it is
+  // left to lowering.
   if (
     declaration.asynchronous
     && declaration.name != "main"
@@ -4451,7 +4378,7 @@ function validateNativeFunction(
     && functionContainsSuspension(declaration)
     && !mainAffineUsesGeneralFrame(modules[parsedModule].program, declaration)
     && !mainAffineFirstTierShape(moduleIndex, modules, graph, declaration, owner)
-    && suspendsOutsideMainDelays(modules[parsedModule].program, declaration)
+    && !waitsInStraightLine(modules[parsedModule].program, declaration)
   ) {
     const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
     const reason = repeated.byteLength > 0
