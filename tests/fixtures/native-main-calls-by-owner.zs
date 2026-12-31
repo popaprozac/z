@@ -168,8 +168,8 @@ readonly class Service {
   }
 }
 
-// A delay ahead of any branch and a join after one need no frame, so both
-// branches may declare a name.
+// A delay ahead of any branch, a join after one, and a name that both
+// branches declare.
 @thread(main)
 async function joinedPast(ready: boolean): i32 {
   await delay(1);

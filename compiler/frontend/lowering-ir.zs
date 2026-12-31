@@ -152,6 +152,7 @@ import { validateSpecializedExpressions } from "./semantic-specialization-expres
 import { checkGenericAggregateInstance, checkGenericInstance, checkNativeObjCSubclassInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
+import { respellRepeatedLocals, withWrittenNames } from "./repeated-locals.zs";
 import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
 import {
   directoryName,
@@ -47578,16 +47579,24 @@ export function fillDefaultArguments(
 // Every emitting command runs these after checking and before lowering, in
 // this order: the build mode folds `build.<fact>` reads and `if comptime`
 // branches and turns awaited hops into placed calls, placing workers become
-// blocks, lowerability is validated, and left-off default arguments are
-// filled in.
+// blocks, locals that repeat a name in a frame get their own spelling,
+// lowerability is validated, and left-off default arguments are filled in.
 export function prepareCheckedModules(
   inout modules: Array<ParsedModule>,
-  in graph: ModuleGraph,
+  inout graph: ModuleGraph,
   release: boolean
 ): void throws ModuleResolveError {
   foldCompileTimeBranches(inout modules, graph, release);
   blockPlacingWorkers(inout modules);
-  try validateNativeLowerability(modules, graph);
+  const respelled = try respellRepeatedLocals(inout modules, inout graph);
+  match (attempt validateNativeLowerability(modules, graph)) {
+    success => {}
+    failure(error) => {
+      let written = copy error;
+      written.message = withWrittenNames(error.message, respelled);
+      throw written;
+    }
+  }
   fillDefaultArguments(inout modules, graph);
   repeatModuleConditions(inout modules);
 }

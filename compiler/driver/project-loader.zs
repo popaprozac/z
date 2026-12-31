@@ -524,7 +524,7 @@ export function loadCachedProject(
       return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
     }
   }
-  match (attempt prepareCheckedModules(inout modules, graph, release)) {
+  match (attempt prepareCheckedModules(inout modules, inout graph, release)) {
     success => {}
     failure(error) => {
       let errors = Array<String>();

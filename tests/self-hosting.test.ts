@@ -6717,7 +6717,8 @@ test("cleans owned native worker locals across return and throw", () => {
     assert.equal(emission.status, 0, emission.stderr);
     assert.match(emission.stdout, /bool _z_stage1_live_local = true;/);
     assert.match(emission.stdout, /bool _z_stage1_live_scratch = true;/);
-    assert.match(emission.stdout, /bool _z_stage1_live_error = true;/);
+    // `error` names a local of two workers and of two matches, so later ones are numbered.
+    assert.match(emission.stdout, /bool _z_stage1_live_error__\d+ = true;/);
     assert.match(
       emission.stdout,
       /\(_z_stage1_live_local = false, local_\)/,
@@ -6728,7 +6729,7 @@ test("cleans owned native worker locals across return and throw", () => {
     );
     assert.match(
       emission.stdout,
-      /\(_z_stage1_live_error = false, error_\)/,
+      /\(_z_stage1_live_error(__\d+) = false, error\1_\)/,
     );
     assert.match(
       emission.stdout,
@@ -6736,7 +6737,7 @@ test("cleans owned native worker locals across return and throw", () => {
     );
     assert.match(
       emission.stdout,
-      /if \(_z_stage1_live_error\) Z_WorkError_deinit\(&error_\);/,
+      /if \(_z_stage1_live_error(__\d+)\) Z_WorkError_deinit\(&error\1_\);/,
     );
 
     const executable = resolve(directory, "thread-owned-local");

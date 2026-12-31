@@ -160,9 +160,7 @@ exactly when its branch would: the operator runs ahead as one unit, its
 condition first and then only the branch taken. Its value may also be the
 source of an object pattern. A loop condition, a positional pattern, and a
 closure's expression body have no place to run it first and are rejected;
-bind it first. A frame stores one binding per name,
-so two scopes in one function cannot each declare a local of the same name.
-Only the native compiler implements the value form.
+bind it first. Only the native compiler implements the value form.
 
 `attempt async scope { ... }` turns a failure of the scope into a value. A
 `try` or `throw` inside it fails the scope instead of the function: the

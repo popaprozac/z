@@ -2025,7 +2025,6 @@ export function asyncClosureFrameHoldsBody(
 export function generalFrameRejection(
   in program: Program, in declaration: FunctionDeclaration
 ): String {
-  if (!frameLocalNamesAreUnique(declaration)) return "a local name is declared more than once in it";
   for (const root of declaration.body.roots) {
     if (!frameStatementIsSupported(program, declaration.body, root, false, false)) {
       return "it uses a statement the general frame does not hold yet";
@@ -2034,45 +2033,6 @@ export function generalFrameRejection(
   const threadNames = mainPlacementThreadNames(program);
   if (!frameTaskLocalsAreJoinOnly(declaration, threadNames)) return "it uses a task local other than by joining it";
   return "";
-}
-
-// Frame storage is named by binding: locals and parameters must not repeat.
-function frameLocalNamesAreUnique(in declaration: FunctionDeclaration): boolean {
-  let names = Array<String>();
-  for (const parameter of declaration.parameters) { names.push(copy parameter.name); }
-  // A `for await` binding lives in the frame too; loops may share one.
-  // So does a named scope's handle; the resolver rejects a nested repeat.
-  let loopNames = Array<String>();
-  let scopeNames = Array<String>();
-  const closureOwned = closureOwnedStatements(declaration.body);
-  let statementIndex: usize = 0;
-  for (const statement of declaration.body.nodes) {
-    statementIndex = statementIndex + 1;
-    if (closureOwned[statementIndex - 1]) continue;
-    if (statement.kind == StatementKind.asyncScopeStatement && statement.name.byteLength != 0) {
-      let seen = false;
-      for (const name of scopeNames) { if (name == statement.name) seen = true; }
-      if (!seen) scopeNames.push(copy statement.name);
-      continue;
-    }
-    if (statement.kind == StatementKind.forAwaitStatement || statement.kind == StatementKind.forTryAwaitStatement) {
-      let seen = false;
-      for (const name of loopNames) { if (name == statement.name) seen = true; }
-      if (!seen) loopNames.push(copy statement.name);
-      continue;
-    }
-    if (statement.kind != StatementKind.variableStatement) continue;
-    for (const name of names) { if (name == statement.name) return false; }
-    names.push(copy statement.name);
-  }
-  for (const loopName of loopNames) {
-    for (const name of names) { if (name == loopName) return false; }
-    for (const name of scopeNames) { if (name == loopName) return false; }
-  }
-  for (const scopeName of scopeNames) {
-    for (const name of names) { if (name == scopeName) return false; }
-  }
-  return true;
 }
 
 function bodySpawnsFunction(in body: StatementArena, in name: String): boolean {

@@ -1055,14 +1055,15 @@ async function startup(early: boolean): i32 {
   return value;
 }
 @thread(main)
-async function main(): i32 { return await startup(false); }`;
+async function main(): i32 { return await startup(false) - await startup(true) + 2; }`;
     assert.throws(() => compileToC(nested, input), /conditional-local binding needs lexical frame cleanup states/);
     writeFileSync(input, nested);
-    const rejected = spawnSync(process.execPath, [cli, "self-host-emit", input], {
+    // Natively each `request` is a frame local of its own.
+    const repeated = spawnSync(process.execPath, [cli, "self-host-emit", input], {
       encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
     });
-    assert.notEqual(rejected.status, 0);
-    assert.match(rejected.stderr, /Z0700.*broader continuation frame/);
+    assert.equal(repeated.status, 0, repeated.stderr);
+    execute(repeated.stdout);
     // Main-bound throwing methods already admit ordinary two-await bodies.
     // The early-return diagnostic must not reject this existing path.
     const ordinary = `import { thread } from "std/thread";

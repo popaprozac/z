@@ -2128,31 +2128,12 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(!binding.includes("Level") || rejection.stderr.includes("help: it has low, high"), `${binding}: ${rejection.stderr}`);
   }
   // Async code no native frame or tier takes is refused where it is
-  // written; lowering stopped with an internal compiler error. A
-  // main-thread function no frame takes; a frame's repeated binding.
+  // written; lowering stopped with an internal compiler error.
   const unframed = resolve(directory, "unframed-async.zs");
   for (const [declaration, message] of [
     ["@thread(main)\nasync function start(in run: @thread(main) async (input: i32) => i32, input: i32): i32 {\n"
       + "  const loading = task run(input);\n  return await loading;\n}",
       '7:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
-    ["@thread(main)\nasync function twice(value: i32): i32 { return value * 2; }\n"
-      + "@thread(main)\nasync function pick(flag: boolean): i32 {\n"
-      + "  if (flag) { const note = await twice(1); return note; }\n  const note = await twice(2);\n  return note;\n}",
-      '9:7: error[Z0700]: suspending async function "pick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
-    ["@thread(main)\nfunction begin(tasks: TaskScope, flag: boolean): TaskControl {\n"
-      + "  return tasks.schedule(thread.main, async move (): void => {\n    await delay(1);\n"
-      + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
-      + "  });\n}",
-      '8:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
-    // A delay in a loop, and one after a branch.
-    ["@thread(main)\nasync function tick(): void {\n"
-      + "  for (const step of [1, 2]) { const note = step; await delay(1); console.log(`${note}`); }\n"
-      + "  const note = 3;\n  console.log(`${note}`);\n}",
-      '7:7: error[Z0700]: suspending async function "tick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
-    ["@thread(main)\nasync function pause(flag: boolean): void {\n"
-      + "  if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
-      + "  await delay(1);\n}",
-      '7:7: error[Z0700]: suspending async function "pause" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
   ]) {
     writeFileSync(unframed, [
       "import console from \"std/console\";",
@@ -5032,6 +5013,17 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released 20", "released 20", "toggle 20 20 0 0", "released 31", "released 30", "list 2 2",
     "released 31", "released 30", "grow 2 3", "chain 41 42", "worker 7", "released 40", "",
   ].join("\n"));
+  // A name declared again in a frame is a variable of its own: in branches,
+  // loops, patterns, scopes, generators, async closures and methods.
+  const repeatedNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-repeated-names.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(repeatedNames.status, 0, repeatedNames.stderr);
+  assert.equal(repeatedNames.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "else 10", "branches 2 4", "holding 1", "released 1", "holding 2", "released 2", "loops 137",
+    "patterns 303", "pair 1 2", "fields 34", "steps 37", "streams 4646", "scopes 24", "chosen 1 2",
+    "first", "second", "captured 3", "closures 895", "load 6", "load 100", "scheduled 1", "scheduled 2", "",
+  ].join("\n"));
   // A closure captures the variable outside it, not another closure's or
   // another function's local of the same name.
   const captureNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-capture-names.zs")], {
@@ -6387,8 +6379,6 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       'method "View.measure" requires thread.main executor context'],
     // An async method awaited through a trait value runs in its general
     // frame; one the frame cannot take is reported at the method.
-    ["trait Loader {\n  async function load(move this, key: i32): i32;\n}\nasync function tick(): i32 { return 1; }\nstruct Disk implements Loader {\n  async function load(move this, key: i32): i32 {\n    if (key > 0) {\n      const value = await tick();\n      return value;\n    }\n    const value = await tick();\n    return value;\n  }\n}\nasync function main(): i32 {\n  const loader: Loader = Disk({});\n  return await loader.load(1);\n}",
-      'error[Z1000]: async method Disk.load is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it stores one binding per name, and "value" is declared twice'],
     ["@thread(main)\ntrait Panel {\n  async function refresh(key: i32): i32;\n}\n@thread(main)\nclass Screen implements Panel {\n  constructor() {}\n  async function refresh(key: i32): i32 { return key + 1; }\n}\nasync function main(): i32 {\n  const panel: Panel = new Screen();\n  return await panel.refresh(1);\n}",
       "error[Z1000]: async method Screen.refresh is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it runs on a bound executor"],
     // A generic trait constraint holds only at its type arguments.
@@ -9184,9 +9174,6 @@ function main(): i32 {
     // The `yield` may sit in a match arm of the loop's body.
     ["function found(): Generator<i32> { let countdown = Countdown({ current: 3 }); for (const value of inout countdown) { match (Option<i32>.some(value)) { some(kept) => yield kept; none => {} } } }",
       customLoopYield],
-    // A generator's frame stores one binding per name (as in Stage 0).
-    ["function parts(flag: boolean): Generator<i32> { if (flag) { const item = 4; yield item; } else { const item = 5; yield item + 1; } }",
-      /error\[Z1000\]: generator frame binding "item" shadows another stored binding/],
     // A `yield` resumes at a statement, not inside a match that gives a value.
     ["function picked(count: i32): Generator<i32> { const step = Option<i32>.some(count); const chosen = match (step) { some(value) => { yield value; select value + 1; } none => 0; }; yield chosen; }",
       /error\[Z1000\]: yield inside a value-producing match expression is deferred beyond the persistent match-statement tier/],
@@ -9320,10 +9307,6 @@ function main(): i32 {
     // positional pattern.
     ["const [first, second] = async scope { select Array<i32>(1, 2); };",
       /error\[Z1000\]: a value-producing async scope is not executable here in the native compiler yet/],
-    // A frame stores one binding per name; the message says which repeats.
-    ["const a = async scope { const pending = task load(1); select await pending; };"
-      + " const b = async scope { const pending = task load(2); select await pending; };",
-      /error\[Z0700\]: a value-producing async scope is not executable in this function in the native compiler yet; a frame stores one binding per name, and "pending" is declared twice/],
     ["while (async scope { select false; }) { }",
       /error\[Z1000\]: a value-producing async scope is not executable here in the native compiler yet/],
     ["const run = async (): i32 => async scope { select 1; };",
