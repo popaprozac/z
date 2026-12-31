@@ -558,6 +558,26 @@ function takeIf(in tokens: Array<Token>, inout current: usize, kind: TokenKind):
   return true;
 }
 
+// `from`, `of` and `as` are ordinary names that mean something only in an
+// import, a loop, or before an Objective-C selector.
+function atWord(in tokens: Array<Token>, current: usize, in word: String): boolean {
+  return tokens[current].kind == TokenKind.identifier && tokens[current].text == word;
+}
+
+function takeWord(in tokens: Array<Token>, inout current: usize, in word: String): boolean {
+  if (!atWord(tokens, current, word)) return false;
+  current = current + 1;
+  return true;
+}
+
+function expectWord(
+  in tokens: Array<Token>, inout current: usize, in word: String, in description: String
+): void throws ParserError {
+  if (!takeWord(tokens, inout current, word)) {
+    throw fail(tokens[current], `expected ${description}, found ${tokens[current].text}`);
+  }
+}
+
 function expectTypeGreater(
   in tokens: Array<Token>,
   inout current: usize,
@@ -1739,7 +1759,7 @@ function parseForExpressionTree(
     Array<String>(),
     patternStart
   );
-  try expectKind(tokens, inout current, TokenKind.ofKeyword, "`of` after an iteration binding");
+  try expectWord(tokens, inout current, "of", "`of` after an iteration binding");
   let mode = "auto";
   if (takeIf(tokens, inout current, TokenKind.inoutKeyword)) mode = "inout";
   let children = Array<usize>();
@@ -3533,7 +3553,7 @@ function parseProjectedStatement(
       bindingLine = binding.line;
       bindingColumn = binding.column;
     }
-    try expectKind(tokens, inout current, TokenKind.ofKeyword, "`of` after an iteration binding");
+    try expectWord(tokens, inout current, "of", "`of` after an iteration binding");
     const mutableIterator = takeIf(tokens, inout current, TokenKind.inoutKeyword);
     const iterableStart = current;
     const iterableEnd = try parenthesizedExpressionEnd(tokens, current, "a for-of iterable");
@@ -3790,7 +3810,7 @@ function parseImport(
     while (true) {
       const imported = try expect(tokens, inout current, TokenKind.identifier, "an imported name");
       let localName = imported.text.copyBytes(0, imported.text.byteLength);
-      if (takeIf(tokens, inout current, TokenKind.asKeyword)) {
+      if (takeWord(tokens, inout current, "as")) {
         const local = try expect(tokens, inout current, TokenKind.identifier, "a local import alias");
         localName = local.text.copyBytes(0, local.text.byteLength);
       }
@@ -3809,7 +3829,7 @@ function parseImport(
     const module = try expect(tokens, inout current, TokenKind.identifier, "an import name");
     moduleName = module.text.copyBytes(0, module.text.byteLength);
   }
-  try expectKind(tokens, inout current, TokenKind.fromKeyword, "`from`");
+  try expectWord(tokens, inout current, "from", "`from`");
   const header = try expect(tokens, inout current, TokenKind.string, "a module path");
   try expectKind(tokens, inout current, TokenKind.semicolon, "`;` after an import declaration");
   return ImportDeclaration({
@@ -3840,7 +3860,7 @@ function parseReexport(
   while (true) {
     const exported = try expect(tokens, inout current, TokenKind.identifier, "a re-exported name");
     let localName = exported.text.copyBytes(0, exported.text.byteLength);
-    if (takeIf(tokens, inout current, TokenKind.asKeyword)) {
+    if (takeWord(tokens, inout current, "as")) {
       const alias = try expect(tokens, inout current, TokenKind.identifier, "a re-export alias");
       localName = alias.text.copyBytes(0, alias.text.byteLength);
     }
@@ -3855,7 +3875,7 @@ function parseReexport(
     if (tokens[current].kind == TokenKind.rightBrace) break;
   }
   try expectKind(tokens, inout current, TokenKind.rightBrace, "`}` after re-exported names");
-  if (tokens[current].kind != TokenKind.fromKeyword) {
+  if (!atWord(tokens, current, "from")) {
     throw fail(tokens[current], "a re-export names its module: `export { name } from \"./module.zs\";`");
   }
   current = current + 1;
@@ -3916,7 +3936,7 @@ function parseFunctionDeclaration(
   }
   // Keep the selector as source evidence for native protocol and subclass checks.
   let objectiveCSelector = "";
-  if (takeIf(tokens, inout current, TokenKind.asKeyword)) {
+  if (takeWord(tokens, inout current, "as")) {
     const selector = try expect(
       tokens,
       inout current,

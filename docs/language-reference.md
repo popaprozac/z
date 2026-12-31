@@ -1056,6 +1056,22 @@ selectors, and C macro names remain native-shaped even when the surrounding Z
 API is camel-cased. The distinction keeps ordinary Z code consistent without
 obscuring or silently renaming the ABI being called.
 
+`from`, `of` and `as` are ordinary names (native compiler only). Each means
+something in a few places: `from` and `as` in an import or a re-export, `of` in
+the head of a loop, and `as` before the Objective-C selector of a method.
+Everywhere else they can name a field, a method, a parameter, a local, or an
+enum case:
+
+```z
+struct Change { from: i32; to: i32; }
+
+function total(in changes: Array<Change>): i32 {
+  let sum: i32 = 0;
+  for (const { from, to } of changes) { sum = sum + to - from; }
+  return sum;
+}
+```
+
 Numeric construction performs an explicit value conversion:
 
 ```z

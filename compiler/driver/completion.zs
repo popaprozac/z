@@ -173,6 +173,16 @@ function holdsFields(in cursor: Cursor, index: usize): boolean {
     || before == TokenKind.constKeyword || before == TokenKind.letKeyword || before == TokenKind.importKeyword;
 }
 
+// Whether the token at `index` is the `of` of a loop's head, not a name.
+export function isLoopOf(in tokens: Array<Token>, in enclosing: Array<usize>, index: usize): boolean {
+  if (index < 2 || tokens[index].kind != TokenKind.identifier || tokens[index].text != "of") return false;
+  const open = enclosing[index];
+  if (open >= tokens.length || tokens[open].kind != TokenKind.leftParen) return false;
+  const before = tokens[index - 1].kind;
+  return before == TokenKind.rightBrace || before == TokenKind.rightBracket
+    || (before == TokenKind.identifier && tokens[index - 2].kind == TokenKind.constKeyword);
+}
+
 // The first token of the value before the dot at `dot`: `a.b(c)[d]` starts
 // at `a`.
 function receiverStart(in cursor: Cursor, dot: usize): usize {
@@ -188,8 +198,9 @@ function receiverStart(in cursor: Cursor, dot: usize): usize {
         index = open;
         // A call or an index of what comes before; otherwise a group.
         const before = kindBefore(cursor, index);
-        reading = before == TokenKind.identifier || before == TokenKind.greater || before == TokenKind.rightParen
-          || before == TokenKind.rightBracket;
+        const loops = index > 0 && isLoopOf(cursor.tokens, cursor.enclosing, index - 1);
+        reading = (before == TokenKind.identifier && !loops) || before == TokenKind.greater
+          || before == TokenKind.rightParen || before == TokenKind.rightBracket;
       }
     } else if (kind == TokenKind.greater) {
       let depth: usize = 0;
@@ -1401,8 +1412,9 @@ function offerPatternFields(in project: NativeProject, moduleIndex: usize, in cu
   if (close + 2 >= cursor.tokens.length) return;
   const written = writtenNames(cursor, open);
   const after = cursor.tokens[close + 1].kind;
+  const loops = after == TokenKind.identifier && cursor.tokens[close + 1].text == "of";
   let typeName = "";
-  if (after == TokenKind.ofKeyword) {
+  if (loops) {
     const loopOpen = cursor.enclosing[open];
     if (loopOpen >= cursor.tokens.length) return;
     let end = close + 2;

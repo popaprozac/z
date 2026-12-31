@@ -5013,6 +5013,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released 20", "released 20", "toggle 20 20 0 0", "released 31", "released 30", "list 2 2",
     "released 31", "released 30", "grow 2 3", "chain 41 42", "worker 7", "released 40", "",
   ].join("\n"));
+  // `from`, `of` and `as` name fields, methods, parameters, locals, enum cases
+  // and imports, and still mean what they do in an import and a loop.
+  const wordNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-word-names.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(wordNames.status, 0, wordNames.stderr);
+  assert.equal(wordNames.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "3 10 7 7", "13 1 2 7", "home", "named 1", "",
+  ].join("\n"));
   // Sets of enums and objects, buffers in a list, standard types under other
   // names, a shared object given to a worker, a `try` in an arm and in what an
   // arm calls, an imported enum from a worker, and a worker from a `deinit`.
@@ -18845,6 +18854,13 @@ test("colors names from the native check through z lsp", async () => {
     "  return scale(21) - 42;",
     "}",
     "",
+    "function words(from: i32): i32 {",
+    "  let sum = from;",
+    "  for (const of of [1, 2]) { sum = sum + of; }",
+    "  for (const type of [3, 4]) { sum = sum + type; }",
+    "  return sum;",
+    "}",
+    "",
   ].join("\n");
   writeFileSync(mainPath, main);
   const stage0 = spawnSync(process.execPath, [cli, "check", mainPath], { encoding: "utf8", timeout: 60_000 });
@@ -18899,6 +18915,13 @@ test("colors names from the native check through z lsp", async () => {
     assert.equal(classOf(colored, "factor"), "parameter/1");
     assert.equal(classOf(colored, "factor", 2), "parameter/0");
     assert.equal(classOf(colored, "return"), "keyword/0");
+    // `from` and `of` are keywords in an import and a loop, and names elsewhere.
+    assert.deepEqual([1, 2, 3, 4].map((occurrence) => classOf(colored, "from", occurrence)),
+      ["keyword/0", "keyword/0", "parameter/1", "parameter/0"]);
+    assert.deepEqual([1, 2, 3].map((occurrence) => classOf(colored, "of", occurrence)),
+      ["variable/3", "keyword/0", "variable/2"]);
+    // A word that is a keyword before a name is a name itself before `of`.
+    assert.deepEqual([1, 2].map((occurrence) => classOf(colored, "type", occurrence)), ["variable/3", "variable/2"]);
     // Declaration keywords keep their grammar scopes.
     assert.equal(classOf(colored, "function"), "none");
 
@@ -19027,6 +19050,8 @@ test("completes names, members, imports, and contracts through z lsp", async () 
     assert.deepEqual(members.map((item) => [item.label, item.detail]), [["value", "value: i32"], ["other", "other: i32"]]);
     assert.deepEqual(await labels(inMain("point.| = 3;")), ["value", "other"]);
     assert.deepEqual(await labels(inMain("if (point.ot|) {")), ["other"]);
+    // A loop's `of` is not called with the group after it.
+    assert.deepEqual(await labels(inMain("for (const item of (point).|) {}")), ["value", "other"]);
     assert.deepEqual(await labels(inMain("counter.|")), ["add"]);
     assert.deepEqual(await labels(inMain("Counter.|")), ["shared"]);
     assert.deepEqual(await labels(inMain("const shape = Shape.|;")), ["empty", "circle"]);
