@@ -858,6 +858,18 @@ export function valueBindingIsMatchBorrowed(
   return false;
 }
 
+// Whether the newest binding of a name is a view that is still used.
+export function viewBindingInUse(in bindings: Array<NativeValueBinding>, in name: String): boolean {
+  let index = bindings.length;
+  while (index > 0) {
+    index = index - 1;
+    if (bindings[index].name != name) continue;
+    return bindings[index].viewOwner.byteLength > 0 && !viewOwnerIsOwnerless(bindings[index].viewOwner)
+      && bindings[index].viewLive && bindings[index].ownership == NativeOwnershipState.available;
+  }
+  return false;
+}
+
 export function activeSuspensionBorrowRoot(
   in bindings: Array<NativeValueBinding>
 ): String {

@@ -163,6 +163,7 @@ import {
   NativeOwnershipState,
   NativeValueBinding,
   activeSuspensionBorrowRoot,
+  viewBindingInUse,
   appendIndependentViewOwner,
   allowArenaBundleMove,
   allowArenaStoreMove,
@@ -2703,14 +2704,28 @@ function storagePlaceType(
 // class reference: the loop cannot suspend, because another holder of the
 // reference can change the collection while this function waits.
 const sharedLoopRootBinding = "__z_native_shared_loop_root";
+// The name of a value that a lookup through a class reference found.
+const sharedFoundBinding = "__z_native_shared_found";
 
-function requireNoSharedLoopAtSuspension(
+function requireNoSharedReadAtSuspension(
   in module: ParsedModule,
   in bindings: Array<NativeValueBinding>,
   in action: String,
   line: usize,
   column: usize
 ): void throws ModuleResolveError {
+  for (const marker of bindings) {
+    if (marker.name != sharedFoundBinding || !viewBindingInUse(bindings, marker.typeName)) continue;
+    throw codedModuleResolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      "Z0704",
+      module.path,
+      `cannot ${action} while view "${marker.typeName}" is live; it was found through a class reference, and another holder can change what it is in meanwhile`,
+      line,
+      column,
+      5
+    );
+  }
   const root = valueBindingType(bindings, sharedLoopRootBinding);
   if (root.byteLength == 0) return;
   throw codedModuleResolutionError(
@@ -2730,7 +2745,7 @@ function requireNoLexicalBorrowAtSuspension(
   index: usize,
   in bindings: Array<NativeValueBinding>
 ): void throws ModuleResolveError {
-  try requireNoSharedLoopAtSuspension(module, bindings, "await", tree.nodes[index].line, tree.nodes[index].column);
+  try requireNoSharedReadAtSuspension(module, bindings, "await", tree.nodes[index].line, tree.nodes[index].column);
   const returnType = valueBindingType(bindings, "__z_native_return_type");
   match (genericTypeShape(returnType)) {
     some(shape) => {
@@ -4391,6 +4406,27 @@ function lookedUpPlace(
   return LookedUpPlace({ owner, path });
 }
 
+// Whether a lookup reads its place through a class reference, which leaves
+// that place open to its other holders.
+function looksUpShared(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  index: usize,
+  in owner: String,
+  in bindings: Array<NativeValueBinding>
+): boolean {
+  const ownerType = valueBindingType(bindings, owner);
+  if (typeIsClassReference(module, modules, moduleIndex, ownerType)) return true;
+  const callee = tree.nodes[index].children[0];
+  if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1) return false;
+  let shared = false;
+  const placeType = storagePlaceType(module, modules, moduleIndex, tree, tree.nodes[callee].children[0],
+    bindings, inout shared);
+  return shared || typeIsClassReference(module, modules, moduleIndex, placeType);
+}
+
 function inferMatchExpressionNodeType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -4501,6 +4537,9 @@ function inferMatchExpressionNodeType(
     && stringStartsWith(subjectType, "Option<view ");
   const subjectOwnership = valueBindingOwnership(bindings, subjectRoot);
   const lookup = lookedUpPlace(bindings, tree, subjectIndex, subjectType);
+  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+  const foundShared = lookup.owner.byteLength > 0 && asyncContext.byteLength > 0
+    && looksUpShared(module, modules, moduleIndex, tree, subjectIndex, lookup.owner, bindings);
   if (
     storedViewEnum
     && (
@@ -4702,6 +4741,10 @@ function inferMatchExpressionNodeType(
         inout armBindings,
         inout evidence
       );
+    if (foundShared && tree.nodes[armIndex].children.length == 1) {
+      const pattern = tree.nodes[armIndex].children[0];
+      addValueBinding(inout armBindings, sharedFoundBinding, tree.nodes[pattern].value);
+    }
     if (usesFailedBinding(arena, tree, subjectIndex, bindings)) markFailed(armBindingIndex, inout armBindings);
     const statements = copyIndices(tree.nodes[armIndex].statements);
     let armType = "";
@@ -21821,7 +21864,7 @@ function checkStatement(
     return false;
   }
   if (kind == StatementKind.yieldStatement) {
-    try requireNoSharedLoopAtSuspension(module, bindings, "yield", arena.nodes[index].line, arena.nodes[index].column);
+    try requireNoSharedReadAtSuspension(module, bindings, "yield", arena.nodes[index].line, arena.nodes[index].column);
     const expectedYield = valueBindingType(bindings, "__z_native_yield_type");
     match (in arena.nodes[index].expression) {
       some(expression) => {

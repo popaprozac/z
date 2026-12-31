@@ -734,25 +734,34 @@ for (const [name, body, expected] of [
   }, 240_000);
 }
 
-for (const [suspension, rejection] of [
-  ["", /borrowed block environments in async functions require suspension-stable storage/],
-  ["await scheduler.yield();", /native yield-frame local "add" requires supported owned frame storage/],
-] as const) test(`gates native borrowed callback frame storage (${suspension || "async parent"})`, () => {
+// A stored closure that borrows is for a function that doesn't wait: waiting
+// takes away the addresses that it has.
+for (const [name, body, rejection] of [
+  ["never waits", "add();", null],
+  ["waits for a turn", "await scheduler.yield(); add();", /error\[Z0700\]: closure "add" borrows what is around it/],
+  ["waits for a function", "const zero = await none(); add(); total = total + zero;", /error\[Z0700\]: closure "add" borrows what is around it/],
+] as const) test(`keeps a stored borrowed closure out of a native frame: ${name}`, () => {
   const directory = mkdtempSync("/tmp/z-async-borrowed-block-environment-");
   try {
     const input = resolve(directory, "main.zs");
     writeFileSync(input, `import { scheduler } from "std/async";
-      async function main(): i32 {
-        let total = 0;
+      async function none(): i32 { return 0; }
+      async function run(): i32 {
+        let total: i32 = 0;
         const add = (): void => { total = total + 42; };
-        ${suspension}
-        add();
+        ${body}
         return total - 42;
-      }`);
+      }
+      async function main(): i32 { return await run(); }`);
     const emitted = spawnSync(process.execPath, [cli, "self-host-emit", input], {
       encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
     });
     assert.notEqual(emitted.status, null, String(emitted.error));
+    if (rejection === null) {
+      assert.equal(emitted.status, 0, emitted.stderr);
+      execute(emitted.stdout, "");
+      return;
+    }
     assert.notEqual(emitted.status, 0, emitted.stdout);
     assert.match(emitted.stderr, rejection);
   } finally { rmSync(directory, { recursive: true, force: true }); }
@@ -1025,26 +1034,23 @@ for (const [name, source, rejection] of [
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
-for (const [name, source, rejection] of [
-  ["borrowed expression in an async parent", `async function main(): i32 {
-    let total = 10;
-    const read = (): i32 => total;
-    total = 42;
-    return read() - 42;
-  }`, /borrowed expression environments in async functions require suspension-stable storage/],
-] as const) test(`gates unproven native storage for ${name}`, () => {
-  const directory = mkdtempSync("/tmp/z-expression-capture-gate-");
+// Stage 0 keeps every stored closure out of an async function.
+test("runs a stored closure that reads a local in a native async function that never waits", () => {
+  const directory = mkdtempSync("/tmp/z-expression-capture-async-");
   try {
     const input = resolve(directory, "main.zs");
+    const source = `async function main(): i32 {
+      let total = 10;
+      const read = (): i32 => total;
+      total = 42;
+      return read() - 42;
+    }`;
     writeFileSync(input, source);
-    if (name === "borrowed expression in an async parent") {
-      assert.throws(() => compileToC(source, input), /needs owned task-frame lowering/);
-    } else execute(compileToC(source, input), "");
+    assert.throws(() => compileToC(source, input), /needs owned task-frame lowering/);
     const emitted = spawnSync(process.execPath, [cli, "self-host-emit", input], {
       encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
     });
-    assert.notEqual(emitted.status, null, String(emitted.error));
-    assert.notEqual(emitted.status, 0, emitted.stdout);
-    assert.match(emitted.stderr, rejection);
+    assert.equal(emitted.status, 0, emitted.stderr || String(emitted.error));
+    execute(emitted.stdout, "");
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);

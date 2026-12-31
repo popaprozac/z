@@ -4157,6 +4157,71 @@ function validateNativeChannelExpression(
   }
 }
 
+// While a match arm waits, its frame keeps what the arm binds. Three kinds of
+// value can't move there yet: a part of a C union, a C++ value, and a struct or
+// enum with an Objective-C object in it.
+function validateWaitingArms(
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in body: StatementArena
+): void throws ModuleResolveError {
+  for (const statement of body.nodes) {
+    try validateWaitingArmsIn(path, moduleIndex, graph, body, statement.expression);
+    try validateWaitingArmsIn(path, moduleIndex, graph, body, statement.secondExpression);
+  }
+}
+
+function validateWaitingArmsIn(
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>
+): void throws ModuleResolveError {
+  const tree = match (in syntax) {
+    some(expression) => copy expression.tree;
+    none => return;
+  };
+  match (in tree) {
+    some(nodes) => {
+      for (const node of nodes.nodes) {
+        if (node.kind != ExpressionKind.matchExpression) continue;
+        let arm: usize = 1;
+        while (arm < node.children.length) {
+          try validateWaitingArm(path, moduleIndex, graph, body, nodes, node.offset, node.children[arm]);
+          arm = arm + 1;
+        }
+      }
+    }
+    none => {}
+  }
+}
+
+function validateWaitingArm(
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in body: StatementArena,
+  in tree: ExpressionTree, matchOffset: usize, arm: usize
+): void throws ModuleResolveError {
+  let waits = false;
+  for (const held of tree.nodes[arm].statements) {
+    if (statementContainsSuspension(body, held) || statementContainsYield(body, held)) waits = true;
+  }
+  if (!waits || tree.nodes[arm].children.length != 1) return;
+  const pattern = view tree.nodes[tree.nodes[arm].children[0]];
+  const evidence = view graph.modules[moduleIndex].semanticEvidence;
+  let kept = "";
+  for (const union of evidence.foreignUnionMatches) {
+    if (union.offset == matchOffset) kept = "a part of a C union";
+  }
+  for (const binding of evidence.bindingResolutions) {
+    if (binding.offset != pattern.offset || stringStartsWith(binding.typeName, "view ")) continue;
+    const visiting = Array<String>();
+    if (nativeTypeNameHoldsCxx(graph, moduleIndex, binding.typeName, 0)) kept = "a C++ value";
+    else if (!typeIsNativeObjCReference(graph.modules, moduleIndex, binding.typeName)
+      && typeHoldsObjCReference(graph, moduleIndex, binding.typeName, visiting)) {
+      kept = "a value with an Objective-C object in it";
+    }
+  }
+  if (kept.byteLength == 0) return;
+  throw loweringBoundary(path, "Z1000",
+    `a match arm that waits cannot keep "${pattern.value}", ${kept}, in the native compiler yet; take what you need from it and wait after the match`,
+    pattern.line, pattern.column, pattern.value.byteLength);
+}
+
 // A generic template's types that name its type parameters have no storage
 // until an instance gives them one, so the template check leaves them out.
 function validateYieldFrameStorage(
@@ -4226,10 +4291,11 @@ function validateYieldFrameStorage(
       if (!matches) continue;
       if (typeMentionsAnyParameter(binding.typeName, typeParameters)) continue;
       const visiting = Array<String>();
-      // A closure without `move` borrows its environment, which the frame
-      // cannot hold across a suspension; a moved closure owns it.
-      if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)
-        || (statement.kind == StatementKind.variableStatement && initializesBorrowingClosure(statement))) {
+      if (statement.kind == StatementKind.variableStatement
+        && initializesBorrowingClosure(graph, moduleIndex, statement)) {
+        throw storedBorrowingClosureBoundary(path, statement);
+      }
+      if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)) {
         throw loweringBoundary(path, "Z0700",
           `native yield-frame local "${binding.name}" requires supported owned frame storage; borrowed views and other native storage remain outside this tier`,
           binding.line, binding.column, binding.name.byteLength);
@@ -4238,13 +4304,57 @@ function validateYieldFrameStorage(
   }
 }
 
-function initializesBorrowingClosure(in statement: Statement): boolean {
+// A closure without `move` reads the locals around it where they are. While its
+// function waits, a frame keeps the locals but not the addresses the closure
+// has. One passed straight to a call is done before the next wait.
+function storedBorrowingClosureBoundary(in path: String, in statement: Statement): ModuleResolveError {
+  return loweringBoundary(path, "Z0700",
+    `closure "${statement.name}" borrows what is around it, which an async function or a generator cannot keep while it waits; write it with \`move\`, or where it is passed`,
+    statement.nameLine, statement.nameColumn, statement.name.byteLength);
+}
+
+function refuseStoredBorrowingClosures(
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in body: StatementArena, in statements: Array<usize>
+): void throws ModuleResolveError {
+  for (const index of statements) {
+    const statement = view body.nodes[index];
+    if (statement.kind == StatementKind.variableStatement
+      && initializesBorrowingClosure(graph, moduleIndex, statement)) {
+      throw storedBorrowingClosureBoundary(path, statement);
+    }
+    try refuseStoredBorrowingClosures(path, moduleIndex, graph, body, statement.children);
+    try refuseStoredBorrowingClosuresIn(path, moduleIndex, graph, body, statement.expression);
+    try refuseStoredBorrowingClosuresIn(path, moduleIndex, graph, body, statement.secondExpression);
+  }
+}
+
+// The blocks inside a value, such as a match's arms. A closure's are its own.
+function refuseStoredBorrowingClosuresIn(
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in body: StatementArena,
+  in syntax: Option<ExpressionSyntax>
+): void throws ModuleResolveError {
+  match (in syntax) {
+    some(expression) => match (in expression.tree) {
+      some(tree) => {
+        for (const node of tree.nodes) {
+          if (node.kind == ExpressionKind.closureExpression) continue;
+          try refuseStoredBorrowingClosures(path, moduleIndex, graph, body, node.statements);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+function initializesBorrowingClosure(in graph: ModuleGraph, moduleIndex: usize, in statement: Statement): boolean {
   match (in statement.expression) {
     some(syntax) => match (in syntax.tree) {
       some(tree) => {
         if (tree.root >= tree.nodes.length) return false;
         return tree.nodes[tree.root].kind == ExpressionKind.closureExpression
-          && tree.nodes[tree.root].value != "move";
+          && tree.nodes[tree.root].value != "move"
+          && !closureCapturesNothing(graph, moduleIndex, tree.nodes[tree.root].offset);
       }
       none => {}
     }
@@ -4564,16 +4674,19 @@ function refuseRepeatedAsyncBlockNamesIn(
 // hold is refused as a suspending function's body is. A worker block keeps
 // its own tier.
 function refuseUnframedAsyncClosures(
-  in path: String, in program: Program, in body: StatementArena, generic: boolean
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in program: Program, in body: StatementArena,
+  generic: boolean
 ): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try refuseUnframedAsyncClosuresIn(path, program, body, statement.expression, generic);
-    try refuseUnframedAsyncClosuresIn(path, program, body, statement.secondExpression, generic);
+    try refuseUnframedAsyncClosuresIn(path, moduleIndex, graph, program, body, statement.expression, generic);
+    try refuseUnframedAsyncClosuresIn(path, moduleIndex, graph, program, body, statement.secondExpression, generic);
   }
 }
 
 function refuseUnframedAsyncClosuresIn(
   in path: String,
+  moduleIndex: usize,
+  in graph: ModuleGraph,
   in program: Program,
   in body: StatementArena,
   in syntax: Option<ExpressionSyntax>,
@@ -4593,7 +4706,14 @@ function refuseUnframedAsyncClosuresIn(
         while (closure < tree.nodes.length) {
           const node = view tree.nodes[closure];
           closure = closure + 1;
-          if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+          if (node.kind != ExpressionKind.closureExpression) continue;
+          for (const held of node.statements) {
+            if (statementContainsYield(body, held)) throw loweringBoundary(path, "Z0700",
+              "a closure that yields is not executable in the native compiler yet; write a generator function",
+              node.line, node.column, 1);
+          }
+          if (!asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+          try refuseStoredBorrowingClosures(path, moduleIndex, graph, body, node.statements);
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
           if (worker) continue;
@@ -5062,6 +5182,9 @@ function validateNativeFunction(
     );
   }
   const asynchronous = declaration.asynchronous;
+  if (asynchronous && functionContainsSuspension(declaration)) {
+    try refuseStoredBorrowingClosures(path, moduleIndex, graph, declaration.body, declaration.body.roots);
+  }
   const allowNonTailPlacedAsyncCall =
     functionUsesFirstTierPlacedAsyncLinearAwait(
       moduleIndex,
@@ -5078,7 +5201,7 @@ function validateNativeFunction(
   // Generic code lowers only when used, so these refuse in plain code only.
   try refuseRepeatedAsyncBlockNames(path, declaration.body, typeParameters.length > 0);
   if (parsedModule < modules.length) {
-    try refuseUnframedAsyncClosures(path, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
+    try refuseUnframedAsyncClosures(path, moduleIndex, graph, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
   }
   if (!asynchronous) {
     let yields = false;
@@ -5086,12 +5209,21 @@ function validateNativeFunction(
       if (statementContainsYield(declaration.body, root)) yields = true;
     }
     if (yields) {
+      if (owner.byteLength > 0) {
+        throw loweringBoundary(path, "Z0700",
+          `generator method "${declaration.name}" is not executable in the native compiler yet; write a generator function that takes the value as a parameter`,
+          declaration.line, declaration.column, 1);
+      }
       try validateGeneratorFrameShape(path, declaration);
+      try refuseStoredBorrowingClosures(path, moduleIndex, graph, declaration.body, declaration.body.roots);
+      try validateWaitingArms(path, moduleIndex, graph, declaration.body);
       try validateFrameIfValueSelects(path, declaration.body);
     }
   }
-  if (yieldFrame || generalFrame || generalMain) try validateFrameIfValueSelects(path, declaration.body);
-  else if (!(owner.byteLength == 0 && declaration.name == "main")) {
+  if (yieldFrame || generalFrame || generalMain) {
+    try validateFrameIfValueSelects(path, declaration.body);
+    try validateWaitingArms(path, moduleIndex, graph, declaration.body);
+  } else if (!(owner.byteLength == 0 && declaration.name == "main")) {
     try validateLentSliceCalls(path, graph, moduleIndex, declaration.body);
   }
   try validateNativeBody(

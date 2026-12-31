@@ -1,0 +1,13 @@
+a text long enough to be owned
+none
+a row with a long enough name 3 80
+a text long enough to be owned
+size 12
+2 a text long enough to be owned
+letter 1
+a text long enough to be owned
+letter 2
+9 4 4 a label long enough to be owned 4
+10 8 8 a label long enough to be owned 4
+8 7
+12 20 28
