@@ -4102,12 +4102,15 @@ The synchronous lowering supports ordinary statements, `if`, `while`, multiple
 `Array`, fixed arrays, `Slice`, `Map`, or `Set` may suspend: its cursor and
 borrowed element projection are stored in the generator frame. Statement
 `match` may also suspend; payload bindings remain live in the frame and retain
-their normal exact-once cleanup semantics. A generator body declares each
+their normal exact-once cleanup semantics. A value that `get` found stays
+readable across the wait, and the collection stays borrowed for the arm. An arm
+that waits cannot yet bind a part of a C union, a C++ value, or a struct or enum
+with an Objective-C object in it (`Z1000`). A generator body declares each
 local name once: its frame stores one binding per name, so a second `const` or
 `let` with a name already used in the body is rejected even in a separate
 block. Suspending custom-iterator loops,
-value-producing match expressions, generator methods, borrowed parameters or
-yielded views, and bidirectional sent values are deferred.
+value-producing match expressions, generator methods and closures (`Z0700`),
+borrowed parameters or yielded views, and bidirectional sent values are deferred.
 
 Async generators use the same yield/terminal-result protocol while explicitly
 authorizing suspension with `async`:
@@ -4257,8 +4260,11 @@ suspends when its collection is reached through a class reference
 (`for (const item of cart.items) { await ...; }`, or `this.items` in a class
 method): another holder of the reference can change the collection during the
 wait. This is `Z0704`. A loop over such a collection that does not suspend is
-accepted. An async function's `for...of` steps a collection only; a
-`Generator<T>` or an `Iterator<T>` there is `Z0700`.
+accepted. The same holds for a `match` on a value that `get` found through a
+class reference: the arm cannot `await` and then read the value, so copy it
+first (`const kept = copy found;`). A number or a boolean is a copy already. An
+async function's `for...of` steps a collection only; a `Generator<T>` or an
+`Iterator<T>` there is `Z0700`.
 
 `Map` and `Set` use open-addressed hashed buckets for amortized O(1) lookup and
 membership. Owned entries remain in compact storage, while rehashing moves only
@@ -4896,6 +4902,11 @@ const read = (): i32 => count;
 count = 42;
 const observed = read(); // 42
 ```
+
+A closure passed straight to a call may borrow in any function. One stored in a
+local may borrow only where its function never waits: an async function that
+awaits, an async closure, and a generator can't keep what it reads in place, so
+the native compiler reports `Z0700`. Write such a closure with `move`.
 
 Calling a closure that borrows counts as making the changes in its body. A
 change that can't be written at some place can't be made there by calling a

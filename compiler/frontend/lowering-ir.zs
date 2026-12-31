@@ -835,6 +835,9 @@ export struct LoweredStatement {
   // it reads its place through, and a loop the item it is at.
   holdsInFrame: boolean = false;
   holdsItem: boolean = false;
+  // A `for` whose items have a C value, a C++ value or an Objective-C object in
+  // them. One that waits reads its item where the collection has it.
+  itemInPlace: boolean = false;
   // An assignment whose value is the last use of what these reads mark.
   storeEndsReads: Array<String> = Array<String>();
   // A `for` item or a match payload that is one counted reference to what the
@@ -925,6 +928,9 @@ export struct LoweredFunction {
   fallthroughCleanups: Array<LoweredCleanup>;
   liveFlags: Array<LoweredLiveFlag>;
   asyncFrameBindings: Array<String> = Array<String>();
+  // C emission of a body that waits: its frame has the address of a borrowed
+  // Objective-C object, where a plain function has the object itself.
+  borrowsObjectsByAddress: boolean = false;
   // C emission of `dispatch while` (docs/dispatch-loop-design.md). The
   // function's own copy says its handlers were emitted before it; a
   // handler's copy names its loop (plus one), the table its tail calls go
@@ -11022,7 +11028,11 @@ function placeReadMarks(types: PlaceTypes, inout functions: Array<LoweredFunctio
     let statement: usize = 0;
     while (statement < count) {
       const kind = functions[index].statements[statement].kind;
-      if (kind == LoweredStatementKind.forStatement) markSteps(facts, inout functions, index, statement, inout marked);
+      if (kind == LoweredStatementKind.forStatement) {
+        markSteps(facts, inout functions, index, statement, inout marked);
+        const itemInPlace = collectionHoldsForeign(facts.types, functions[index].statements[statement]);
+        functions[index].statements[statement].itemInPlace = itemInPlace;
+      }
       let readers = Array<usize>();
       if (kind == LoweredStatementKind.forStatement || kind == LoweredStatementKind.localStatement) readers.push(statement);
       if (kind == LoweredStatementKind.matchStatement) {
@@ -11064,6 +11074,30 @@ function placeReadMarks(types: PlaceTypes, inout functions: Array<LoweredFunctio
   }
 }
 
+// Whether what a loop goes through has a foreign value or object in its items.
+function collectionHoldsForeign(in types: PlaceTypes, in loop: LoweredStatement): boolean {
+  if (loop.labels.length == 0) return false;
+  const position = knownType(types, loop.labels[0]);
+  if (position >= types.known.length || types.known[position].names.length > 0) return false;
+  for (const part of types.known[position].types) {
+    if (holdsForeign(types, part, 0)) return true;
+  }
+  return false;
+}
+
+function holdsForeign(in types: PlaceTypes, in type: LoweredType, depth: usize): boolean {
+  if (type.kind == LoweredTypeKind.foreignObjCType || type.kind == LoweredTypeKind.foreignStructType) return true;
+  if (depth > 12) return false;
+  if (type.kind != LoweredTypeKind.structType && type.kind != LoweredTypeKind.enumType
+    && type.kind != LoweredTypeKind.fixedArrayType) return false;
+  const position = knownType(types, type.name);
+  if (position >= types.known.length || types.known[position].reference) return false;
+  for (const part of types.known[position].types) {
+    if (holdsForeign(types, part, depth + 1)) return true;
+  }
+  return false;
+}
+
 // Marks what a loop, a match arm or a `view` local reads while something can
 // break it. Says whether anything can.
 function markReader(
@@ -11075,8 +11109,16 @@ function markReader(
   inout marked: Array<MarkedRead>
 ): boolean {
   if (read >= functions[index].expressions.length) return false;
-  const places = changeablePlaces(facts, functions, index, read);
+  let places = changeablePlaces(facts, functions, index, read);
   if (places.length == 0) return false;
+  // An item that is read in the collection has an address in it.
+  if (functions[index].statements[reader].itemInPlace && functions[index].statements[reader].holdsInFrame) {
+    let place: usize = 0;
+    while (place < places.length) {
+      places[place].inElement = true;
+      place = place + 1;
+    }
+  }
   let span = readSpan(facts, functions[index], reader);
   if (!span.used) return false;
   let broken = Array<ReadPlace>();
@@ -33301,11 +33343,6 @@ function completeClosureBlockBody(
     enclosingContext.parameters
   );
   const bodyExpressionEnd = expressions.length;
-  if (captures.length > 0 && expressions[expressionIndex].labels[1] != "move") {
-    if (callableOwnerIsAsynchronous(program, ownerName)) {
-      throw "native borrowed block environments in async functions require suspension-stable storage; this tier supports synchronous enclosing functions";
-    }
-  }
   for (const capture of captures) {
     const local = pushExpression(
       inout expressions,
@@ -33521,9 +33558,6 @@ function completeNativeClosureBlocks(
       && expressions[expressionIndex].captureTypes.length > 0
       && expressions[expressionIndex].closureCaptureModes.length == 0) {
       const ownsEnvironment = expressions[expressionIndex].labels[1] == "move";
-      if (!ownsEnvironment && callableOwnerIsAsynchronous(program, ownerName)) {
-        throw "native borrowed expression environments in async functions require suspension-stable storage; this tier supports synchronous enclosing functions";
-      }
       let parameterNames = Array<String>();
       let parameter: usize = 0;
       while (parameter < expressions[expressionIndex].closureParameterCount) {

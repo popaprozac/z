@@ -1824,12 +1824,19 @@ function appendAsyncFrameBindingName(
   appendCBindingName(inout output, name);
 }
 
+// A function's body as its async frame runs it.
+function framedBody(in source: LoweredFunction): LoweredFunction {
+  let body = copy source;
+  body.borrowsObjectsByAddress = true;
+  return body;
+}
+
 function asyncFrameDeclaration(
   in program: LoweredProgram,
   in source: LoweredFunction,
   matchExpression: Option<usize>
 ): LoweredFunction throws String {
-  let declaration = copy source;
+  let declaration = framedBody(source);
   const locals = asyncFrameLocalRoots(source.statements, source.roots);
   for (const root of locals) {
     const statement = view source.statements[root];
@@ -2303,6 +2310,12 @@ function appendAsyncTailMatchBindingCleanupForArm(
   }
   appendCBindingName(inout output, liveFlag);
   output.append(" = false; }\n");
+}
+
+// A plain function takes a borrowed Objective-C object itself, where a function
+// value and a frame have its address.
+function plainTakesObject(in parameter: LoweredParameter): boolean {
+  return parameter.mode == LoweredParameterMode.input && parameter.type.kind == LoweredTypeKind.foreignObjCType;
 }
 
 function appendCallableParameterDeclaration(
@@ -6554,8 +6567,7 @@ function appendExpressionItself(
         && parameter.type.kind == LoweredTypeKind.foreignObjCType
       ) foreignObjCParameter = true;
     }
-    // In an async frame the parameter's pointer lives in the frame.
-    if (foreignObjCParameter) {
+    if (foreignObjCParameter && !declaration.borrowsObjectsByAddress) {
       appendBindingRead(inout output, declaration, index);
       return;
     }
@@ -13948,14 +13960,17 @@ function appendYieldFrameParameters(
   }
 }
 
-// Forwards a frame entry's arguments; a by-value C++ argument moves.
+// Forwards a frame entry's arguments; a by-value C++ argument moves. A plain
+// function has a borrowed Objective-C object itself, and the frame its address.
 function appendYieldFrameArguments(
-  inout output: TextBuffer, in program: LoweredProgram, in parameters: Array<LoweredParameter>
+  inout output: TextBuffer, in program: LoweredProgram, in parameters: Array<LoweredParameter>, plain: boolean
 ): void {
   let index: usize = 0;
   for (const parameter of parameters) {
     if (parameter.mode == LoweredParameterMode.value && yieldFrameHoldsCxx(program, parameter.type)) {
       output.append(`, std::move(_z_argument_${index})`);
+    } else if (plain && plainTakesObject(parameter)) {
+      output.append(`, &_z_argument_${index}`);
     } else output.append(`, _z_argument_${index}`);
     index = index + 1;
   }
@@ -14210,6 +14225,19 @@ struct YieldFramePayloads {
   arms: Array<usize>;
   types: Array<LoweredType>;
   owned: Array<boolean>;
+  // A value found in a collection stays there: the frame keeps its address.
+  found: Array<boolean>;
+}
+
+// Whether an arm's payload is the address of a value that a lookup found. A
+// number is read from there instead.
+function matchArmHoldsAddress(in declaration: LoweredFunction, index: usize, arm: usize): boolean {
+  if (!labelsContain(declaration.statements[index].labels, "niche-view-option")) return false;
+  return match (in declaration.statements[arm].type) {
+    some(type) => !viewPayloadLoadsAsValue(type) && type.kind != LoweredTypeKind.cstringType
+      && type.kind != LoweredTypeKind.foreignHandleType;
+    none => false;
+  };
 }
 
 function collectYieldFramePayloads(
@@ -14217,21 +14245,24 @@ function collectYieldFramePayloads(
 ): YieldFramePayloads throws String {
   let payloads = YieldFramePayloads({
     names: Array<String>(), arms: Array<usize>(), types: Array<LoweredType>(), owned: Array<boolean>(),
+    found: Array<boolean>(),
   });
   let payloadMatch: usize = 0;
   while (payloadMatch < declaration.statements.length) {
     if (declaration.statements[payloadMatch].kind == LoweredStatementKind.matchStatement) {
-      const plainMatch = !declaration.statements[payloadMatch].cppPayload
-        && !labelsContain(declaration.statements[payloadMatch].labels, "niche-view-option")
+      const looksUp = labelsContain(declaration.statements[payloadMatch].labels, "niche-view-option");
+      const plainMatch = (looksUp || !declaration.statements[payloadMatch].cppPayload)
         && declaration.statements[payloadMatch].foreignMatchDiscriminant.byteLength == 0;
       for (const arm of source.statements[payloadMatch].children) {
         if (!yieldFrameArmPayloadInFrame(declaration, arm)) continue;
-        if (!plainMatch) throw "native async frame cannot suspend in a C++, foreign, or view-Option match arm yet";
+        if (!plainMatch) throw "native async frame cannot suspend in a C++ or foreign match arm yet";
         const payloadType = match (in declaration.statements[arm].type) {
           some(type) => copy type;
           none => throw "native async frame lost a match payload type";
         };
-        if (payloadType.kind == LoweredTypeKind.foreignObjCType || typeContainsObjectiveCStrongSlot(program, payloadType)) {
+        const found = matchArmHoldsAddress(declaration, payloadMatch, arm);
+        if (!found && payloadType.kind != LoweredTypeKind.foreignObjCType
+          && typeContainsObjectiveCStrongSlot(program, payloadType)) {
           throw "native async frame cannot keep an Objective-C match payload across a suspension yet";
         }
         const payloadName = copy declaration.statements[arm].labels[0];
@@ -14262,6 +14293,7 @@ function collectYieldFramePayloads(
         payloads.arms.push(yieldFrameEarliestStatement(declaration, arm));
         payloads.types.push(payloadType);
         payloads.owned.push(ownsPayload);
+        payloads.found.push(found);
       }
     }
     payloadMatch = payloadMatch + 1;
@@ -14272,7 +14304,8 @@ function collectYieldFramePayloads(
 function appendYieldFramePayloadFields(inout output: TextBuffer, in payloads: YieldFramePayloads): void throws String {
   let field: usize = 0;
   while (field < payloads.names.length) {
-    output.append(`  ${try cType(payloads.types[field])} ${yieldFrameBindingField(payloads.names[field])};\n`);
+    const address = payloads.found[field] ? " const *" : "";
+    output.append(`  ${try cType(payloads.types[field])}${address} ${yieldFrameBindingField(payloads.names[field])};\n`);
     if (payloads.owned[field]) output.append(`  bool _z_stage1_live_${payloads.names[field]};\n`);
     field = field + 1;
   }
@@ -14299,10 +14332,11 @@ function appendYieldFramePayloadCleanups(
 ): void {
   let payload: usize = 0;
   while (payload < payloads.names.length) {
-    if (payloads.arms[payload] == statement && payloads.owned[payload]) {
+    const object = payloads.types[payload].kind == LoweredTypeKind.foreignObjCType && !payloads.found[payload];
+    if (payloads.arms[payload] == statement && (payloads.owned[payload] || object)) {
       cleanup.push(LoweredCleanup({
         name: copy payloads.names[payload], type: copy payloads.types[payload],
-        guard: `_z_stage1_live_${payloads.names[payload]}`,
+        guard: payloads.owned[payload] ? `_z_stage1_live_${payloads.names[payload]}` : "",
       }));
     }
     payload = payload + 1;
@@ -15483,10 +15517,14 @@ function appendYieldFrameArmStart(
 ): void throws String {
   const matchStatement = view declaration.statements[index];
   const armStatement = view declaration.statements[arm];
+  const looksUp = labelsContain(matchStatement.labels, "niche-view-option");
   appendIndent(inout output, depth);
-  output.append(`case Z_${matchStatement.name}`);
-  if (labelsContain(matchStatement.labels, "tagged")) output.append("Tag");
-  output.append(`_${armStatement.name}: {\n`);
+  if (looksUp) output.append("case 1: {\n");
+  else {
+    output.append(`case Z_${matchStatement.name}`);
+    if (labelsContain(matchStatement.labels, "tagged")) output.append("Tag");
+    output.append(`_${armStatement.name}: {\n`);
+  }
   appendIndent(inout output, depth + 1);
   appendAsyncFrameBindingName(inout output, declaration, armStatement.labels[0]);
   output.append(" = ");
@@ -15496,12 +15534,33 @@ function appendYieldFrameArmStart(
       none => throw "native async frame lost a match payload type";
     }
   }
-  output.append(`_z_stage1_match_${index}`);
-  if (!matchStatement.matchConsumesSubject || labelsContain(matchStatement.labels, "view-subject")) {
-    output.append("->payload.");
-  } else output.append(".payload.");
-  output.append(cPayloadMember(armStatement.name));
-  output.append(armStatement.holdsBinding ? ");\n" : ";\n");
+  if (looksUp) {
+    const loads = match (in armStatement.type) {
+      some(type) => viewPayloadLoadsAsValue(type);
+      none => false;
+    };
+    if (loads) output.append("*");
+    output.append(`_z_stage1_match_${index};\n`);
+  } else {
+    let object = false;
+    match (in armStatement.type) {
+      some(type) => {
+        if (type.kind == LoweredTypeKind.foreignObjCType) {
+          object = true;
+          const objectType = try cType(type);
+          output.append(`(${objectType})`);
+          output.append(matchStatement.matchConsumesSubject ? "z_stage1_objc_take(&" : "z_stage1_objc_borrow(&");
+        }
+      }
+      none => {}
+    }
+    output.append(`_z_stage1_match_${index}`);
+    if (!matchStatement.matchConsumesSubject || labelsContain(matchStatement.labels, "view-subject")) {
+      output.append("->payload.");
+    } else output.append(".payload.");
+    output.append(cPayloadMember(armStatement.name));
+    output.append(armStatement.holdsBinding || object ? ");\n" : ";\n");
+  }
   if (yieldFrameArmOwnsPayload(program, declaration, arm)) {
     appendIndent(inout output, depth + 1);
     output.append(`_z_stage1_live_${armStatement.labels[0]} = true;\n`);
@@ -15586,6 +15645,15 @@ function appendYieldFrameMatch(
         cleanupIndex = cleanupIndex + 1;
       }
       appendYieldFrameCleanups(inout output, program, declaration, armCleanups, depth + 3);
+      const object = match (in declaration.statements[arm].type) {
+        some(type) => type.kind == LoweredTypeKind.foreignObjCType;
+        none => false;
+      };
+      if (object) {
+        appendIndent(inout output, depth + 3);
+        appendAsyncFrameBindingName(inout output, declaration, payload);
+        output.append(" = nil;\n");
+      }
     } else appendCleanups(inout output, declaration.statements[arm].cleanups, depth + 3);
     appendIndent(inout output, depth + 3);
     output.append("break;\n");
@@ -16095,7 +16163,7 @@ function appendAsyncGeneratorConstructor(
   }
   try appendFunctionSignature(inout output, entry, false);
   output.append(` {\n  Z_AsyncInvocation invocation = ${name}_start(NULL`);
-  appendYieldFrameArguments(inout output, program, declaration.parameters);
+  appendYieldFrameArguments(inout output, program, declaration.parameters, true);
   output.append(`);\n  return (Z_${declaration.returnType.name}){ .context = invocation.task, .start_next = (void (*)(void))${name}_start_next, .destroy = ${name}_drop };\n}\n\n`);
 }
 
@@ -16109,7 +16177,7 @@ function frameCollectionLoop(in declaration: LoweredFunction, index: usize): boo
 }
 
 // Frame fields of the loops a suspension leaves and re-enters: where each
-// is, and the element it is on.
+// is, and the element it is on, unless the loop reads that in the collection.
 function appendFrameCollectionLoopFields(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction
 ): void throws String {
@@ -16120,10 +16188,10 @@ function appendFrameCollectionLoopFields(
         some(type) => copy type;
         none => throw "native frame lost a loop binding's type";
       };
-      if (yieldFrameHoldsCxx(program, element) || typeContainsObjectiveCStrongSlot(program, element)) {
-        throw "native frames cannot suspend inside a loop over C++ or Objective-C values yet";
+      output.append(`  size_t _z_stage1_for_${loop};\n`);
+      if (!declaration.statements[loop].itemInPlace) {
+        output.append(`  ${try cType(element)} _z_stage1_for_${loop}_binding;\n`);
       }
-      output.append(`  size_t _z_stage1_for_${loop};\n  ${try cType(element)} _z_stage1_for_${loop}_binding;\n`);
     }
     loop = loop + 1;
   }
@@ -16149,18 +16217,24 @@ function appendFrameCollectionLoop(
   if (statement.children.length != 1) throw "native C emission received a malformed for statement";
   const persists = yieldFrameStatementSuspends(declaration, index);
   const position = persists ? `frame->_z_stage1_for_${index}` : `_z_stage1_for_${index}`;
+  let item = `${position}_binding`;
+  if (statement.itemInPlace) {
+    let place = TextBuffer();
+    try appendCollectionLoopElement(inout place, declaration, index, position);
+    item = place.finish();
+  }
   let scoped = copy declaration;
   let macros = Array<String>();
   if (persists) {
     scoped.asyncFrameBindings.push(copy statement.name);
     macros.push(frameBindingMacroName(statement.name));
-    output.append(`#pragma push_macro("${macros[0]}")\n#undef ${macros[0]}\n#define ${macros[0]} (${position}_binding)\n`);
+    output.append(`#pragma push_macro("${macros[0]}")\n#undef ${macros[0]}\n#define ${macros[0]} (${item})\n`);
     // An object pattern's bindings read the element's fields.
     for (const label of statement.labels) {
       const boundName = forFieldBindingName(label);
       if (boundName.byteLength == 0) continue;
       const macro = frameBindingMacroName(boundName);
-      output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} (${position}_binding.${patternFieldName(statement, label)})\n`);
+      output.append(`#pragma push_macro("${macro}")\n#undef ${macro}\n#define ${macro} ((${item}).${patternFieldName(statement, label)})\n`);
       scoped.asyncFrameBindings.push(boundName);
       macros.push(macro);
     }
@@ -16178,9 +16252,12 @@ function appendFrameCollectionLoop(
   output.append(`; ${position} += 1) {\n`);
   appendIndent(inout output, depth + 1);
   if (persists) {
-    output.append(`${position}_binding = `);
-    try appendCollectionLoopElement(inout output, declaration, index, position);
-    output.append(";\n");
+    if (!statement.itemInPlace) {
+      output.append(`${item} = `);
+      try appendCollectionLoopElement(inout output, declaration, index, position);
+      output.append(";");
+    }
+    output.append("\n");
     match (heldItemCleanup(statement, index)) {
       some(held) => {
         appendIndent(inout output, depth + 1);
@@ -16601,7 +16678,7 @@ function appendYieldFrameHelpers(
     // scopes' handles, and the scopes its locals created.
     const ownsChildren = hasSpawns || scopeHandleNames.length > 0 || ownedScopes.length > 0
       || yieldFrameHasAttemptedScope(source);
-    let declaration = copy source;
+    let declaration = framedBody(source);
     // The frame holds its own statements' locals, not a closure's.
     const held = frameHeldLocals(source);
     for (const parameter of source.parameters) {
@@ -17397,7 +17474,7 @@ function appendYieldFrameDriver(
     some(_) => output.append(", self");
     none => {}
   }
-  appendYieldFrameArguments(inout output, program, declaration.parameters);
+  appendYieldFrameArguments(inout output, program, declaration.parameters, true);
   output.append(`);\n  z_stage1_async_enqueue(${executor}, invocation.task);\n  while (!invocation.task->completed) { if (!z_stage1_async_drive_one(${executor})) abort(); }\n`);
   if (declaration.returnType.kind != LoweredTypeKind.voidType) {
     const resultType = try cType(declaration.returnType);
@@ -19139,7 +19216,7 @@ function appendCallableOwnerHelpers(
           output.append(") {\n  (void)context;\n  return _z_stage1_yield_");
           appendCSymbolName(inout output, expression.value);
           output.append("_start(executor");
-          appendYieldFrameArguments(inout output, program, functionType.parameters);
+          appendYieldFrameArguments(inout output, program, functionType.parameters, false);
           output.append(");\n}\n");
           if (successStart.byteLength > 0) {
             try appendAsyncSuccessTask(inout output, program, functionType.returnType,
@@ -19403,9 +19480,7 @@ function appendCallableOwnerHelpers(
           output.append("  task->completed = true;\n}\n\n");
         }
         if (directMainDelay) {
-          const delayDeclaration = view program.functions[
-            directMainDelayIndex
-          ];
+          const delayDeclaration = framedBody(program.functions[directMainDelayIndex]);
           try appendAsyncStoredParameterMacros(
             inout output,
             delayDeclaration,
@@ -20735,6 +20810,7 @@ function appendCallableOwnerHelpers(
             parameter = 0;
             while (parameter < functionType.parameters.length) {
               if (parameter > 0) output.append(", ");
+              if (plainTakesObject(functionType.parameters[parameter])) output.append("*");
               appendCBindingName(
                 inout output,
                 functionType.parameters[parameter].name
@@ -21142,6 +21218,7 @@ function appendCallableOwnerHelpers(
           parameter = 0;
           while (parameter < functionType.parameters.length) {
             if (parameter > 0) output.append(", ");
+            if (plainTakesObject(functionType.parameters[parameter])) output.append("*");
             appendCBindingName(
               inout output,
               functionType.parameters[parameter].name
@@ -22541,6 +22618,7 @@ function appendAsyncMethodAwaitHelpers(
         blockingParameter = 0;
         while (blockingParameter < functionType.parameters.length) {
           output.append(", ");
+          if (plainTakesObject(functionType.parameters[blockingParameter])) output.append("*");
           appendCBindingName(inout output, functionType.parameters[blockingParameter].name);
           blockingParameter = blockingParameter + 1;
         }
@@ -22691,7 +22769,7 @@ function appendAsyncMethodAwaitHelpers(
           expressionIndex
         );
         output.append("_task;\n\n");
-        const delayDeclaration = view program.functions[delayMethodIndex];
+        const delayDeclaration = framedBody(program.functions[delayMethodIndex]);
         let receiverLiveFlag = "";
         if (consumingStructReceiver) {
           for (const flag of delayDeclaration.liveFlags) {
@@ -23818,7 +23896,7 @@ function appendAsyncMethodAwaitHelpers(
       output.append("(frame->receiver");
       parameter = 0;
       while (parameter < functionType.parameters.length) {
-        output.append(", frame->_z_argument");
+        output.append(plainTakesObject(functionType.parameters[parameter]) ? ", *frame->_z_argument" : ", frame->_z_argument");
         output.append(`${parameter}`);
         parameter = parameter + 1;
       }

@@ -4579,7 +4579,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "}",
     "async function main(): i32 {",
     "  const kind = Kind.plain;",
-    "  const read = async (): i32 => match (kind) {",
+    "  const read = async move (): i32 => match (kind) {",
     "    plain => 0;",
     "    sized(n) => n;",
     "  };",
@@ -4592,7 +4592,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   });
   assert.equal(asyncClosureMatchBuild.status, 1, asyncClosureMatchBuild.stderr);
   assert.ok(asyncClosureMatchBuild.stderr.includes(
-    `${asyncClosureMatch}:7:33: error[Z1000]: a match value is not executable here in the native compiler yet`,
+    `${asyncClosureMatch}:7:38: error[Z1000]: a match value is not executable here in the native compiler yet`,
   ), asyncClosureMatchBuild.stderr);
   // A closure lowered as a block inside an expression closure keeps its
   // captures: the outer closure forwards them. Stage 0 refuses closures in
@@ -5389,13 +5389,16 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // Values where programs put them: a call's list taken apart or indexed, a
   // function value called where it is made, a name its own `match` reuses,
   // `return f();` where `f` gives nothing, and types spelled as aliases.
-  const everydayFixture = resolve(projectRoot, "tests/fixtures/native-everyday-values");
-  const everydayRun = spawnSync(driver, ["run", `${everydayFixture}.zs`], {
-    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
-  });
-  assert.equal(everydayRun.status, 0, everydayRun.stderr);
-  assert.equal(everydayRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
-    readFileSync(`${everydayFixture}.txt`, "utf8"));
+  // Then what an async function and a generator still read after a wait: found
+  // values, what lent closures read, and Objective-C objects and C++ values.
+  for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp"]) {
+    const fixture = resolve(projectRoot, "tests/fixtures", name);
+    const run = spawnSync(driver, ["run", `${fixture}.zs`], {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), readFileSync(`${fixture}.txt`, "utf8"));
+  }
   // `viewBytes` looks at part of a text without copying it, and a function can
   // return such a view: Stage 0 has neither. Its range is checked as the one
   // of `copyBytes` is.
@@ -17143,6 +17146,38 @@ test("checks and runs overloaded functions through the standalone native driver"
       [':3:15: error: a value of type "i32" is not callable']],
     ["function pair(): i32[2] { return [1, 2]; }\nfunction main(): i32 {\n  for (const n of pair()) { return n; }\n  return 0;\n}",
       [":3:23: error[Z0310]: for...of requires stored collection storage"]],
+    // Another holder of a shelf can change it while a match on one of its
+    // texts waits.
+    [['import { Map } from "std/collections";', 'import { delay } from "std/time";',
+      "class Shelf { titles: Map<i32, String>; }", "async function show(shelf: Shelf): usize {",
+      "  match (shelf.titles.get(1)) {", "    some(title) => {", "      await delay(1);", "      return title.byteLength;",
+      "    }", "    none => return 0;", "  }", "}", "function main(): i32 { return 0; }"].join("\n"),
+      [':7:7: error[Z0704]: cannot await while view "title" is live; it was found through a class reference']],
+    // A stored closure that reads what is around it, where its function waits.
+    ...([
+      ['import { delay } from "std/time";', "async function run(): i32 {", "await delay(1); return read();"],
+      ['import { delay } from "std/time";\nasync function one(): i32 { return 1; }', "async function run(): i32 {",
+        "const next = await one(); return read() + next;"],
+      ['import { Generator } from "std/iteration";', "function run(): Generator<i32> {", "yield 1; yield read();"],
+    ] as const).map(([header, signature, rest]): [string, string[]] =>
+      [`${header}\n${signature}\n  let total: i32 = 1;\n  const read = (): i32 => total;\n  ${rest}\n}\nfunction main(): i32 { return 0; }`,
+        ['error[Z0700]: closure "read" borrows what is around it, which an async function or a generator cannot keep while it waits; write it with `move`, or where it is passed']]),
+    // An async closure is no different: it would keep what "total" was.
+    [["async function main(): i32 {", "  let total: i32 = 1;", "  const read = async (): i32 => total;", "  total = 42;",
+      "  return await read();", "}"].join("\n"),
+      [':3:9: error[Z0700]: closure "read" borrows what is around it, which an async function or a generator cannot keep while it waits; write it with `move`, or where it is passed']],
+    // What a waiting frame can't keep yet, and the generator it can't run.
+    [['import Foundation from "Foundation/Foundation.h";', 'import { Generator } from "std/iteration";',
+      "struct Row { list: Foundation.NSArray; }", "function find(): Option<Row> { return Option.none; }",
+      "function each(): Generator<usize> {", "  match (find()) { some(row) => { yield 1; yield row.list.count; } none => {} }", "}",
+      "function main(): i32 { return 0; }"].join("\n"),
+      [':6:25: error[Z1000]: a match arm that waits cannot keep "row", a value with an Objective-C object in it, in the native compiler yet']],
+    [['import { Generator } from "std/iteration";', "class Box {", "  count: i32;",
+      "  function each(): Generator<i32> { yield this.count; }", "}", "function main(): i32 { return 0; }"].join("\n"),
+      [':4:3: error[Z0700]: generator method "each" is not executable in the native compiler yet; write a generator function that takes the value as a parameter']],
+    [['import { Generator } from "std/iteration";', "function main(): i32 {",
+      "  const each: () => Generator<i32> = move (): Generator<i32> => { yield 1; };", "  return 0;", "}"].join("\n"),
+      ["error[Z0700]: a closure that yields is not executable in the native compiler yet; write a generator function"]],
     // `thread` and `scheduler` have only their own members, and no value
     // holds the executor `thread.main`.
     ...([

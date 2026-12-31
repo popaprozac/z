@@ -1,0 +1,18 @@
+twice
+4 2
+4 2 42 2
+7 13 26
+list of 2
+list of 3
+made 4
+nothing was made
+count 2
+count 0
+number 4
+number 5
+a tag with a name on the heap 1
+short 2
+1 a tag with a name on the heap
+2 short
+seven 7
+rows 60
