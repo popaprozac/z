@@ -712,6 +712,8 @@ function offerStandardModule(in header: String, inout matches: Matches): void {
     offerCall(inout matches, "readBytes", "(in path: String): Array<u8> throws String");
     offerCall(inout matches, "writeText", "(in path: String, in text: String): void throws String");
     offerCall(inout matches, "writeBytes", "(in path: String, in bytes: Slice<u8>): void throws String");
+    offerCall(inout matches, "saveText", "(in path: String, in text: String): void throws String  // over a file, keeping its permissions");
+    offerCall(inout matches, "saveBytes", "(in path: String, in bytes: Array<u8>): void throws String  // over a file, keeping its permissions");
     offerCall(inout matches, "replace", "(in source: String, in destination: String): void throws String  // atomic");
     offerCall(inout matches, "exists", "(in path: String): boolean");
     offerCall(inout matches, "isDirectory", "(in path: String): boolean");

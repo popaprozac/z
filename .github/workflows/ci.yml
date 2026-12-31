@@ -317,6 +317,27 @@ jobs:
           EXPECTED
           grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/replace.txt" | diff "$RUNNER_TEMP/replace-expected.txt" -
 
+          # A saved file keeps its permissions and tags, on Windows its
+          # attributes and streams.
+          (cd tests/fixtures && timeout 60 "$z" run native-fs-save.zs | tr -d '\r' | tee "$RUNNER_TEMP/save.txt")
+          cat > "$RUNNER_TEMP/save-expected.txt" <<'EXPECTED'
+          new file: saved, now first
+          like a written one: true
+          old file: saved, now second, details kept true
+          through a link: saved, now third, details kept true
+          link to nowhere: failed, still links true
+          held open: saved, now fourth, details kept true
+          read-only file: failed, now locked
+          folder: failed
+          in no folder: failed
+          empty path: failed
+          bytes: 3, 0 255 10
+          empty text: saved, now ""
+          files: dangling.txt folder link.txt locked.txt new.txt old.txt written.txt
+          cleanup: true
+          EXPECTED
+          grep -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/save.txt" | diff "$RUNNER_TEMP/save-expected.txt" -
+
           # Objects in COM's shape, written in C, whose text is UTF-16 on Windows,
           # byte buffers whose lengths C keeps in several integer types, C's
           # `long`, whose width depends on the platform, values named after words

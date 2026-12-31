@@ -5472,9 +5472,44 @@ path disappears and an existing destination names the source contents. It
 throws a typed `String` OS failure rather than silently copying across
 filesystems. On Windows, where a virus scanner or another program can hold a
 file open for a moment, the native compiler retries a refused replacement for
-about a second before it throws. Atomic replacement prevents a partial-file observer; callers that
-need persistence across abrupt power loss still require a future explicit
-durability/synchronization API.
+about a second before it throws. The result has the permissions and tags of the
+source, and a power loss right after it can leave the destination incomplete.
+To change a file that belongs to a person, use `fs.saveText`.
+
+`fs.saveText(path, text)` and `fs.saveBytes(path, bytes)` save over a file
+(native compiler only):
+
+```z
+import fs from "std/fs";
+
+function rename(in path: String, in name: String): void throws String {
+  try fs.saveText(path, `name = ${name}\n`);
+}
+```
+
+The file holds its old text or the new one, whole, also after a crash or a
+power loss. The text goes to a second file in the same folder, named
+`.z-save-` and a number, which then takes the old one's place.
+
+- The file keeps what it has besides its text: permissions, access rules and
+  tags (extended attributes, on Windows streams), its owner on macOS and Linux,
+  and its creation date on macOS and Windows. The second file gets the access
+  rules before the text, so nobody reads the text who couldn't read the file.
+  If the permissions or tags can't be kept, the call throws.
+- A file that isn't there is created as `fs.writeText` creates it.
+- A read-only file, a directory and a device are refused.
+- A symbolic link stays, and the file it names is saved. A link to nowhere is
+  refused.
+- After an error the old file is as it was, and the second one is gone. A
+  program that is stopped in the middle can leave the second one behind.
+- On Windows a refused swap is retried as `fs.replace` does. If the system
+  fails after it removed the old file, the error says that the new one is still
+  beside it.
+
+The folder has to allow new files, which `fs.writeText` doesn't need for a file
+that is there. Other names of the same file (hard links) keep the old text. On
+Linux a label that the system gives, such as SELinux's, is the one for a new
+file.
 
 `fs.list`, `fs.delete`, and `fs.deleteTree` list a directory and remove files
 (native compiler only):
