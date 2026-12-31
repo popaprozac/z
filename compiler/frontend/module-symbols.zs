@@ -611,6 +611,19 @@ export function buildModuleSymbolIndices(
   return indices;
 }
 
+export function buildModuleLinks(in symbols: Array<ModuleSymbol>): Array<usize> {
+  let links = Array<usize>();
+  let index: usize = 0;
+  while (index < symbols.length) {
+    match (in symbols[index].targetModule) {
+      some(_) => links.push(index);
+      none => {}
+    }
+    index = index + 1;
+  }
+  return links;
+}
+
 // The index in `module.reexports` of the re-export named `name`, or
 // reexports.length.
 export function reexportSymbolIndex(in module: ResolvedModule, in name: String): usize {

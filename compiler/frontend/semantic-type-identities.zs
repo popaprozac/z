@@ -585,6 +585,13 @@ export function collectTypeIdentities(
   }
 }
 
+function linksToModule(in symbol: ModuleSymbol, moduleIndex: usize): boolean {
+  return match (in symbol.targetModule) {
+    some(target) => target == moduleIndex;
+    none => false;
+  };
+}
+
 function localTypeSpelling(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -594,47 +601,23 @@ function localTypeSpelling(
     0,
     modules[location.moduleIndex].symbols[location.symbolIndex].name.byteLength
   );
-  const targetNameLength = targetName.byteLength;
-  let symbolIndex: usize = 0;
-  while (symbolIndex < modules[moduleIndex].symbols.length) {
-    if (
-      moduleIndex == location.moduleIndex
-      && symbolIndex == location.symbolIndex
-    ) return targetName.copyBytes(0, targetNameLength);
-    if (modules[moduleIndex].symbols[symbolIndex].kind == ModuleSymbolKind.importedSymbol) {
-      match (in modules[moduleIndex].symbols[symbolIndex].targetModule) {
-        some(target) => {
-          if (
-            target == location.moduleIndex
-            && modules[moduleIndex].symbols[symbolIndex].importedName == targetName
-          ) return modules[moduleIndex].symbols[symbolIndex].name.copyBytes(
-            0,
-            modules[moduleIndex].symbols[symbolIndex].name.byteLength
-          );
-        }
-        none => {}
-      }
-    }
-    symbolIndex = symbolIndex + 1;
+  const own = moduleIndex == location.moduleIndex;
+  for (const link of modules[moduleIndex].moduleLinks) {
+    if (own && link >= location.symbolIndex) break;
+    const symbol = view modules[moduleIndex].symbols[link];
+    if (symbol.kind != ModuleSymbolKind.importedSymbol || symbol.importedName != targetName) continue;
+    if (linksToModule(symbol, location.moduleIndex)) return copy symbol.name;
   }
-  symbolIndex = 0;
-  while (symbolIndex < modules[moduleIndex].symbols.length) {
-    if (modules[moduleIndex].symbols[symbolIndex].kind == ModuleSymbolKind.namespaceSymbol) {
-      match (in modules[moduleIndex].symbols[symbolIndex].targetModule) {
-        some(target) => {
-          if (target == location.moduleIndex) {
-            // A name the namespace does not show (a private trait in a
-            // public signature) keeps its hidden identity below.
-            match (visibleTypeLocation(modules, location.moduleIndex, moduleIndex, targetName)) {
-              some(_) => return `${modules[moduleIndex].symbols[symbolIndex].name}.${targetName}`;
-              none => {}
-            }
-          }
-        }
-        none => {}
-      }
+  if (own) return targetName;
+  for (const link of modules[moduleIndex].moduleLinks) {
+    const symbol = view modules[moduleIndex].symbols[link];
+    if (symbol.kind != ModuleSymbolKind.namespaceSymbol || !linksToModule(symbol, location.moduleIndex)) continue;
+    // A name the namespace does not show (a private trait in a public
+    // signature) keeps its hidden identity below.
+    match (visibleTypeLocation(modules, location.moduleIndex, moduleIndex, targetName)) {
+      some(_) => return `${symbol.name}.${targetName}`;
+      none => {}
     }
-    symbolIndex = symbolIndex + 1;
   }
   return `__z_module_${location.moduleIndex}_${targetName}`;
 }
