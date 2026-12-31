@@ -699,7 +699,9 @@ resumes when that poll returns. `thread.mainWakeDescriptor(): Option<i32>` is
 `none` off Linux, where the platform wakes the loop itself, and in a program
 whose `main` is async: that `main` drives main's executor itself, and a loop it
 runs is inside one of its polls, so native `z` wakes no host loop for it. Using
-either function gives the program a main executor.
+either function gives the program a main executor. A library gets one when its
+host initializes it on the main thread
+([C exports](c-exports.md#work-on-the-main-thread)).
 
 When no host loop owns the main thread, Z waits for its own work there. On
 macOS, in a program that imports foreign code (C, Objective-C, or Swift),

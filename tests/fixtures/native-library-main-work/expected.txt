@@ -1,0 +1,12 @@
+no main thread: 1
+started elsewhere: 1
+started: 1
+step 1
+step 2
+saved
+asked on main
+answer 7 (off main)
+stopped elsewhere: 1
+page closed
+stopped: 1
+stopped again: 1

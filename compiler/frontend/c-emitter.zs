@@ -18382,7 +18382,7 @@ function appendFunction(
     // async `main` drives main's executor itself, and a loop inside one of
     // its polls runs no main work, so it attaches none: wakes and timers
     // nothing services would only slow main's own polls.
-    output.append("  z_stage1_async_main_executor_start();\n  z_stage1_async_host_attach_main(z_stage1_main_executor);\n");
+    output.append(mainExecutorStart());
   }
   if (declaration.rawLanguage.byteLength > 0) {
     output.append("#line ");
@@ -29163,6 +29163,7 @@ function appendTestRunner(
     output.append("  (void)argc;\n");
     output.append("  (void)argv;\n");
   }
+  if (programUsesExecutorHop(program)) output.append(mainExecutorStart());
   output.append("  printf(\"running ");
   output.append(`${count}`);
   if (count == 1) output.append(" test\\n\");\n");
@@ -29479,6 +29480,40 @@ function appendEmbeddedRuntimeSignatures(
   output.append("_runtime_shutdown(void);\n");
 }
 
+// Work placed on `thread.main` runs on this executor: a program's `main`, its
+// test runner, and a library's initialization each start it on main.
+function mainExecutorStart(): String {
+  return "  z_stage1_async_main_executor_start();\n  z_stage1_async_host_attach_main(z_stage1_main_executor);\n";
+}
+
+// Whether a library's host must prove which thread is main: objects of the
+// library, or work it runs, belong to it.
+function embeddedRuntimeRequiresMainThread(
+  in program: LoweredProgram,
+  initializerRequiresMain: boolean
+): boolean {
+  return initializerRequiresMain
+    || programUsesExecutorBoundClasses(program)
+    || programUsesExecutorHop(program);
+}
+
+// A library's shutdown stops main's executor once nothing is left on it.
+function embeddedMainExecutorStop(in program: LoweredProgram, in prefix: String): String {
+  const timers = programUsesMainDelay(program) ? " && executor->timers == NULL" : "";
+  return `static bool z_embedded_runtime_${prefix}_stop_main(void) {
+  Z_AsyncExecutor *executor = z_stage1_main_executor;
+  z_stage1_async_external_lock(executor);
+  const bool idle = executor->head == NULL${timers}
+    && executor->external_completions == NULL && executor->active_external_callbacks == 0
+    && executor->posted_head == NULL && executor->cancellations == NULL;
+  z_stage1_async_external_unlock(executor);
+  if (idle) z_stage1_async_executor_destroy_external(executor);
+  return idle;
+}
+
+`;
+}
+
 function appendEmbeddedRuntimeDefinitions(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -29490,8 +29525,8 @@ function appendEmbeddedRuntimeDefinitions(
   const constant = embeddedRuntimeConstantPart(targetName);
   const requiresBoundReleaseEnqueue = initializerRequiresMain
     || programUsesExecutorBoundClasses(program);
-  const requiresMainThread = initializerRequiresMain
-    || programUsesExecutorBoundClasses(program);
+  const requiresMainThread = embeddedRuntimeRequiresMainThread(program, initializerRequiresMain);
+  const usesMainExecutor = programUsesExecutorHop(program);
   let initializerIndex = program.functions.length;
   if (initializerName.byteLength > 0) {
     let index: usize = 0;
@@ -29593,7 +29628,12 @@ ${rootThreadProof}  z_embedded_runtime_${prefix}_destroy_root();
     __atomic_store_n(&z_embedded_runtime_${prefix}.state, 0, __ATOMIC_RELEASE);
     return ${constant}_RUNTIME_INVALID_CONFIG;
   }
-  if (!config->is_main_thread(config->context)) {
+  bool on_main_thread = config->is_main_thread(config->context);
+#if defined(__APPLE__)
+  // Only the system's main thread can run AppKit and the main queue.
+  if (pthread_main_np() == 0) on_main_thread = false;
+#endif
+  if (!on_main_thread) {
     __atomic_store_n(&z_embedded_runtime_${prefix}.state, 0, __ATOMIC_RELEASE);
     return ${constant}_RUNTIME_WRONG_THREAD;
   }
@@ -29607,6 +29647,33 @@ ${rootThreadProof}  z_embedded_runtime_${prefix}_destroy_root();
   if (requiresMainThread) {
     pendingReleaseThreadProof = `  if (z_embedded_runtime_${prefix}.is_main_thread == NULL
       || !z_embedded_runtime_${prefix}.is_main_thread(z_embedded_runtime_${prefix}.context)) abort();
+`;
+  }
+  let mainHelpers = "";
+  let startMain = "";
+  let shutdownThreadProof = "";
+  let stopMain = "";
+  if (usesMainExecutor) {
+    mainHelpers = embeddedMainExecutorStop(program, prefix);
+    // Before the root is made, which may already schedule work on main.
+    startMain = mainExecutorStart();
+    shutdownThreadProof = `    if (!z_stage1_async_is_main_thread()) return ${constant}_RUNTIME_WRONG_THREAD;
+    if (z_stage1_main_executor_polls != 0) return ${constant}_RUNTIME_BUSY;
+`;
+    if (hasRoot) {
+      // Jobs the root's scopes cancelled may still be unwinding, and the host
+      // can no longer call an export that drains them. A job that enters the
+      // runtime meanwhile finds it draining, which aborts instead of waiting
+      // for this shutdown.
+      stopMain = `  __atomic_store_n(&z_embedded_runtime_${prefix}.state, 4, __ATOMIC_RELEASE);
+  while (z_stage1_async_run_one(z_stage1_main_executor)) {}
+  __atomic_store_n(&z_embedded_runtime_${prefix}.state, 3, __ATOMIC_RELEASE);
+`;
+    }
+    stopMain = `${stopMain}  if (!z_embedded_runtime_${prefix}_stop_main()) {
+    __atomic_store_n(&z_embedded_runtime_${prefix}.state, ${drainingState}, __ATOMIC_RELEASE);
+    return ${activeCallbackStatus};
+  }
 `;
   }
   appendEmbeddedRuntimeTypes(
@@ -29685,8 +29752,7 @@ static void z_embedded_runtime_${prefix}_enqueue_release(
   );
 }
 
-${rootHelpers}
-
+${rootHelpers}${mainHelpers}
 static Z_ForeignThreadEntry z_embedded_runtime_${prefix}_enter(void) {
   for (;;) {
     uint8_t state = __atomic_load_n(&z_embedded_runtime_${prefix}.state, __ATOMIC_ACQUIRE);
@@ -29737,7 +29803,7 @@ ${initializerValidation}  z_embedded_runtime_${prefix}.context = config == NULL 
     : z_embedded_runtime_${prefix}_enqueue_release;
   z_foreign_runtime_retain = z_embedded_runtime_${prefix}_retain;
   z_foreign_runtime_release = z_embedded_runtime_${prefix}_release;
-${initializeRoot}  __atomic_store_n(&z_embedded_runtime_${prefix}.state, 1, __ATOMIC_RELEASE);
+${startMain}${initializeRoot}  __atomic_store_n(&z_embedded_runtime_${prefix}.state, 1, __ATOMIC_RELEASE);
   return ${constant}_RUNTIME_OK;
 }
 
@@ -29752,7 +29818,7 @@ Z_API ${prefix}_runtime_status ${prefix}_runtime_shutdown(void) {
         && __atomic_load_n(&z_embedded_runtime_${prefix}.active_callbacks, __ATOMIC_ACQUIRE) != 0) {
       return ${constant}_RUNTIME_DRAINING;
     }
-    uint8_t expected = previous;
+${shutdownThreadProof}    uint8_t expected = previous;
     if (__atomic_compare_exchange_n(
       &z_embedded_runtime_${prefix}.state,
       &expected,
@@ -29770,7 +29836,7 @@ ${shutdownRoot}  if (__atomic_load_n(&z_embedded_runtime_${prefix}.active_callba
     __atomic_store_n(&z_embedded_runtime_${prefix}.state, ${drainingState}, __ATOMIC_RELEASE);
     return ${activeCallbackStatus};
   }
-  z_foreign_runtime_release = NULL;
+${stopMain}  z_foreign_runtime_release = NULL;
   z_foreign_runtime_retain = NULL;
   z_foreign_runtime_enqueue = NULL;
   z_foreign_runtime_context = NULL;
@@ -35740,6 +35806,11 @@ function emitLoweredC(
     || programUsesThreadBoundBlocks(program)) {
     output.append("#if defined(__APPLE__)\n#include <dispatch/dispatch.h>\n#endif\n");
   }
+  if (embeddedRuntimeName.byteLength > 0
+    && embeddedRuntimeRequiresMainThread(program, runtimeInitializerRequiresMain)) {
+    // Initialization asks macOS whether it runs on the main thread.
+    output.append("#if defined(__APPLE__)\n#include <pthread.h>\n#endif\n");
+  }
   if (usesSleep || usesMainDelay) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#endif\n#include <time.h>\n");
   }
@@ -37576,13 +37647,13 @@ function emitLoweredCHeader(
   output.append("#include <stdbool.h>\n#include <stdint.h>\n\n");
   output.append("#ifndef Z_API\n#define Z_API\n#endif\n\n");
   if (embeddedRuntimeName.byteLength > 0) {
-    const requiresExecutorRuntime = runtimeInitializerRequiresMain
+    const requiresReleaseEnqueue = runtimeInitializerRequiresMain
       || programUsesExecutorBoundClasses(program);
     appendEmbeddedRuntimeTypes(
       inout output,
       embeddedRuntimeName,
-      requiresExecutorRuntime,
-      requiresExecutorRuntime
+      requiresReleaseEnqueue,
+      embeddedRuntimeRequiresMainThread(program, runtimeInitializerRequiresMain)
     );
   }
   let emittedTypes = Array<String>();

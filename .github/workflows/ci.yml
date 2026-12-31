@@ -345,6 +345,14 @@ jobs:
             grep -a -v -e '^compiled' -e '^cache hit' "$RUNNER_TEMP/calls.txt" | diff "$RUNNER_TEMP/calls-expected.txt" -
           fi
 
+          # A library's work on the main thread, run by its host's loop.
+          (
+            cd tests/fixtures/native-library-main-work
+            "$z" build .
+            clang -std=c11 -Wall -Wextra -Werror -I build -I . consumer.c -L build -lmainwork -o build/consumer
+            timeout 60 build/consumer | tr -d '\r' | diff <(tr -d '\r' < expected.txt) -
+          )
+
           cd examples/interop/c/z-export
           "$z" build .
           clang -std=c11 -Wall -Wextra -Werror -I build consumer.c -L build -lzmath -o build/consumer

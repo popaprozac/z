@@ -9616,12 +9616,13 @@ test("bootstraps a fixed-point native z executable for local use", () => {
   );
   assert.equal(mainThreadTests.status, 1, mainThreadTests.stderr);
   assert.equal(mainThreadTests.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "").replace(/^.*(?=native-main-thread-tests\.zs:)/m, ""), [
-    "running 3 tests",
+    "running 4 tests",
     "test a main-thread class in a test ... ok",
     "test an ordinary test beside it ... ok",
     "test a failing main-thread test ... FAILED",
-    "native-main-thread-tests.zs:32:3: expected main to equal other",
-    "test result: FAILED. 2 passed; 1 failed", "",
+    "native-main-thread-tests.zs:34:3: expected main to equal other",
+    "test a worker that asks main ... asked main", "ok",
+    "test result: FAILED. 3 passed; 1 failed", "",
   ].join("\n"));
   const mainThreadTestFile = resolve(directory, "main-thread-test.zs");
   for (const [attribute, message] of [
