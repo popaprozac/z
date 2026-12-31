@@ -7524,13 +7524,25 @@ function appendCleanupCopies(
   }
 }
 
-function appendStatementCleanupCopies(
+// What a body owns at one of its points, oldest first. A `break` or a
+// `continue` releases what the pass took since `passStart`; a `select`, what
+// its value construct took since `valueStart`; a `return`, everything.
+struct OwnerStack {
+  cleanups: Array<LoweredCleanup>;
+  passStart: usize = 0;
+  valueStart: usize = 0;
+}
+
+function appendStatementCleanupsSince(
   inout statements: Array<LoweredStatement>,
   index: usize,
-  in cleanups: Array<LoweredCleanup>
+  in cleanups: Array<LoweredCleanup>,
+  start: usize
 ): void {
-  for (const cleanup of cleanups) {
-    statements[index].cleanups.push(copyCleanup(cleanup));
+  let position = start;
+  while (position < cleanups.length) {
+    statements[index].cleanups.push(copyCleanup(cleanups[position]));
+    position = position + 1;
   }
 }
 
@@ -7683,19 +7695,14 @@ function planNestedPreludeSequence(
   in ownerName: String,
   sourceIndex: usize,
   in roots: Array<usize>,
-  in inherited: Array<LoweredCleanup>,
+  in owners: OwnerStack,
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
   inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean,
-  insideLoop: boolean,
-  in loopCleanups: Array<LoweredCleanup>,
-  insideValue: boolean,
-  in valueCleanups: Array<LoweredCleanup>
+  forceMoveLiveGuards: boolean
 ): Array<LoweredCleanup> throws String {
-  let active = Array<LoweredCleanup>();
-  appendCleanupCopies(inout active, inherited);
+  let active = copy owners;
   let finalCleanups = Array<LoweredCleanup>();
   let rootPosition: usize = 0;
   while (rootPosition + 1 < roots.length) {
@@ -7710,11 +7717,7 @@ function planNestedPreludeSequence(
           != LoweredStatementKind.tryStatement
       ) throw "native cleanup planning received a malformed nested try prelude";
       const loweredTry = statements[local].children[0];
-      appendStatementCleanupCopies(
-        inout statements,
-        loweredTry,
-        active
-      );
+      appendStatementCleanupsSince(inout statements, loweredTry, active.cleanups, 0);
     } else if (
       loweredStatementHasLabel(statements[local], "nested-conditional")
     ) {
@@ -7746,28 +7749,20 @@ function planNestedPreludeSequence(
           branchRoots,
           active,
           expressions, moveIndex, inout statements, inout liveFlags,
-          forceMoveLiveGuards, insideLoop, loopCleanups,
-          insideValue,
-          valueCleanups
+          forceMoveLiveGuards
         );
-        appendStatementCleanupCopies(
-          inout statements,
-          branch,
-          branchCleanups
-        );
+        appendStatementCleanupsSince(inout statements, branch, branchCleanups, 0);
       }
     } else if (loweredStatementHasLabel(statements[local], "nested-match")) {
       const loweredMatch = statements[local].children[0];
       try planCleanupStatement(program, importedTypes, evidence, arena,
         ownerName, sourceIndex, loweredMatch, active, expressions, moveIndex,
-        inout statements, inout liveFlags, forceMoveLiveGuards, insideLoop,
-        loopCleanups, insideValue, valueCleanups);
+        inout statements, inout liveFlags, forceMoveLiveGuards);
     } else if (loweredStatementHasLabel(statements[local], "nested-scope")) {
       // The scope's body is planned with its local, as a whole initializer's is.
       try planCleanupStatement(program, importedTypes, evidence, arena,
         ownerName, sourceIndex, local, active, expressions, moveIndex,
-        inout statements, inout liveFlags, forceMoveLiveGuards, insideLoop,
-        loopCleanups, insideValue, valueCleanups);
+        inout statements, inout liveFlags, forceMoveLiveGuards);
     } else if (loweredStatementHasLabel(statements[local], "nested-spill")) {
       // An operand run ahead of a match value: a local with its initializer.
     } else {
@@ -7788,7 +7783,7 @@ function planNestedPreludeSequence(
             type: move ownedType,
             guard: "",
           });
-          active.push(copyCleanup(cleanup));
+          active.cleanups.push(copyCleanup(cleanup));
           if (!loweredStatementHasLabel(statements[local], "transferred")) {
             finalCleanups.push(move cleanup);
           }
@@ -7810,16 +7805,12 @@ function planMatchCleanup(
   in ownerName: String,
   sourceIndex: usize,
   loweredIndex: usize,
-  in live: Array<LoweredCleanup>,
+  in owners: OwnerStack,
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
   inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean,
-  insideLoop: boolean,
-  in loopCleanups: Array<LoweredCleanup>,
-  insideValue: boolean,
-  in valueCleanups: Array<LoweredCleanup>
+  forceMoveLiveGuards: boolean
 ): void throws String {
   match (in source) {
     some(syntax) => {
@@ -7837,7 +7828,7 @@ function planMatchCleanup(
             consuming
             && tree.nodes[subject].kind == ExpressionKind.identifierExpression
           ) {
-            for (const cleanup of live) {
+            for (const cleanup of owners.cleanups) {
               if (cleanup.name == tree.nodes[subject].value) {
                 statements[loweredIndex].liveFlag = cleanup.guard.copyBytes(
                   0,
@@ -7858,19 +7849,14 @@ function planMatchCleanup(
             for (const bodyIndex of statements[loweredArm].children) {
               loweredRoots.push(bodyIndex);
             }
-            let armLive = Array<LoweredCleanup>();
-            appendCleanupCopies(inout armLive, live);
-            let patternCleanups = Array<LoweredCleanup>();
+            let armOwners = copy owners;
+            const armStart = armOwners.cleanups.length;
             match (heldPlaceCleanup(statements[loweredIndex], expressions)) {
-              some(held) => {
-                armLive.push(copyCleanup(held));
-                patternCleanups.push(move held);
-              }
+              some(held) => armOwners.cleanups.push(move held);
               none => {}
             }
             if (statements[loweredArm].marksRead) {
-              armLive.push(readMarkCleanup(loweredArm));
-              patternCleanups.push(readMarkCleanup(loweredArm));
+              armOwners.cleanups.push(readMarkCleanup(loweredArm));
             }
             if (statements[loweredArm].matchBindingNeedsCleanup) {
               const payloadType = match (in statements[loweredArm].type) {
@@ -7910,13 +7896,11 @@ function planMatchCleanup(
                 }));
               }
               if (!moved || guard.byteLength > 0) {
-                const cleanup = LoweredCleanup({
+                armOwners.cleanups.push(LoweredCleanup({
                   name: move bindingName,
                   type: move payloadType,
                   guard: move guard,
-                });
-                armLive.push(copyCleanup(cleanup));
-                patternCleanups.push(move cleanup);
+                }));
               }
             }
             if (
@@ -7931,21 +7915,13 @@ function planMatchCleanup(
                 none => throw "native cleanup planning lost a wildcard match subject type";
               };
               if (moduleTypeNeedsCleanup(program, importedTypes, matchType)) {
-                const cleanup = LoweredCleanup({
+                armOwners.cleanups.push(LoweredCleanup({
                   name: `_z_stage1_match_${loweredIndex}`,
                   type: move matchType,
                   guard: "",
-                });
-                armLive.push(copyCleanup(cleanup));
-                patternCleanups.push(move cleanup);
+                }));
               }
             }
-            let armLoopCleanups = Array<LoweredCleanup>();
-            appendCleanupCopies(inout armLoopCleanups, loopCleanups);
-            if (insideLoop) appendCleanupCopies(inout armLoopCleanups, patternCleanups);
-            let armValueCleanups = Array<LoweredCleanup>();
-            appendCleanupCopies(inout armValueCleanups, valueCleanups);
-            if (insideValue) appendCleanupCopies(inout armValueCleanups, patternCleanups);
             const introduced = try planCleanupSequence(
               program,
               importedTypes,
@@ -7954,16 +7930,12 @@ function planMatchCleanup(
               ownerName,
               sourceRoots,
               loweredRoots,
-              armLive,
+              armOwners,
               expressions,
               moveIndex,
               inout statements,
               inout liveFlags,
-              forceMoveLiveGuards,
-              insideLoop,
-              armLoopCleanups,
-              insideValue,
-              armValueCleanups
+              forceMoveLiveGuards
             );
             // A `select` that left the arm's block early lands after the
             // block, so the arm ends there whatever the block's last statement.
@@ -7976,14 +7948,8 @@ function planMatchCleanup(
               || (sequenceFallsThrough(arena, sourceRoots)
                 && loweredSequenceFallsThrough(statements, loweredRoots))
             ) {
-              for (const cleanup of patternCleanups) {
-                statements[loweredArm].cleanups.push(copyCleanup(cleanup));
-              }
-              appendStatementCleanupCopies(
-                inout statements,
-                loweredArm,
-                introduced
-              );
+              appendStatementCleanupsSince(inout statements, loweredArm, armOwners.cleanups, armStart);
+              appendStatementCleanupsSince(inout statements, loweredArm, introduced, 0);
             }
             armPosition = armPosition + 1;
           }
@@ -8018,16 +7984,12 @@ function planCleanupStatement(
   in ownerName: String,
   sourceIndex: usize,
   loweredIndex: usize,
-  in live: Array<LoweredCleanup>,
+  in owners: OwnerStack,
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
   inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean,
-  insideLoop: boolean,
-  in loopCleanups: Array<LoweredCleanup>,
-  insideValue: boolean,
-  in valueCleanups: Array<LoweredCleanup>
+  forceMoveLiveGuards: boolean
 ): void throws String {
   if (
     statements[loweredIndex].kind == LoweredStatementKind.blockStatement
@@ -8042,32 +8004,6 @@ function planCleanupStatement(
     if (statements[loweredIndex].children.length < 2) {
       throw "native cleanup planning received an empty nested try block";
     }
-    // Nor has a `view` that the statement makes started its reads.
-    let notStarted = Array<String>();
-    let made = Array<usize>();
-    collectStatementTree(statements, Array<usize>(loweredIndex), inout made);
-    for (const local of made) {
-      if (statements[local].kind == LoweredStatementKind.localStatement && statements[local].marksRead) {
-        notStarted.push(readMarkName(local));
-      }
-    }
-    let preludeLive = Array<LoweredCleanup>();
-    for (const cleanup of live) {
-      if (cleanup.endsRead && containsString(notStarted, cleanup.name)) continue;
-      if (
-        arena.nodes[sourceIndex].kind == StatementKind.variableStatement
-        && cleanup.name == arena.nodes[sourceIndex].name
-      ) continue;
-      // Nor does a pattern's prelude own the fields the pattern will bind.
-      let bound = false;
-      if (arena.nodes[sourceIndex].kind == StatementKind.destructureStatement) {
-        for (const binding of arena.nodes[sourceIndex].objectBindings) {
-          if (binding.bindingName == cleanup.name) bound = true;
-        }
-      }
-      if (bound) continue;
-      preludeLive.push(copyCleanup(cleanup));
-    }
     let normalizedRoots = Array<usize>();
     for (const child of statements[loweredIndex].children) {
       normalizedRoots.push(child);
@@ -8077,23 +8013,12 @@ function planCleanupStatement(
       importedTypes,
       evidence, arena, ownerName, sourceIndex,
       normalizedRoots,
-      preludeLive,
+      owners,
       expressions, moveIndex, inout statements, inout liveFlags,
-      forceMoveLiveGuards, insideLoop, loopCleanups,
-      insideValue,
-      valueCleanups
+      forceMoveLiveGuards
     );
-    let finalLive = Array<LoweredCleanup>();
-    appendCleanupCopies(inout finalLive, live);
-    appendCleanupCopies(inout finalLive, finalTemporaryCleanups);
-    // A `break`, a `continue`, or a `select` in the statement leaves the
-    // temporaries behind as a `return` does.
-    let finalLoopCleanups = Array<LoweredCleanup>();
-    appendCleanupCopies(inout finalLoopCleanups, loopCleanups);
-    if (insideLoop) appendCleanupCopies(inout finalLoopCleanups, finalTemporaryCleanups);
-    let finalValueCleanups = Array<LoweredCleanup>();
-    appendCleanupCopies(inout finalValueCleanups, valueCleanups);
-    if (insideValue) appendCleanupCopies(inout finalValueCleanups, finalTemporaryCleanups);
+    let finalOwners = copy owners;
+    appendCleanupCopies(inout finalOwners.cleanups, finalTemporaryCleanups);
     const finalStatement = statements[loweredIndex].children[
       statements[loweredIndex].children.length - 1
     ];
@@ -8105,40 +8030,32 @@ function planCleanupStatement(
       ownerName,
       sourceIndex,
       finalStatement,
-      finalLive,
+      finalOwners,
       expressions,
       moveIndex,
       inout statements,
       inout liveFlags,
-      forceMoveLiveGuards,
-      insideLoop,
-      finalLoopCleanups,
-      insideValue,
-      finalValueCleanups
+      forceMoveLiveGuards
     );
     if (loweredSequenceFallsThrough(
       statements,
       statements[loweredIndex].children
-    )) appendStatementCleanupCopies(
-      inout statements,
-      loweredIndex,
-      finalTemporaryCleanups
-    );
+    )) appendStatementCleanupsSince(inout statements, loweredIndex, finalTemporaryCleanups, 0);
     return;
   }
   if (statements[loweredIndex].kind == LoweredStatementKind.returnStatement) {
-    appendStatementCleanupCopies(inout statements, loweredIndex, live);
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, 0);
     return;
   }
   if (statements[loweredIndex].kind == LoweredStatementKind.tryStatement) {
-    appendStatementCleanupCopies(inout statements, loweredIndex, live);
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, 0);
     return;
   }
   if (
     statements[loweredIndex].kind
       == LoweredStatementKind.testExpectationStatement
   ) {
-    appendStatementCleanupCopies(inout statements, loweredIndex, live);
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, 0);
     return;
   }
   if (
@@ -8148,23 +8065,19 @@ function planCleanupStatement(
       == LoweredStatementKind.tryStatement
   ) {
     const loweredTry = statements[loweredIndex].children[0];
-    for (const cleanup of live) {
-      if (cleanup.name != statements[loweredIndex].name) {
-        statements[loweredTry].cleanups.push(copyCleanup(cleanup));
-      }
-    }
+    appendStatementCleanupsSince(inout statements, loweredTry, owners.cleanups, 0);
     return;
   }
   // A value scope's `select` leaves the scope: it releases what the scope
   // declared so far, once the scope has joined its children.
   if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")) {
-    appendStatementCleanupCopies(inout statements, loweredIndex, loopCleanups);
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, owners.passStart);
     return;
   }
   // A `select` leaves its value construct: it releases what the construct
   // declared so far, however many loops inside it the `select` sits in.
   if (loweredStatementHasLabel(statements[loweredIndex], "loop-select")) {
-    appendStatementCleanupCopies(inout statements, loweredIndex, valueCleanups);
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, owners.valueStart);
     return;
   }
   // An `if` value: planned as the `if` statement it is. As a binding's value
@@ -8183,22 +8096,16 @@ function planCleanupStatement(
   if (ifValueBlock < statements.length) {
     if (statements[ifValueBlock].children.length != 1) throw "native cleanup planning received a malformed if value";
     const loweredIf = statements[ifValueBlock].children[0];
-    let ifLive = Array<LoweredCleanup>();
-    for (const cleanup of live) {
-      if (ifValueBlock == loweredIndex || cleanup.name != statements[loweredIndex].name) {
-        ifLive.push(copyCleanup(cleanup));
-      }
-    }
+    // The value construct begins here: nothing of it is declared yet.
+    let entered = copy owners;
+    entered.valueStart = entered.cleanups.length;
     match (in arena.nodes[sourceIndex].expression) {
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
           let extended = copy arena;
           const branch = try appendValueConstructStatement(inout extended, tree, tree.root);
-          // The value construct begins here: nothing of it is declared yet.
-          const enteredValue = Array<LoweredCleanup>();
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, branch,
-            loweredIf, ifLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
-            insideLoop, loopCleanups, true, enteredValue);
+            loweredIf, entered, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards);
         }
         none => throw "native cleanup planning lost an if value's source";
       }
@@ -8218,21 +8125,16 @@ function planCleanupStatement(
     if (statements[valueBlock].children.length != 2) throw "native cleanup planning received a malformed loop value";
     const loweredLoop = statements[valueBlock].children[0];
     const loweredElse = statements[valueBlock].children[1];
-    let loopLive = Array<LoweredCleanup>();
-    for (const cleanup of live) {
-      if (cleanup.name != statements[loweredIndex].name) loopLive.push(copyCleanup(cleanup));
-    }
+    let entered = copy owners;
+    entered.valueStart = entered.cleanups.length;
     match (in arena.nodes[sourceIndex].expression) {
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
           const extended = try loopValueArena(arena, tree);
-          const enteredValue = Array<LoweredCleanup>();
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 1,
-            loweredLoop, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
-            insideLoop, loopCleanups, true, enteredValue);
+            loweredLoop, entered, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards);
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 2,
-            loweredElse, loopLive, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards,
-            insideLoop, loopCleanups, true, enteredValue);
+            loweredElse, entered, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards);
         }
         none => throw "native cleanup planning lost a loop value's source";
       }
@@ -8254,18 +8156,13 @@ function planCleanupStatement(
     for (const child of statements[scopeBody].children) {
       scopeLowered.push(child);
     }
-    let scopeLive = Array<LoweredCleanup>();
-    for (const cleanup of live) {
-      if (cleanup.name != statements[loweredIndex].name) scopeLive.push(copyCleanup(cleanup));
-    }
+    let entered = copy owners;
+    entered.passStart = entered.cleanups.length;
     // The body never falls off its end (every path selects or returns), so
     // the `select` that leaves carries the cleanups, not the block.
-    const scopeLeaves = Array<LoweredCleanup>();
     const unusedAtBlockEnd = try planCleanupSequence(
-      program, importedTypes, evidence, arena, ownerName, scopeSource, scopeLowered, scopeLive,
-      expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards, true, scopeLeaves,
-      insideValue,
-      valueCleanups
+      program, importedTypes, evidence, arena, ownerName, scopeSource, scopeLowered, entered,
+      expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards
     );
     return;
   }
@@ -8276,12 +8173,6 @@ function planCleanupStatement(
       == LoweredStatementKind.matchStatement
   ) {
     const loweredMatch = statements[loweredIndex].children[0];
-    let initializerLive = Array<LoweredCleanup>();
-    for (const cleanup of live) {
-      if (cleanup.name != statements[loweredIndex].name) {
-        initializerLive.push(copyCleanup(cleanup));
-      }
-    }
     try planCleanupStatement(
       program,
       importedTypes,
@@ -8290,16 +8181,12 @@ function planCleanupStatement(
       ownerName,
       sourceIndex,
       loweredMatch,
-      initializerLive,
+      owners,
       expressions,
       moveIndex,
       inout statements,
       inout liveFlags,
-      forceMoveLiveGuards,
-      insideLoop,
-      loopCleanups,
-      insideValue,
-      valueCleanups
+      forceMoveLiveGuards
     );
     return;
   }
@@ -8307,13 +8194,13 @@ function planCleanupStatement(
     if (arena.nodes[sourceIndex].kind == StatementKind.assignmentStatement) {
       try planMatchCleanup(arena.nodes[sourceIndex].secondExpression,
         program, importedTypes, evidence, arena, ownerName, sourceIndex,
-        loweredIndex, live, expressions, moveIndex, inout statements,
-        inout liveFlags, forceMoveLiveGuards, insideLoop, loopCleanups, insideValue, valueCleanups);
+        loweredIndex, owners, expressions, moveIndex, inout statements,
+        inout liveFlags, forceMoveLiveGuards);
     } else {
       try planMatchCleanup(arena.nodes[sourceIndex].expression,
         program, importedTypes, evidence, arena, ownerName, sourceIndex,
-        loweredIndex, live, expressions, moveIndex, inout statements,
-        inout liveFlags, forceMoveLiveGuards, insideLoop, loopCleanups, insideValue, valueCleanups);
+        loweredIndex, owners, expressions, moveIndex, inout statements,
+        inout liveFlags, forceMoveLiveGuards);
     }
     return;
   }
@@ -8331,9 +8218,10 @@ function planCleanupStatement(
     }
     // A value match's arm block is a value construct: it begins here, so a
     // `select` that leaves it releases only what the block declared.
-    const entersValue = loweredStatementHasLabel(statements[loweredIndex], "value-block");
-    let blockValueCleanups = Array<LoweredCleanup>();
-    if (!entersValue) appendCleanupCopies(inout blockValueCleanups, valueCleanups);
+    let blockOwners = copy owners;
+    if (loweredStatementHasLabel(statements[loweredIndex], "value-block")) {
+      blockOwners.valueStart = blockOwners.cleanups.length;
+    }
     const introduced = try planCleanupSequence(
       program,
       importedTypes,
@@ -8342,22 +8230,18 @@ function planCleanupStatement(
       ownerName,
       sourceChildren,
       loweredChildren,
-      live,
+      blockOwners,
       expressions,
       moveIndex,
       inout statements,
       inout liveFlags,
-      forceMoveLiveGuards,
-      insideLoop,
-      loopCleanups,
-      insideValue || entersValue,
-      blockValueCleanups
+      forceMoveLiveGuards
     );
     if (
       sequenceFallsThrough(arena, sourceChildren)
       && loweredSequenceFallsThrough(statements, loweredChildren)
     ) {
-      appendStatementCleanupCopies(inout statements, loweredIndex, introduced);
+      appendStatementCleanupsSince(inout statements, loweredIndex, introduced, 0);
     }
     return;
   }
@@ -8365,7 +8249,7 @@ function planCleanupStatement(
     arena.nodes[sourceIndex].kind == StatementKind.breakStatement
     || arena.nodes[sourceIndex].kind == StatementKind.continueStatement
   ) {
-    appendStatementCleanupCopies(inout statements, loweredIndex, loopCleanups);
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, owners.passStart);
     return;
   }
   if (
@@ -8377,31 +8261,11 @@ function planCleanupStatement(
     // it is given, and that of a loop over a collection its own reference to
     // an item that is one. It is released when the pass ends, however the
     // pass ends, unless the body moved it.
-    let passLive = Array<LoweredCleanup>();
-    appendCleanupCopies(inout passLive, live);
-    let passValueCleanups = Array<LoweredCleanup>();
-    appendCleanupCopies(inout passValueCleanups, valueCleanups);
-    let passCleanups = Array<LoweredCleanup>();
+    let pass = copy owners;
     // The loop releases what it reads its place through after its last pass.
     match (heldPlaceCleanup(statements[loweredIndex], expressions)) {
-      some(held) => {
-        if (insideValue) passValueCleanups.push(copyCleanup(held));
-        passLive.push(move held);
-      }
+      some(held) => pass.cleanups.push(move held);
       none => {}
-    }
-    match (heldItemCleanup(statements[loweredIndex], loweredIndex)) {
-      some(held) => {
-        if (insideValue) passValueCleanups.push(copyCleanup(held));
-        passLive.push(copyCleanup(held));
-        passCleanups.push(move held);
-      }
-      none => {}
-    }
-    if (statements[loweredIndex].marksRead) {
-      if (insideValue) passValueCleanups.push(readMarkCleanup(loweredIndex));
-      passLive.push(readMarkCleanup(loweredIndex));
-      passCleanups.push(readMarkCleanup(loweredIndex));
     }
     // A generator the loop itself made is destroyed after the loop; a
     // `return`, a propagated error, or a `select` inside the body leaves
@@ -8413,21 +8277,26 @@ function planCleanupStatement(
       match (in statements[loweredIndex].expression) {
         some(iterable) => {
           if (!loopStepsStoredIterator(expressions, iterable)) {
-            const made = LoweredCleanup({
+            pass.cleanups.push(LoweredCleanup({
               name: generatorLoopTemporaryName(loweredIndex),
               type: LoweredType({
                 kind: LoweredTypeKind.generatorType,
                 name: copy statements[loweredIndex].labels[0],
               }),
               guard: "",
-            });
-            if (insideValue) passValueCleanups.push(copyCleanup(made));
-            passLive.push(move made);
+            }));
           }
         }
         none => {}
       }
     }
+    const passStart = pass.cleanups.length;
+    if (arena.nodes[sourceIndex].kind != StatementKind.ifStatement) pass.passStart = passStart;
+    match (heldItemCleanup(statements[loweredIndex], loweredIndex)) {
+      some(held) => pass.cleanups.push(move held);
+      none => {}
+    }
+    if (statements[loweredIndex].marksRead) pass.cleanups.push(readMarkCleanup(loweredIndex));
     if (loweredStatementHasLabel(statements[loweredIndex], "owned")) {
       let yieldedType = Option<LoweredType>.none;
       match (in statements[loweredIndex].type) {
@@ -8444,10 +8313,7 @@ function planCleanupStatement(
             statements[loweredIndex].liveFlag = copy guard;
             liveFlags.push(LoweredLiveFlag({ owner: copy bindingName, name: copy guard, parameter: false }));
           }
-          const cleanup = LoweredCleanup({ name: copy bindingName, type: move type, guard: move guard });
-          passLive.push(copyCleanup(cleanup));
-          if (insideValue) passValueCleanups.push(copyCleanup(cleanup));
-          passCleanups.push(move cleanup);
+          pass.cleanups.push(LoweredCleanup({ name: copy bindingName, type: move type, guard: move guard }));
         }
         none => throw "native cleanup planning received an untyped owning loop binding";
       }
@@ -8456,11 +8322,6 @@ function planCleanupStatement(
     while (childIndex < arena.nodes[sourceIndex].children.length) {
       const sourceChild = arena.nodes[sourceIndex].children[childIndex];
       const loweredChild = statements[loweredIndex].children[childIndex];
-      let childLoopCleanups = Array<LoweredCleanup>();
-      if (arena.nodes[sourceIndex].kind == StatementKind.ifStatement) {
-        appendCleanupCopies(inout childLoopCleanups, loopCleanups);
-      }
-      appendCleanupCopies(inout childLoopCleanups, passCleanups);
       try planCleanupStatement(
         program,
         importedTypes,
@@ -8469,22 +8330,16 @@ function planCleanupStatement(
         ownerName,
         sourceChild,
         loweredChild,
-        passLive,
+        pass,
         expressions,
         moveIndex,
         inout statements,
         inout liveFlags,
-        forceMoveLiveGuards,
-        insideLoop
-          || arena.nodes[sourceIndex].kind == StatementKind.whileStatement
-          || arena.nodes[sourceIndex].kind == StatementKind.forStatement,
-        childLoopCleanups,
-        insideValue,
-        passValueCleanups
+        forceMoveLiveGuards
       );
       // The end of a pass that runs off the end of the body.
       if (statementFallsThrough(arena, sourceChild)) {
-        appendStatementCleanupCopies(inout statements, loweredIndex, passCleanups);
+        appendStatementCleanupsSince(inout statements, loweredIndex, pass.cleanups, passStart);
       }
       childIndex = childIndex + 1;
     }
@@ -8499,31 +8354,22 @@ function planCleanupSequence(
   in ownerName: String,
   in sourceRoots: Array<usize>,
   in loweredRoots: Array<usize>,
-  in inherited: Array<LoweredCleanup>,
+  in owners: OwnerStack,
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
   inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean,
-  insideLoop: boolean,
-  in inheritedLoopCleanups: Array<LoweredCleanup>,
-  insideValue: boolean,
-  in inheritedValueCleanups: Array<LoweredCleanup>
+  forceMoveLiveGuards: boolean
 ): Array<LoweredCleanup> throws String {
-  let live = Array<LoweredCleanup>();
-  appendCleanupCopies(inout live, inherited);
-  let loopCleanups = Array<LoweredCleanup>();
-  appendCleanupCopies(inout loopCleanups, inheritedLoopCleanups);
-  // What a `select` releases when it leaves its value construct: everything
-  // declared since the construct began, across the loops inside it. A loop
-  // starts its own list for `break` and `continue`; this one keeps going.
-  let valueCleanups = Array<LoweredCleanup>();
-  appendCleanupCopies(inout valueCleanups, inheritedValueCleanups);
+  let current = copy owners;
   let introduced = Array<LoweredCleanup>();
   let rootIndex: usize = 0;
   while (rootIndex < sourceRoots.length) {
     const sourceIndex = sourceRoots[rootIndex];
     const loweredIndex = loweredRoots[rootIndex];
+    // A statement owns what it binds from its end on: leaving it early, from
+    // its initializer, finds nothing there to release.
+    let bound = Array<LoweredCleanup>();
     if (arena.nodes[sourceIndex].kind == StatementKind.variableStatement) {
       // Hoisting try expressions wraps the declaration in a normalized block.
       // The final local still owns the initialized result after that prelude;
@@ -8562,10 +8408,7 @@ function planCleanupSequence(
           }
           if (borrowedView || typeHasViews(program, importedTypes, ownedType)) {
             statements[localIndex].marksRead = true;
-            live.push(readMarkCleanup(localIndex));
-            if (insideLoop) loopCleanups.push(readMarkCleanup(localIndex));
-            if (insideValue) valueCleanups.push(readMarkCleanup(localIndex));
-            introduced.push(readMarkCleanup(localIndex));
+            bound.push(readMarkCleanup(localIndex));
           }
           if (
             !borrowedView
@@ -8614,18 +8457,14 @@ function planCleanupSequence(
               }));
             }
             if (!moved || guard.byteLength > 0) {
-              const cleanup = LoweredCleanup({
+              bound.push(LoweredCleanup({
                 name: arena.nodes[sourceIndex].name.copyBytes(
                   0,
                   arena.nodes[sourceIndex].name.byteLength
                 ),
                 type: move ownedType,
                 guard: move guard,
-              });
-              live.push(copyCleanup(cleanup));
-              if (insideLoop) loopCleanups.push(copyCleanup(cleanup));
-              if (insideValue) valueCleanups.push(copyCleanup(cleanup));
-              introduced.push(move cleanup);
+              }));
             }
           }
         }
@@ -8649,10 +8488,7 @@ function planCleanupSequence(
         };
         if (!views) continue;
         statements[child].marksRead = true;
-        live.push(readMarkCleanup(child));
-        if (insideLoop) loopCleanups.push(readMarkCleanup(child));
-        if (insideValue) valueCleanups.push(readMarkCleanup(child));
-        introduced.push(readMarkCleanup(child));
+        bound.push(readMarkCleanup(child));
       }
       for (const child of destructureChildren) {
         if (
@@ -8709,15 +8545,11 @@ function planCleanupSequence(
           }));
         }
         if (!moved || guard.byteLength > 0) {
-          const cleanup = LoweredCleanup({
+          bound.push(LoweredCleanup({
             name: bindingName.copyBytes(0, bindingName.byteLength),
             type: move ownedType,
             guard: move guard,
-          });
-          live.push(copyCleanup(cleanup));
-          if (insideLoop) loopCleanups.push(copyCleanup(cleanup));
-          if (insideValue) valueCleanups.push(copyCleanup(cleanup));
-          introduced.push(move cleanup);
+          }));
         }
       }
     } else if (
@@ -8729,7 +8561,7 @@ function planCleanupSequence(
         ownerName,
         arena,
         sourceIndex,
-        live,
+        current.cleanups,
         inout statements,
         loweredIndex
       );
@@ -8742,17 +8574,15 @@ function planCleanupSequence(
       ownerName,
       sourceIndex,
       loweredIndex,
-      live,
+      current,
       expressions,
       moveIndex,
       inout statements,
       inout liveFlags,
-      forceMoveLiveGuards,
-      insideLoop,
-      loopCleanups,
-      insideValue,
-      valueCleanups
+      forceMoveLiveGuards
     );
+    appendCleanupCopies(inout current.cleanups, bound);
+    appendCleanupCopies(inout introduced, bound);
     rootIndex = rootIndex + 1;
   }
   return introduced;
@@ -33031,7 +32861,6 @@ function completeClosureBlockBody(
   // return/try edges, match payloads, nested scopes, and loop exits.
   let closureLiveFlags = Array<LoweredLiveFlag>();
   let inherited = Array<LoweredCleanup>();
-  const loopCleanups = Array<LoweredCleanup>();
   const closureMoveIndex = cleanupMoveIndex(
     program, importedTypes, evidence, arena, expressions, statements
   );
@@ -33056,13 +32885,12 @@ function completeClosureBlockBody(
     }
     parameter = parameter + 1;
   }
+  const closureOwners = OwnerStack({ cleanups: copy inherited });
   const introduced = try planCleanupSequence(
     program, importedTypes, evidence, arena, ownerName,
-    sourceStatements, loweredStatements, inherited,
+    sourceStatements, loweredStatements, closureOwners,
     expressions, closureMoveIndex, inout statements,
-    inout closureLiveFlags, false, false, loopCleanups,
-    false,
-    loopCleanups
+    inout closureLiveFlags, false
   );
   attachMoveLiveFlagsRange(
     inout expressions, closureLiveFlags,
@@ -33594,8 +33422,6 @@ function completeNativeClosureBlocks(
         inout expressions
       );
       let workerLiveFlags = Array<LoweredLiveFlag>();
-      const inherited = Array<LoweredCleanup>();
-      const loopCleanups = Array<LoweredCleanup>();
       const workerMoveIndex = cleanupMoveIndex(
         program,
         importedTypes,
@@ -33604,6 +33430,7 @@ function completeNativeClosureBlocks(
         expressions,
         statements
       );
+      const workerOwners = OwnerStack({ cleanups: Array<LoweredCleanup>() });
       const workerIntroduced = try planCleanupSequence(
         program,
         importedTypes,
@@ -33612,16 +33439,12 @@ function completeNativeClosureBlocks(
         ownerName,
         sourceStatements,
         loweredStatements,
-        inherited,
+        workerOwners,
         expressions,
         workerMoveIndex,
         inout statements,
         inout workerLiveFlags,
-        false,
-        false,
-        loopCleanups,
-        false,
-        loopCleanups
+        false
       );
       if (
         workerIntroduced.length > 0
@@ -33730,8 +33553,6 @@ function completeNativeClosureBlocks(
         expressions[expressionIndex].children.push(captureValue);
       }
       let poolLiveFlags = Array<LoweredLiveFlag>();
-      const inherited = Array<LoweredCleanup>();
-      const loopCleanups = Array<LoweredCleanup>();
       const poolMoveIndex = cleanupMoveIndex(
         program,
         importedTypes,
@@ -33740,6 +33561,7 @@ function completeNativeClosureBlocks(
         expressions,
         statements
       );
+      const poolOwners = OwnerStack({ cleanups: Array<LoweredCleanup>() });
       const introduced = try planCleanupSequence(
         program,
         importedTypes,
@@ -33748,16 +33570,12 @@ function completeNativeClosureBlocks(
         ownerName,
         sourceStatements,
         loweredStatements,
-        inherited,
+        poolOwners,
         expressions,
         poolMoveIndex,
         inout statements,
         inout poolLiveFlags,
-        false,
-        false,
-        loopCleanups,
-        false,
-        loopCleanups
+        false
       );
       attachMoveLiveFlagsRange(
         inout expressions,
@@ -33858,8 +33676,6 @@ function completeNativeClosureBlocks(
     const mutexResultType = try lowerModuleTypeName(program, importedTypes, givenType);
     typeClosureReturns(mutexResultType, bodyStatementStart, inout statements);
     let mutexLiveFlags = Array<LoweredLiveFlag>();
-    const inherited = Array<LoweredCleanup>();
-    const loopCleanups = Array<LoweredCleanup>();
     const mutexMoveIndex = cleanupMoveIndex(
       program,
       importedTypes,
@@ -33868,6 +33684,7 @@ function completeNativeClosureBlocks(
       expressions,
       statements
     );
+    const mutexOwners = OwnerStack({ cleanups: Array<LoweredCleanup>() });
     const introduced = try planCleanupSequence(
       program,
       importedTypes,
@@ -33876,16 +33693,12 @@ function completeNativeClosureBlocks(
       ownerName,
       sourceStatements,
       loweredStatements,
-      inherited,
+      mutexOwners,
       expressions,
       mutexMoveIndex,
       inout statements,
       inout mutexLiveFlags,
-      false,
-      false,
-      loopCleanups,
-      false,
-      loopCleanups
+      false
     );
     attachMoveLiveFlagsRange(
       inout expressions,
@@ -41224,7 +41037,6 @@ function lowerFunction(
       inout liveFlags
     );
   }
-  const rootLoopCleanups = Array<LoweredCleanup>();
   if (frameOwners) {
     let frameLocals = Array<usize>();
     collectStatementTree(statements, planningRoots, inout frameLocals);
@@ -41240,6 +41052,7 @@ function lowerFunction(
       statementIndex = statementIndex + 1;
     }
   }
+  const functionOwners = OwnerStack({ cleanups: copy ownedParameters });
   const introduced = try planCleanupSequence(
     program,
     importedTypes,
@@ -41248,16 +41061,12 @@ function lowerFunction(
     semanticOwnerName,
     sourceRoots,
     planningRoots,
-    ownedParameters,
+    functionOwners,
     expressions,
     functionMoveIndex,
     inout statements,
     inout liveFlags,
-    hasMainDelayMatch || hasMainDelayLoop,
-    false,
-    rootLoopCleanups,
-    false,
-    rootLoopCleanups
+    hasMainDelayMatch || hasMainDelayLoop
   );
   for (const segment of mainDelaySegments) {
     ensureMainFrameLocalLiveFlags(
@@ -41527,8 +41336,6 @@ function lowerDeinitializer(
     );
     roots.push(loweredRoot);
   }
-  const inherited = Array<LoweredCleanup>();
-  const loopCleanups = Array<LoweredCleanup>();
   const deinitializerMoveIndex = cleanupMoveIndex(
     program,
     importedTypes,
@@ -41537,6 +41344,7 @@ function lowerDeinitializer(
     expressions,
     statements
   );
+  const deinitializerOwners = OwnerStack({ cleanups: Array<LoweredCleanup>() });
   const introduced = try planCleanupSequence(
     program,
     importedTypes,
@@ -41545,16 +41353,12 @@ function lowerDeinitializer(
     `${ownerName}.deinit`,
     sourceRoots,
     roots,
-    inherited,
+    deinitializerOwners,
     expressions,
     deinitializerMoveIndex,
     inout statements,
     inout liveFlags,
-    false,
-    false,
-    loopCleanups,
-    false,
-    loopCleanups
+    false
   );
   let fallthroughCleanups = Array<LoweredCleanup>();
   appendCleanupCopies(inout fallthroughCleanups, introduced);
@@ -41677,7 +41481,7 @@ function lowerConstructor(
     parameterIndex = parameterIndex + 1;
   }
 
-  const loopCleanups = Array<LoweredCleanup>();
+  const constructorOwners = OwnerStack({ cleanups: copy ownedParameters });
   const introduced = try planCleanupSequence(
     program,
     importedTypes,
@@ -41686,16 +41490,12 @@ function lowerConstructor(
     ownerName,
     sourceRoots,
     roots,
-    ownedParameters,
+    constructorOwners,
     expressions,
     moveIndex,
     inout statements,
     inout liveFlags,
-    false,
-    false,
-    loopCleanups,
-    false,
-    loopCleanups
+    false
   );
   // Constructor fields start uninitialized, even though ARC allocation zeros
   // their bytes. Guard the first store, then let later writes destroy the
