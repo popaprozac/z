@@ -1,0 +1,26 @@
+declare module "native-awaited-messages.h" {
+  export function ZTestCounter.load(value: _, move completion: _): _ {
+    callback completion {
+      thread any;
+      invoked once;
+    }
+
+    async completion;
+  }
+  export function ZTestCounter.load(value: _, in name: _, move completion: _): _ {
+    callback completion {
+      thread any;
+      invoked once;
+    }
+
+    async completion;
+  }
+  export function ZTestCounter.add(value: _, move completion: _): _ {
+    callback completion {
+      thread any;
+      invoked once;
+    }
+
+    async completion;
+  }
+}

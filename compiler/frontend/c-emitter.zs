@@ -887,6 +887,7 @@ function objectiveCReceiverCType(in nativeType: String): String {
   );
   if (
     trimmed == "id"
+    || trimmed == "Class"
     || stringStartsWith(trimmed, "id<")
     || (
       trimmed.byteLength > 0
@@ -3331,11 +3332,9 @@ function appendAsyncTailChildStart(
     let argument: usize = 0;
     while (argument < method.children.length) {
       output.append(", ");
-      const labelIndex = method.kind
-            == LoweredExpressionKind.objectiveCMessageCall
-        ? argument
-        : argument + 2;
+      const labelIndex = argument + 2;
       const borrowed = argument > 0
+        && method.kind == LoweredExpressionKind.methodCall
         && method.labels.length > labelIndex
         && (
           method.labels[labelIndex] == "in"
@@ -3977,31 +3976,56 @@ function appendOnceTypeName(
   names.push(move name);
 }
 
-function programOnceTypeNames(
-  in program: LoweredProgram
-): Array<String> {
+// The Once or Mutex types that something in the program holds.
+function programCellTypeNames(in program: LoweredProgram, once: boolean): Array<String> {
   let names = Array<String>();
   for (const constant of program.constants) {
-    appendOnceTypeName(inout names, constant.type);
+    appendCellTypeName(inout names, constant.type, once);
   }
   for (const aggregate of program.structs) {
     for (const field of aggregate.fields) {
-      appendOnceTypeName(inout names, field.type);
+      appendCellTypeName(inout names, field.type, once);
     }
   }
   for (const declaration of program.functions) {
-    appendOnceTypeName(inout names, declaration.returnType);
+    appendCellTypeName(inout names, declaration.returnType, once);
     for (const parameter of declaration.parameters) {
-      appendOnceTypeName(inout names, parameter.type);
+      appendCellTypeName(inout names, parameter.type, once);
     }
     for (const statement of declaration.statements) {
       match (in statement.type) {
-        some(type) => appendOnceTypeName(inout names, type);
+        some(type) => appendCellTypeName(inout names, type, once);
         none => {}
       }
     }
   }
+  for (const declaration of program.enums) {
+    for (const variant of declaration.variants) {
+      match (in variant.payload) {
+        some(payload) => appendCellTypeName(inout names, payload, once);
+        none => {}
+      }
+    }
+  }
+  for (const list of program.fixedArrays) {
+    appendCellTypeName(inout names, list.elementType, once);
+  }
+  for (const list of program.arrays) {
+    appendCellTypeName(inout names, list.elementType, once);
+  }
+  for (const map of program.maps) {
+    appendCellTypeName(inout names, map.valueType, once);
+  }
   return names;
+}
+
+function appendCellTypeName(inout names: Array<String>, in type: LoweredType, once: boolean): void {
+  if (once) appendOnceTypeName(inout names, type);
+  else appendMutexTypeName(inout names, type);
+}
+
+function programOnceTypeNames(in program: LoweredProgram): Array<String> {
+  return programCellTypeNames(program, true);
 }
 
 function programUsesExecutorBoundClasses(
@@ -4024,31 +4048,8 @@ function appendMutexTypeName(
   names.push(type.name.copyBytes(0, type.name.byteLength));
 }
 
-function programMutexTypeNames(
-  in program: LoweredProgram
-): Array<String> {
-  let names = Array<String>();
-  for (const constant of program.constants) {
-    appendMutexTypeName(inout names, constant.type);
-  }
-  for (const aggregate of program.structs) {
-    for (const field of aggregate.fields) {
-      appendMutexTypeName(inout names, field.type);
-    }
-  }
-  for (const declaration of program.functions) {
-    appendMutexTypeName(inout names, declaration.returnType);
-    for (const parameter of declaration.parameters) {
-      appendMutexTypeName(inout names, parameter.type);
-    }
-    for (const statement of declaration.statements) {
-      match (in statement.type) {
-        some(type) => appendMutexTypeName(inout names, type);
-        none => {}
-      }
-    }
-  }
-  return names;
+function programMutexTypeNames(in program: LoweredProgram): Array<String> {
+  return programCellTypeNames(program, false);
 }
 
 // A channel operation's leaf task: `await receiver.receive()`,
@@ -5617,6 +5618,7 @@ function appendCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
+  if (cleanup.ownsNothing) return;
   appendIndent(inout output, depth);
   // The object a failed constructor was building: nothing else holds it, and
   // it was never complete, so its storage goes without its `deinit`.
@@ -5686,7 +5688,7 @@ function appendAsyncFrameCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
-  if (cleanup.endsRead || cleanup.resets) {
+  if (cleanup.endsRead || cleanup.resets || cleanup.ownsNothing) {
     appendCleanup(inout output, cleanup, depth);
     return;
   }
@@ -6388,9 +6390,10 @@ function appendExpressionItself(
       let stored = callbackValue;
       if (declaration.expressions[stored].kind == LoweredExpressionKind.retainValue
         && declaration.expressions[stored].children.length == 1) stored = declaration.expressions[stored].children[0];
-      // A function's own name is not storage: only a declared local or a
-      // parameter holds a function value to lend.
-      let storage = declaration.expressions[stored].kind == LoweredExpressionKind.parameterValue;
+      // A function's own name is not storage: a declared local, a parameter,
+      // or what the statement holds for the call has a function value to lend.
+      let storage = declaration.expressions[stored].kind == LoweredExpressionKind.parameterValue
+        || declaration.expressions[stored].kind == LoweredExpressionKind.borrowedTemporary;
       if (declaration.expressions[stored].kind == LoweredExpressionKind.localValue) {
         for (const statement of declaration.statements) {
           if (statement.kind == LoweredStatementKind.localStatement
@@ -6398,7 +6401,7 @@ function appendExpressionItself(
         }
       }
       if (!storage) {
-        throw "native fixed-point C emission executes a call-scoped callback context only for a closure written at the call without move, or a stored function value, yet";
+        throw "native fixed-point C emission executes a call-scoped callback context only for a function value that has storage";
       }
       try appendLentForeignCallback(inout output, declaration, index, stored);
       return;
@@ -8714,11 +8717,9 @@ function appendExpressionItself(
           < declaration.expressions[method].children.length
       ) {
         if (methodArgument > 0) output.append(", ");
-        const labelIndex = declaration.expressions[method].kind
-              == LoweredExpressionKind.objectiveCMessageCall
-          ? methodArgument
-          : methodArgument + 2;
+        const labelIndex = methodArgument + 2;
         const borrowed = methodArgument > 0
+          && declaration.expressions[method].kind == LoweredExpressionKind.methodCall
           && declaration.expressions[method].labels.length > labelIndex
           && (
             declaration.expressions[method].labels[labelIndex]
@@ -9314,6 +9315,8 @@ function appendExpressionItself(
     declaration.expressions[index].kind
       == LoweredExpressionKind.foreignValue
   ) {
+    const classObject = labelsContain(declaration.expressions[index].labels, "class-object");
+    if (classObject) output.append("[");
     if (declaration.expressions[index].hiddenByLocal) output.append("z_header_");
     // Clang lets nothing jump into a block that it guards itself, and a paused
     // function goes on where it stopped.
@@ -9329,6 +9332,7 @@ function appendExpressionItself(
     ) {
       output.append("()");
     }
+    if (classObject) output.append(" class]");
     return;
   }
   if (
@@ -9631,6 +9635,10 @@ function appendHeldTemporaryStorage(
   appendIndent(inout output, depth);
   if (declaration.expressions[index].cxxStorage) {
     output.append(`Z_HeldCxx<Z_${declaration.expressions[index].value}> _z_stage1_borrow_${index};\n`);
+    return;
+  }
+  if (labelsContain(declaration.expressions[index].labels, "c-value")) {
+    output.append(`${try cType(declaration.expressions[index].lentType)} _z_stage1_borrow_${index};\n`);
     return;
   }
   // A header's type keeps the header's name.
@@ -10849,11 +10857,24 @@ function appendFrameKeptFields(inout output: TextBuffer, in kept: Array<LoweredC
 // Reads end before the frame releases anything, and what they went through is
 // released after everything else.
 function appendFrameKeptCleanups(
-  inout output: TextBuffer, in kept: Array<LoweredCleanup>, reads: boolean
+  inout output: TextBuffer, in program: LoweredProgram, in kept: Array<LoweredCleanup>, reads: boolean
 ): void {
   for (const cleanup of kept) {
-    if (cleanup.endsRead == reads) appendCleanup(inout output, cleanup, 1);
+    if (cleanup.endsRead != reads) continue;
+    appendCleanup(inout output, cleanup, 1);
+    appendHeldListClear(inout output, program, cleanup, 1);
   }
+}
+
+// Objective-C objects in a list that a frame keeps: freeing the frame does not
+// release them.
+function appendHeldListClear(
+  inout output: TextBuffer, in program: LoweredProgram, in held: LoweredCleanup, depth: usize
+): void {
+  if (held.type.kind != LoweredTypeKind.fixedArrayType || held.guard.byteLength == 0
+    || !typeContainsObjectiveCStrongSlot(program, held.type)) return;
+  appendIndent(inout output, depth);
+  output.append(`${held.name} = (Z_${held.type.name}){};\n`);
 }
 
 function appendFrameKeptMacros(inout output: TextBuffer, in kept: Array<LoweredCleanup>, define: boolean): void {
@@ -10927,15 +10948,25 @@ function appendPlaceHold(
 ): void throws String {
   match (in declaration.statements[index].secondExpression) {
     some(taken) => {
+      const inFrame = declaration.statements[index].holdsInFrame;
+      // A resume point can't be reached past an Objective-C literal's lifetime.
+      if (inFrame) {
+        appendIndent(inout output, depth);
+        output.append("{\n");
+      }
       try appendBorrowedTemporaryInitializers(inout output, declaration, taken, depth);
       appendIndent(inout output, depth);
-      const pointer = labelsContain(declaration.expressions[taken].labels, "trait") ? "" : "*";
-      const inFrame = declaration.statements[index].holdsInFrame;
+      const pointer = labelsContain(declaration.expressions[taken].labels, "trait")
+        || labelsContain(declaration.expressions[taken].labels, "list") ? "" : "*";
       if (!inFrame) output.append(`Z_${declaration.expressions[taken].value} ${pointer}`);
       output.append(`${heldPlaceName(taken)} = `);
       try appendExpression(inout output, declaration, taken);
       output.append(inFrame ? `; ${heldPlaceName(taken)}_live = true;\n` : ";\n");
       appendBorrowedTemporaryCleanups(inout output, declaration, taken, depth);
+      if (inFrame) {
+        appendIndent(inout output, depth);
+        output.append("}\n");
+      }
     }
     none => {}
   }
@@ -11984,7 +12015,8 @@ function appendCollectionLoopBindings(
   output.append("__attribute__((unused)) ");
   // An Objective-C binding is a const pointer to a mutable object, so it
   // converts to an ordinary object pointer when returned, passed, or stored.
-  if (statement.holdsBinding) {
+  if (statement.itemByReference) output.append(`const ${elementType} &`);
+  else if (statement.holdsBinding) {
     output.append(elementType);
     output.append(" ");
   } else if (element.kind == LoweredTypeKind.foreignObjCType) {
@@ -12022,7 +12054,7 @@ function appendLoopPatternBindings(inout output: TextBuffer, in statement: Lower
     appendIndent(inout output, depth);
     output.append("__attribute__((unused)) const __typeof__(");
     appendCBindingName(inout output, statement.name);
-    output.append(`.${boundField}) `);
+    output.append(statement.itemByReference ? `.${boundField}) &` : `.${boundField}) `);
     appendCBindingName(inout output, boundName);
     output.append(" = ");
     appendCBindingName(inout output, statement.name);
@@ -15275,8 +15307,10 @@ function appendYieldFrameAwait(
     // A method child starts through its await-site helper (generated for the
     // original expression, before any hoisting moved it).
     const method = view declaration.expressions[awaited.children[0]];
-    if (method.kind != LoweredExpressionKind.methodCall) {
-      throw "native async frame awaits Z methods only in this tier";
+    // An Objective-C message takes its objects and numbers as they are.
+    const message = method.kind == LoweredExpressionKind.objectiveCMessageCall;
+    if (method.kind != LoweredExpressionKind.methodCall && !message) {
+      throw "native async frame lost its awaited method call";
     }
     const childType = try yieldFrameChildFunctionType(program, declaration, expression);
     output.append("frame->child = ");
@@ -15286,14 +15320,14 @@ function appendYieldFrameAwait(
     while (argument < method.children.length) {
       output.append(", ");
       const labelIndex = argument + 2;
-      const borrowed = argument > 0 && method.labels.length > labelIndex
+      const borrowed = !message && argument > 0 && method.labels.length > labelIndex
         && (method.labels[labelIndex] == "in" || method.labels[labelIndex] == "inout" || method.labels[labelIndex] == "out");
       // A consuming method call moves this frame's own receiver out of it.
       let receiver = method.children[argument];
       if (declaration.expressions[receiver].kind == LoweredExpressionKind.moveValue
         && declaration.expressions[receiver].children.length == 1) receiver = declaration.expressions[receiver].children[0];
       const receiverGuard = yieldFrameParameterGuard(declaration, "this");
-      const movesOwnReceiver = argument == 0 && method.labels.length > 1 && method.labels[1] == "move"
+      const movesOwnReceiver = !message && argument == 0 && method.labels.length > 1 && method.labels[1] == "move"
         && declaration.expressions[receiver].kind == LoweredExpressionKind.receiverValue
         && receiverGuard.byteLength > 0;
       if (movesOwnReceiver) {
@@ -16067,6 +16101,7 @@ function appendYieldFrameStatement(
         try appendPlaceHold(inout output, declaration, index, depth + 1);
         try appendFrameCollectionLoop(inout output, program, declaration, index, depth + 1);
         appendCleanup(inout output, held, depth + 1);
+        appendHeldListClear(inout output, program, held, depth + 1);
         appendIndent(inout output, depth);
         output.append("}\n");
       }
@@ -16531,9 +16566,9 @@ function appendGeneratorHelpers(
         none => {}
       }
     }
-    appendFrameKeptCleanups(inout output, kept, true);
+    appendFrameKeptCleanups(inout output, program, kept, true);
     appendYieldFrameCleanups(inout output, program, declaration, cleanup, 1);
-    appendFrameKeptCleanups(inout output, kept, false);
+    appendFrameKeptCleanups(inout output, program, kept, false);
     output.append(`}\nstatic Z_${step} ${name}_advance(void *context) {\n  ${name} *frame = (${name} *)context;\n  switch (frame->state) {\n    case 0: break;\n`);
     let resume: usize = 0;
     while (resume < declaration.statements.length) {
@@ -17102,9 +17137,9 @@ function appendYieldFrameHelpers(
       if (callWaits(source.expressions[waiting].kind)) appendFrameReadEnds(inout output, source, waiting, 1);
       waiting = waiting + 1;
     }
-    appendFrameKeptCleanups(inout output, kept, true);
+    appendFrameKeptCleanups(inout output, program, kept, true);
     appendYieldFrameCleanups(inout output, program, declaration, cleanup, 1);
-    appendFrameKeptCleanups(inout output, kept, false);
+    appendFrameKeptCleanups(inout output, program, kept, false);
     if (classReceiver) {
       output.append(`  if (frame->_z_receiver != NULL) { Z_${receiverTypeName}_release(frame->_z_receiver); frame->_z_receiver = NULL; }\n`);
     } else if (receiverGuard.byteLength > 0) {
@@ -22157,6 +22192,14 @@ function appendAsyncObjectiveCStoredValue(
   } else output.append(value);
 }
 
+// An awaited message's helper keeps what the message is sent, so it takes each
+// argument by value, one that the message borrows too.
+function appendMessageParameterDeclaration(inout output: TextBuffer, in parameter: LoweredParameter): void throws String {
+  output.append(try cType(parameter.type));
+  output.append(" ");
+  appendCBindingName(inout output, parameter.name);
+}
+
 function appendAsyncObjectiveCMethodAwaitHelper(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -22251,11 +22294,12 @@ function appendAsyncObjectiveCMethodAwaitHelper(
   appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
   output.append("_task *frame = (");
   appendAsyncCallableAwaitHelperName(inout output, owner, expressionIndex);
-  output.append("_task *)task;\n  if (frame->_z_resume_state != 0) abort();\n  if (task->cancellation_requested) { task->cancelled = true; task->completed = true; return; }\n  frame->_z_resume_state = 1;\n  z_stage1_async_begin_external_completion(task);\n  (void)[(");
-  output.append(objectiveCReceiverCType(
-    method.objectiveCReceiverNativeType
-  ));
-  output.append(")z_stage1_objc_borrow(&frame->receiver)");
+  output.append("_task *)task;\n  if (frame->_z_resume_state != 0) abort();\n  if (task->cancellation_requested) { task->cancelled = true; task->completed = true; return; }\n  frame->_z_resume_state = 1;\n  z_stage1_async_begin_external_completion(task);\n  (void)[");
+  const receiver = view owner.expressions[method.children[0]];
+  if (labelsContain(receiver.labels, "class-object")) output.append(receiver.value);
+  else {
+    output.append(`(${objectiveCReceiverCType(method.objectiveCReceiverNativeType)})z_stage1_objc_borrow(&frame->receiver)`);
+  }
   const selector = method.value.copyBytes(0, method.value.byteLength);
   let selectorStart: usize = 0;
   let visibleArgument: usize = 0;
@@ -22425,11 +22469,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
   parameter = 0;
   while (parameter < functionType.parameters.length) {
     output.append(", ");
-    try appendCallableParameterDeclaration(
-      inout output,
-      functionType.parameters[parameter],
-      functionType.parameters[parameter].name
-    );
+    try appendMessageParameterDeclaration(inout output, functionType.parameters[parameter]);
     parameter = parameter + 1;
   }
   output.append(") {\n  ");
@@ -22442,11 +22482,11 @@ function appendAsyncObjectiveCMethodAwaitHelper(
   parameter = 0;
   while (parameter < functionType.parameters.length) {
     output.append(`  frame->_z_argument${parameter} = `);
-    appendAsyncObjectiveCStoredValue(
-      inout output,
-      functionType.parameters[parameter].type,
-      functionType.parameters[parameter].name
-    );
+    // The declaration writes the name with its own mark, so this does too.
+    const keepsObject = functionType.parameters[parameter].type.kind == LoweredTypeKind.foreignObjCType;
+    if (keepsObject) output.append("z_stage1_objc_owned(");
+    appendCBindingName(inout output, functionType.parameters[parameter].name);
+    if (keepsObject) output.append(")");
     output.append(";\n");
     parameter = parameter + 1;
   }
@@ -22470,11 +22510,7 @@ function appendAsyncObjectiveCMethodAwaitHelper(
   parameter = 0;
   while (parameter < functionType.parameters.length) {
     output.append(", ");
-    try appendCallableParameterDeclaration(
-      inout output,
-      functionType.parameters[parameter],
-      functionType.parameters[parameter].name
-    );
+    try appendMessageParameterDeclaration(inout output, functionType.parameters[parameter]);
     parameter = parameter + 1;
   }
   output.append(") {\n");
@@ -24560,11 +24596,15 @@ function appendAsyncMethodAwaitStartPrototypes(
       let parameter: usize = 0;
       while (parameter < functionType.parameters.length) {
         output.append(", ");
-        try appendCallableParameterDeclaration(
-          inout output,
-          functionType.parameters[parameter],
-          functionType.parameters[parameter].name
-        );
+        if (method.kind == LoweredExpressionKind.objectiveCMessageCall) {
+          try appendMessageParameterDeclaration(inout output, functionType.parameters[parameter]);
+        } else {
+          try appendCallableParameterDeclaration(
+            inout output,
+            functionType.parameters[parameter],
+            functionType.parameters[parameter].name
+          );
+        }
         parameter = parameter + 1;
       }
       output.append(");\n");

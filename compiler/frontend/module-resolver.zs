@@ -12970,6 +12970,10 @@ function inferExpressionNodeKind(
           targetName,
           inout evidence
         );
+        const constant = view modules[location.moduleIndex].symbols[location.symbolIndex];
+        if (constant.foreignStored || constant.foreignHeader.byteLength == 0) {
+          evidence.storedConstantReads.add(tree.nodes[index].offset);
+        }
         return modules[location.moduleIndex].symbols[
           location.symbolIndex
         ].valueType.copyBytes(
@@ -13847,6 +13851,10 @@ function inferExpressionNodeKind(
           targetName,
           inout evidence
         );
+        const constant = view modules[location.moduleIndex].symbols[location.symbolIndex];
+        if (constant.foreignStored || constant.foreignHeader.byteLength == 0) {
+          evidence.storedConstantReads.add(tree.nodes[index].offset);
+        }
         return modules[location.moduleIndex].symbols[
           location.symbolIndex
         ].valueType.copyBytes(

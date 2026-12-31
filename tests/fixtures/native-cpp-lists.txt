@@ -1,0 +1,22 @@
+4
+18
+a text long enough for the heap 1
+a text long enough for the heap 2
+one
+two
+gone two
+gone one
+a text long enough for the heap 5
+a text long enough for the heap 6
+said 1
+said 2
+1
+kept with a longer label 1 1
+kept with a longer label 2 2
+kept with a longer label 1 1
+kept with a longer label 2 2
+4
+3 kept with a longer label 3
+a text long enough for the heap 7
+a text long enough for the heap 8
+alive 0

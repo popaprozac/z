@@ -25,3 +25,11 @@ export struct Shelf {
     return embed.bytes("./data/letters.txt").length + usize(this.extra);
   }
 }
+
+export class Page {
+  bytes: embed.StaticBytes;
+
+  constructor() {
+    this.bytes = embed.bytes("./data/letters.txt");
+  }
+}

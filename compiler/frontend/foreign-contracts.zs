@@ -332,6 +332,8 @@ export struct NativeForeignConstantContract {
   name: String;
   nativeName: String;
   typeName: String;
+  // The header or a library stores it: it isn't a macro or an enum's name.
+  stored: boolean = false;
 }
 
 export struct NativeForeignObjCAvailabilityContract {
@@ -8122,6 +8124,7 @@ export function normalizeForeignContractsAt(
         declaration.nativeName.byteLength
       ),
       typeName,
+      stored: declaration.sourceKind == "variable" || declaration.sourceKind == "extern",
     }));
   }
   try attachDiscriminatedUnionContracts(

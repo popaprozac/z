@@ -22,3 +22,7 @@ said ok
 not one, later
 said from a worker
 said joined
+held
+measured 3
+refused a long name
+measured 0
