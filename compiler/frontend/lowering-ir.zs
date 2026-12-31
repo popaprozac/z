@@ -16,7 +16,15 @@ import {
 } from "./semantic-overloads.zs";
 import { trimmedNativeSpelling } from "./foreign-contracts.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
-import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
+import {
+  expressionTreeContainsTry, functionContainsSuspension, functionUsesFirstTierBranchedTailAwait,
+  functionUsesFirstTierDoubleAwait, functionUsesFirstTierLinearAwait,
+  functionUsesFirstTierMatchedTailAwait, functionUsesFirstTierPlacedLinearAwait,
+  functionUsesFirstTierPlacedTailAwait, functionUsesFirstTierPrefixedTailAwait,
+  functionUsesFirstTierSchedulerYield, functionUsesFirstTierTailAwait,
+  statementContainsNestedLoopOrMatch, statementContainsSuspension,
+  statementIsFirstTierPlacedAwaitLocal,
+} from "./native-tail-match-shape.zs";
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
 
 import {
@@ -144,7 +152,7 @@ import { validateSpecializedExpressions } from "./semantic-specialization-expres
 import { checkGenericAggregateInstance, checkGenericInstance, checkNativeObjCSubclassInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
-import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -30942,24 +30950,6 @@ function lowerMatchTree(
   return outputIndex;
 }
 
-function isImportedStandardBinding(
-  in program: Program,
-  in header: String,
-  in importedName: String,
-  in localName: String
-): boolean {
-  for (const declaration of program.imports) {
-    if (declaration.header != header) continue;
-    for (const binding of declaration.bindings) {
-      if (
-        binding.importedName == importedName
-        && binding.localName == localName
-      ) return true;
-    }
-  }
-  return false;
-}
-
 function isImportedStandardNamespace(
   in program: Program,
   in header: String,
@@ -33961,18 +33951,6 @@ function completeNativeClosureBlocks(
   }
 }
 
-function expressionTreeContainsTry(
-  in tree: ExpressionTree,
-  index: usize
-): boolean {
-  if (tree.nodes[index].kind == ExpressionKind.tryExpression) return true;
-  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
-  for (const child of tree.nodes[index].children) {
-    if (expressionTreeContainsTry(tree, child)) return true;
-  }
-  return false;
-}
-
 function expressionTreeContainsMatch(
   in tree: ExpressionTree,
   index: usize
@@ -34009,79 +33987,6 @@ function expressionTreeContainsAwait(
     if (expressionTreeContainsAwait(tree, child)) return true;
   }
   return false;
-}
-
-function expressionTreeIsSchedulerYieldAwait(
-  in program: Program,
-  in tree: ExpressionTree,
-  index: usize
-): boolean {
-  if (
-    tree.nodes[index].kind != ExpressionKind.awaitExpression
-    || tree.nodes[index].children.length != 1
-  ) return false;
-  const operation = tree.nodes[index].children[0];
-  if (
-    tree.nodes[operation].kind != ExpressionKind.callExpression
-    || tree.nodes[operation].children.length != 1
-  ) return false;
-  const callee = tree.nodes[operation].children[0];
-  if (
-    tree.nodes[callee].kind != ExpressionKind.memberExpression
-    || tree.nodes[callee].value != "yield"
-    || tree.nodes[callee].children.length != 1
-  ) return false;
-  const namespace = tree.nodes[callee].children[0];
-  return tree.nodes[namespace].kind == ExpressionKind.identifierExpression
-    && isImportedStandardBinding(
-      program,
-      "std/async",
-      "scheduler",
-      tree.nodes[namespace].value
-  );
-}
-
-function statementIsSchedulerYieldAwait(
-  in program: Program,
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (arena.nodes[index].kind != StatementKind.expressionStatement) {
-    return false;
-  }
-  return match (in arena.nodes[index].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        const root = tree.root;
-        select expressionTreeIsSchedulerYieldAwait(program, tree, root);
-      }
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function functionUsesFirstTierSchedulerYield(
-  in program: Program,
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 2) return false;
-  const firstRoot = declaration.body.roots[0];
-  if (!statementIsSchedulerYieldAwait(
-    program,
-    declaration.body,
-    firstRoot
-  )) return false;
-  let rootIndex: usize = 1;
-  while (rootIndex < declaration.body.roots.length) {
-    const root = declaration.body.roots[rootIndex];
-    if (statementContainsSuspension(
-      declaration.body,
-      root
-    )) return false;
-    rootIndex = rootIndex + 1;
-  }
-  return true;
 }
 
 function statementIsStructuredJoinAwait(
@@ -34215,260 +34120,6 @@ function functionContainsMainDelayAwait(
     }
   }
   return false;
-}
-
-function statementIsFirstTierTailAwait(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (arena.nodes[index].kind != StatementKind.returnStatement) {
-    return false;
-  }
-  match (in arena.nodes[index].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        let awaitRoot = tree.root;
-        if (
-          tree.nodes[awaitRoot].kind == ExpressionKind.tryExpression
-          && tree.nodes[awaitRoot].children.length == 1
-        ) awaitRoot = tree.nodes[awaitRoot].children[0];
-        if (
-          tree.nodes[awaitRoot].kind != ExpressionKind.awaitExpression
-          || tree.nodes[awaitRoot].children.length != 1
-        ) return false;
-        const operation = tree.nodes[awaitRoot].children[0];
-        if (
-          tree.nodes[operation].kind != ExpressionKind.callExpression
-          || tree.nodes[operation].children.length == 0
-        ) return false;
-        // A `try` among the operands can fail before the await; the general
-        // frame runs it and propagates its failure.
-        if (expressionTreeContainsTry(tree, operation)) return false;
-        const callee = tree.nodes[operation].children[0];
-        return tree.nodes[callee].kind
-            == ExpressionKind.identifierExpression
-          || tree.nodes[callee].kind
-            == ExpressionKind.memberExpression;
-      }
-      none => return false;
-    }
-    none => return false;
-  }
-}
-
-function functionUsesFirstTierTailAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length != 1) return false;
-  const root = declaration.body.roots[0];
-  return statementIsFirstTierTailAwait(
-    declaration.body,
-    root
-  );
-}
-
-function functionUsesFirstTierPlacedMethodTailAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length != 1) return false;
-  const root = declaration.body.roots[0];
-  if (
-    declaration.body.nodes[root].kind != StatementKind.returnStatement
-  ) return false;
-  return match (in declaration.body.nodes[root].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        const placement = tree.root;
-        if (
-          tree.nodes[placement].kind
-            != ExpressionKind.executorPlacementExpression
-          || tree.nodes[placement].value != "await"
-          || tree.nodes[placement].labels.length < 3
-          || tree.nodes[placement].labels[2] != "call"
-          || tree.nodes[placement].children.length != 3
-        ) return false;
-        const operation = tree.nodes[placement].children[2];
-        if (
-          tree.nodes[operation].kind != ExpressionKind.callExpression
-          || tree.nodes[operation].children.length == 0
-        ) return false;
-        const callee = tree.nodes[operation].children[0];
-        return tree.nodes[callee].kind
-          == ExpressionKind.memberExpression;
-      }
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function functionUsesFirstTierPlacedFunctionTailAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length != 1) return false;
-  const root = declaration.body.roots[0];
-  if (
-    declaration.body.nodes[root].kind != StatementKind.returnStatement
-  ) return false;
-  return match (in declaration.body.nodes[root].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        const placement = tree.root;
-        if (
-          tree.nodes[placement].kind
-            != ExpressionKind.executorPlacementExpression
-          || tree.nodes[placement].value != "await"
-          || tree.nodes[placement].labels.length < 3
-          || tree.nodes[placement].labels[2] != "call"
-          || tree.nodes[placement].children.length != 3
-        ) return false;
-        const operation = tree.nodes[placement].children[2];
-        if (
-          tree.nodes[operation].kind != ExpressionKind.callExpression
-          || tree.nodes[operation].children.length == 0
-        ) return false;
-        const callee = tree.nodes[operation].children[0];
-        return tree.nodes[callee].kind
-          == ExpressionKind.identifierExpression;
-      }
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function statementIsFirstTierPlacedFunctionAwaitLocal(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (arena.nodes[index].kind != StatementKind.variableStatement) {
-    return false;
-  }
-  return match (in arena.nodes[index].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        let placement = tree.root;
-        if (
-          (
-            tree.nodes[placement].kind == ExpressionKind.tryExpression
-            || tree.nodes[placement].kind
-              == ExpressionKind.attemptExpression
-          )
-          && tree.nodes[placement].children.length == 1
-        ) placement = tree.nodes[placement].children[0];
-        if (
-          tree.nodes[placement].kind
-            != ExpressionKind.executorPlacementExpression
-          || tree.nodes[placement].value != "await"
-          || tree.nodes[placement].labels.length < 3
-          || tree.nodes[placement].labels[2] != "call"
-          || tree.nodes[placement].children.length != 3
-        ) return false;
-        const operation = tree.nodes[placement].children[2];
-        if (
-          tree.nodes[operation].kind != ExpressionKind.callExpression
-          || tree.nodes[operation].children.length == 0
-        ) return false;
-        const callee = tree.nodes[operation].children[0];
-        for (const child of tree.nodes[placement].children) {
-          if (expressionTreeContainsSuspension(
-            arena,
-            tree,
-            child
-          )) return false;
-        }
-        return tree.nodes[callee].kind
-          == ExpressionKind.identifierExpression;
-      }
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function statementIsFirstTierPlacedMethodAwaitLocal(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (arena.nodes[index].kind != StatementKind.variableStatement) {
-    return false;
-  }
-  return match (in arena.nodes[index].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        let placement = tree.root;
-        if (
-          (
-            tree.nodes[placement].kind == ExpressionKind.tryExpression
-            || tree.nodes[placement].kind
-              == ExpressionKind.attemptExpression
-          )
-          && tree.nodes[placement].children.length == 1
-        ) placement = tree.nodes[placement].children[0];
-        if (
-          tree.nodes[placement].kind
-            != ExpressionKind.executorPlacementExpression
-          || tree.nodes[placement].value != "await"
-          || tree.nodes[placement].labels.length < 3
-          || tree.nodes[placement].labels[2] != "call"
-          || tree.nodes[placement].children.length != 3
-        ) return false;
-        const operation = tree.nodes[placement].children[2];
-        if (
-          tree.nodes[operation].kind != ExpressionKind.callExpression
-          || tree.nodes[operation].children.length == 0
-        ) return false;
-        const callee = tree.nodes[operation].children[0];
-        for (const child of tree.nodes[placement].children) {
-          if (expressionTreeContainsSuspension(
-            arena,
-            tree,
-            child
-          )) return false;
-        }
-        return tree.nodes[callee].kind
-          == ExpressionKind.memberExpression;
-      }
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function functionUsesFirstTierPlacedFunctionLinearAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 2) return false;
-  let awaitCount: usize = 0;
-  for (const root of declaration.body.roots) {
-    if (statementIsFirstTierPlacedFunctionAwaitLocal(
-      declaration.body,
-      root
-    )) {
-      awaitCount = awaitCount + 1;
-      continue;
-    }
-    if (statementContainsSuspension(declaration.body, root)) return false;
-  }
-  return awaitCount == 1;
-}
-
-function functionUsesFirstTierPlacedMethodLinearAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 2) return false;
-  let awaitCount: usize = 0;
-  for (const root of declaration.body.roots) {
-    if (statementIsFirstTierPlacedMethodAwaitLocal(
-      declaration.body,
-      root
-    )) {
-      awaitCount = awaitCount + 1;
-      continue;
-    }
-    if (statementContainsSuspension(declaration.body, root)) return false;
-  }
-  return awaitCount == 1;
 }
 
 function rewritePlacedFunctionAwaitAtRoot(
@@ -34623,7 +34274,7 @@ function rewritePlacedFunctionAwaits(
   inout statements: Array<LoweredStatement>
 ): void throws String {
   if (
-    functionUsesFirstTierPlacedFunctionTailAwait(declaration)
+    functionUsesFirstTierPlacedTailAwait(declaration, true)
     && roots.length == 1
   ) {
     const sourceRoot = declaration.body.roots[0];
@@ -34639,19 +34290,14 @@ function rewritePlacedFunctionAwaits(
     );
     return;
   }
-  const placedLinear = functionUsesFirstTierPlacedFunctionLinearAwait(
-    declaration
-  );
+  const placedLinear = functionUsesFirstTierPlacedLinearAwait(declaration, true);
   const doubleAwait = functionUsesFirstTierDoubleAwait(declaration);
   if (!placedLinear && !doubleAwait) return;
   let position: usize = 0;
   let rewrote = false;
   while (position < declaration.body.roots.length) {
     const sourceRoot = declaration.body.roots[position];
-    if (statementIsFirstTierPlacedFunctionAwaitLocal(
-      declaration.body,
-      sourceRoot
-    )) {
+    if (statementIsFirstTierPlacedAwaitLocal(declaration.body, sourceRoot, true)) {
       if (position >= roots.length) {
         throw "native placed async local lost its lowered root";
       }
@@ -34673,400 +34319,6 @@ function rewritePlacedFunctionAwaits(
   if (placedLinear && !rewrote) {
     throw "native placed async local lost its source root";
   }
-}
-
-function statementUsesOnlyFirstTierTailAwaitSuspension(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (!statementContainsSuspension(arena, index)) return true;
-  if (statementIsFirstTierTailAwait(arena, index)) return true;
-  if (
-    arena.nodes[index].kind == StatementKind.asyncScopeStatement
-    || arena.nodes[index].kind == StatementKind.forAwaitStatement
-    || arena.nodes[index].kind == StatementKind.forTryAwaitStatement
-  ) return false;
-  match (in arena.nodes[index].expression) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        const root = tree.root;
-        if (!expressionTreeUsesOnlyFirstTierTailAwaitSuspension(
-          arena,
-          tree,
-          root
-        )) return false;
-      }
-      none => {}
-    }
-    none => {}
-  }
-  match (in arena.nodes[index].secondExpression) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        const root = tree.root;
-        if (!expressionTreeUsesOnlyFirstTierTailAwaitSuspension(
-          arena,
-          tree,
-          root
-        )) return false;
-      }
-      none => {}
-    }
-    none => {}
-  }
-  for (const child of arena.nodes[index].children) {
-    if (!statementUsesOnlyFirstTierTailAwaitSuspension(
-      arena,
-      child
-    )) return false;
-  }
-  return true;
-}
-
-function expressionTreeUsesOnlyFirstTierTailAwaitSuspension(
-  in arena: StatementArena,
-  in tree: ExpressionTree,
-  index: usize
-): boolean {
-  if (
-    tree.nodes[index].kind == ExpressionKind.awaitExpression
-    || tree.nodes[index].kind
-      == ExpressionKind.executorPlacementExpression
-  ) return false;
-  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return true;
-  for (const statement of tree.nodes[index].statements) {
-    if (!statementUsesOnlyFirstTierTailAwaitSuspension(
-      arena,
-      statement
-    )) return false;
-  }
-  for (const child of tree.nodes[index].children) {
-    if (!expressionTreeUsesOnlyFirstTierTailAwaitSuspension(
-      arena,
-      tree,
-      child
-    )) return false;
-  }
-  return true;
-}
-
-function expressionTreeFirstTierTailAwaitCount(
-  in arena: StatementArena,
-  in tree: ExpressionTree,
-  index: usize
-): usize {
-  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return 0;
-  let count: usize = 0;
-  for (const statement of tree.nodes[index].statements) {
-    count = count + statementFirstTierTailAwaitCount(arena, statement);
-  }
-  for (const child of tree.nodes[index].children) {
-    count = count + expressionTreeFirstTierTailAwaitCount(
-      arena,
-      tree,
-      child
-    );
-  }
-  return count;
-}
-
-function statementFirstTierTailAwaitCount(
-  in arena: StatementArena,
-  index: usize
-): usize {
-  if (statementIsFirstTierTailAwait(arena, index)) return 1;
-  let count: usize = 0;
-  match (in arena.nodes[index].expression) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        const root = tree.root;
-        count = count + expressionTreeFirstTierTailAwaitCount(
-          arena,
-          tree,
-          root
-        );
-      }
-      none => {}
-    }
-    none => {}
-  }
-  match (in arena.nodes[index].secondExpression) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        const root = tree.root;
-        count = count + expressionTreeFirstTierTailAwaitCount(
-          arena,
-          tree,
-          root
-        );
-      }
-      none => {}
-    }
-    none => {}
-  }
-  for (const child of arena.nodes[index].children) {
-    count = count + statementFirstTierTailAwaitCount(arena, child);
-  }
-  return count;
-}
-
-function functionUsesFirstTierMatchedTailAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (functionUsesReturnedMatchTailAwait(declaration)) return true;
-  if (declaration.body.roots.length == 0) return false;
-  let position: usize = 0;
-  while (position + 1 < declaration.body.roots.length) {
-    const root = declaration.body.roots[position];
-    if (statementContainsSuspension(declaration.body, root)) return false;
-    position = position + 1;
-  }
-  const tail = declaration.body.roots[
-    declaration.body.roots.length - 1
-  ];
-  return declaration.body.nodes[tail].kind == StatementKind.matchStatement
-    && statementFirstTierTailAwaitCount(declaration.body, tail) == 1
-    && statementUsesOnlyFirstTierTailAwaitSuspension(
-      declaration.body,
-      tail
-    );
-}
-
-function functionUsesFirstTierBranchedTailAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 2) return false;
-  let awaitCount: usize = 0;
-  for (const root of declaration.body.roots) {
-    // A branched tail call may be preceded or separated by ordinary
-    // synchronous work. The tail dispatcher already preserves those roots
-    // in its owned frame; only roots that actually suspend need the stricter
-    // terminal-if/return shape below.
-    if (!statementContainsSuspension(declaration.body, root)) continue;
-    const kind = declaration.body.nodes[root].kind;
-    if (
-      kind != StatementKind.ifStatement
-      && kind != StatementKind.returnStatement
-    ) return false;
-    if (statementContainsNestedLoopOrMatch(
-      declaration.body,
-      root
-    )) return false;
-    if (!statementUsesOnlyFirstTierTailAwaitSuspension(
-      declaration.body,
-      root
-    )) return false;
-    awaitCount = awaitCount + statementFirstTierTailAwaitCount(
-      declaration.body,
-      root
-    );
-  }
-  return awaitCount > 1;
-}
-
-function statementIsFirstTierAwaitLocal(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (arena.nodes[index].kind != StatementKind.variableStatement) {
-    return false;
-  }
-  return match (in arena.nodes[index].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        let root = tree.root;
-        // `attempt await` keeps the child's Result as the local value. No
-        // propagation rewrite is required; the linear task frame receives
-        // and owns the complete Result after the child finishes.
-        if (
-          tree.nodes[root].kind == ExpressionKind.attemptExpression
-          && tree.nodes[root].children.length == 1
-        ) root = tree.nodes[root].children[0];
-        if (
-          tree.nodes[root].kind != ExpressionKind.awaitExpression
-          || tree.nodes[root].children.length != 1
-        ) return false;
-        const operation = tree.nodes[root].children[0];
-        // A started Task<T, E> is itself awaitable. Recognize a local task
-        // binding alongside a direct async call so an ordinary async function
-        // or method can start native work, retain its frame, and join it later.
-        if (
-          tree.nodes[operation].kind == ExpressionKind.identifierExpression
-          || tree.nodes[operation].kind == ExpressionKind.memberExpression
-        ) return true;
-        if (
-          tree.nodes[operation].kind != ExpressionKind.callExpression
-          || tree.nodes[operation].children.length == 0
-        ) return false;
-        // As for a tail await, a `try` among the operands needs the frame.
-        if (expressionTreeContainsTry(tree, operation)) return false;
-        const callee = tree.nodes[operation].children[0];
-        select tree.nodes[callee].kind
-            == ExpressionKind.identifierExpression
-          || tree.nodes[callee].kind == ExpressionKind.memberExpression;
-      }
-      none => false;
-    }
-    none => false;
-  };
-}
-
-function statementContainsLexicalFrameLocal(in arena: StatementArena, index: usize): boolean {
-  const kind = arena.nodes[index].kind;
-  if (kind == StatementKind.variableStatement || kind == StatementKind.destructureStatement) return true;
-  for (const child of arena.nodes[index].children) {
-    if (statementContainsLexicalFrameLocal(arena, child)) return true;
-  }
-  return false;
-}
-
-function functionUsesFirstTierLinearAwait(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 2) return false;
-  let awaitCount: usize = 0;
-  for (const root of declaration.body.roots) {
-    if (!statementContainsSuspension(declaration.body, root)) continue;
-    if (awaitCount == 1 && statementIsStructuredJoinAwait(
-      program, importedTypes, evidence, declaration.body, root
-    )) continue;
-    // An early terminal await chooses the parent's final result. It does not
-    // initialize the later awaited local or resume through that continuation.
-    if (awaitCount == 0) {
-      const kind = declaration.body.nodes[root].kind;
-      if (
-        (kind == StatementKind.ifStatement || kind == StatementKind.returnStatement)
-        && !statementContainsNestedLoopOrMatch(declaration.body, root)
-        && !statementContainsLexicalFrameLocal(declaration.body, root)
-        && statementUsesOnlyFirstTierTailAwaitSuspension(declaration.body, root)
-      ) continue;
-    }
-    if (!statementIsFirstTierAwaitLocal(
-      declaration.body,
-      root
-    )) return false;
-    awaitCount = awaitCount + 1;
-  }
-  return awaitCount == 1;
-}
-
-function functionUsesFirstTierDoubleAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 3) return false;
-  let awaitCount: usize = 0;
-  for (const root of declaration.body.roots) {
-    if (!statementContainsSuspension(declaration.body, root)) continue;
-    if (
-      !statementIsFirstTierAwaitLocal(declaration.body, root)
-      && !statementIsFirstTierPlacedFunctionAwaitLocal(
-        declaration.body,
-        root
-      )
-    ) return false;
-    awaitCount = awaitCount + 1;
-  }
-  return awaitCount == 2;
-}
-
-function functionUsesFirstTierPrefixedTailAwait(
-  in declaration: FunctionDeclaration
-): boolean {
-  if (declaration.body.roots.length < 2) return false;
-  let position: usize = 0;
-  while (position + 1 < declaration.body.roots.length) {
-    const root = declaration.body.roots[position];
-    if (
-      statementContainsSuspension(declaration.body, root)
-    ) return false;
-    const kind = declaration.body.nodes[root].kind;
-    if (
-      kind != StatementKind.variableStatement
-      && kind != StatementKind.ifStatement
-      && kind != StatementKind.whileStatement
-      && kind != StatementKind.assignmentStatement
-      && kind != StatementKind.expressionStatement
-    ) return false;
-    if (kind == StatementKind.variableStatement) {
-      if (declaration.body.nodes[root].children.length > 0) return false;
-      match (in declaration.body.nodes[root].expression) {
-        some(_) => {}
-        none => return false;
-      }
-    }
-    position = position + 1;
-  }
-  const tail = declaration.body.roots[
-    declaration.body.roots.length - 1
-  ];
-  return statementIsFirstTierTailAwait(declaration.body, tail);
-}
-
-function expressionTreeContainsSuspension(
-  in arena: StatementArena,
-  in tree: ExpressionTree,
-  index: usize
-): boolean {
-  if (
-    tree.nodes[index].kind == ExpressionKind.awaitExpression
-    || tree.nodes[index].kind
-      == ExpressionKind.executorPlacementExpression
-  ) return true;
-  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
-  for (const statement of tree.nodes[index].statements) {
-    if (statementContainsSuspension(arena, statement)) return true;
-  }
-  for (const child of tree.nodes[index].children) {
-    if (expressionTreeContainsSuspension(arena, tree, child)) return true;
-  }
-  return false;
-}
-
-function statementContainsSuspension(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (
-    arena.nodes[index].kind == StatementKind.asyncScopeStatement
-    || arena.nodes[index].kind == StatementKind.forAwaitStatement
-    || arena.nodes[index].kind == StatementKind.forTryAwaitStatement
-  ) return true;
-  match (in arena.nodes[index].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        const root = tree.root;
-        if (expressionTreeContainsSuspension(arena, tree, root)) return true;
-      }
-      none => {}
-    }
-    none => {}
-  }
-  match (in arena.nodes[index].secondExpression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => {
-        const root = tree.root;
-        if (expressionTreeContainsSuspension(arena, tree, root)) return true;
-      }
-      none => {}
-    }
-    none => {}
-  }
-  for (const child of arena.nodes[index].children) {
-    if (statementContainsSuspension(arena, child)) return true;
-  }
-  return false;
-}
-
-function functionContainsSuspension(
-  in declaration: FunctionDeclaration
-): boolean {
-  for (const root of declaration.body.roots) {
-    if (statementContainsSuspension(declaration.body, root)) return true;
-  }
-  return false;
 }
 
 function statementContainsLoopControl(
@@ -35104,21 +34356,6 @@ function statementTreeContainsTry(
   if (statementExpressionContainsTry(arena, index)) return true;
   for (const child of arena.nodes[index].children) {
     if (statementTreeContainsTry(arena, child)) return true;
-  }
-  return false;
-}
-
-function statementContainsNestedLoopOrMatch(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (
-    arena.nodes[index].kind == StatementKind.whileStatement
-    || arena.nodes[index].kind == StatementKind.forStatement
-    || arena.nodes[index].kind == StatementKind.matchStatement
-  ) return true;
-  for (const child of arena.nodes[index].children) {
-    if (statementContainsNestedLoopOrMatch(arena, child)) return true;
   }
   return false;
 }
@@ -41488,17 +40725,12 @@ function lowerFunction(
     const firstTierDoubleAwait = functionUsesFirstTierDoubleAwait(
       declaration
     );
-    const firstTierPlacedFunctionLinear = executorAffinity
-        != "thread.main"
-      && functionUsesFirstTierPlacedFunctionLinearAwait(declaration);
-    const firstTierPlacedMethodLinear = executorAffinity
-        != "thread.main"
-      && functionUsesFirstTierPlacedMethodLinearAwait(declaration);
-    const firstTierLinearAwait = functionUsesFirstTierLinearAwait(
-        program, importedTypes, evidence, declaration
-      )
-      || firstTierPlacedFunctionLinear
-      || firstTierPlacedMethodLinear;
+    let joins = Array<usize>();
+    for (const root of declaration.body.roots) {
+      if (statementIsStructuredJoinAwait(program, importedTypes, evidence, declaration.body, root)) joins.push(root);
+    }
+    const firstTierLinearAwait = functionUsesFirstTierLinearAwait(declaration, joins)
+      || (executorAffinity != "thread.main" && functionUsesFirstTierPlacedLinearAwait(declaration, false));
     if (firstTierLinearAwait) {
       for (const statement of declaration.body.nodes) {
         match (in statement.expression) {
@@ -41521,18 +40753,11 @@ function lowerFunction(
         }
       }
     }
-    const firstTierPlacedMethodTail = executorAffinity
-        != "thread.main"
-      && functionUsesFirstTierPlacedMethodTailAwait(declaration);
-    const firstTierPlacedFunctionTail = executorAffinity
-        != "thread.main"
-      && functionUsesFirstTierPlacedFunctionTailAwait(declaration);
     const firstTierTailAwait = !cxxFrame && ((
         executorAffinity != "thread.main"
         && (
         functionUsesFirstTierTailAwait(declaration)
-        || firstTierPlacedMethodTail
-        || firstTierPlacedFunctionTail
+        || functionUsesFirstTierPlacedTailAwait(declaration, false)
         || functionUsesFirstTierPrefixedTailAwait(declaration)
         || functionUsesFirstTierMatchedTailAwait(declaration)
         || (
