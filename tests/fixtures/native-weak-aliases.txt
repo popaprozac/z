@@ -1,0 +1,26 @@
+passed true true true true true
+pair true true true 2
+list true true
+list true true
+option true true true
+yielded true true
+yielded true true
+yielded true true
+released 1
+chosen 3
+chosen 2
+chosen 3
+released 3
+released 2
+made true
+released 4
+gone false false
+closure true true true true
+released 5
+closure false
+keeper true true true
+waited true true
+🚀é 3 3
+size 1
+size 5
+released 6

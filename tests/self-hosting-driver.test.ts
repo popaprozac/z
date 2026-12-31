@@ -5392,9 +5392,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // Then what an async function and a generator still read after a wait: found
   // values, what lent closures read, and Objective-C objects and C++ values.
   // Then values that C borrows from no variable, loops in a program with a C++
-  // header, and awaited Objective-C methods.
+  // header, and awaited Objective-C methods. Then other names for `Weak<T>`, and
+  // the places that can change a TextBuffer.
   for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp",
-    "native-lent-values", "native-cpp-lists", "native-awaited-messages"]) {
+    "native-lent-values", "native-cpp-lists", "native-awaited-messages", "native-weak-aliases"]) {
     const fixture = resolve(projectRoot, "tests/fixtures", name);
     const run = spawnSync(driver, ["run", `${fixture}.zs`], {
       encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -5434,6 +5435,29 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     const outside = spawnSync(textRangeProgram, given, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.notEqual(outside.status, 0, `${given.length}`);
     assert.equal(outside.stdout, "", `${given.length}`);
+  }
+  // A TextBuffer that is not in `let` storage can't be changed.
+  const keptText = resolve(directory, "kept-text.zs");
+  const needsLet = 'mutable collection method "appendCodePoint" requires addressable let storage';
+  for (const [body, message] of [
+    ["const text = TextBuffer(); text.appendCodePoint(65);", needsLet],
+    ["const text: Output = TextBuffer(); text.appendCodePoint(65);", needsLet],
+    ["lent.appendCodePoint(65);", needsLet],
+    ["const page = Page({ text: TextBuffer() }); page.text.appendCodePoint(65);", needsLet],
+    ["let maybe = Option.some(TextBuffer()); maybe?.appendCodePoint(65);",
+      'optional call cannot invoke mutating method "appendCodePoint"; use an explicit match'],
+  ] as const) {
+    writeFileSync(keptText, [
+      'import { TextBuffer } from "std/text";',
+      "type Output = TextBuffer;",
+      "struct Page { text: TextBuffer; }",
+      `function change(in lent: TextBuffer): void { ${body} }`,
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", keptText], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, body);
+    assert.ok(refused.stderr.includes(message), refused.stderr);
   }
   // A String a call or a template made, compared or read where it stands or
   // written as a template part, is destroyed once (each leaked before):
