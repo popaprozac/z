@@ -38,11 +38,11 @@ test("lowers the complete native frontend graph to C", () => {
   );
   assert.match(
     emission.stdout,
-    /z_stage1_arena_create_\d+___z_Array_ParsedModule\(&\(arena_\), parsed_\)/,
+    /z_stage1_arena_create_\d+___z_Array_ParsedModule\(&\(arena_\), \(_z_stage1_live_parsed = false, parsed_\)\)/,
   );
   assert.match(
     emission.stdout,
-    /\.payload = \{ \.success = \(Z_ParsedModuleBatch\)\{\.arena_ = arena_, \.modules_ = storedModules_\}/,
+    /\.payload = \{ \.success = \(Z_ParsedModuleBatch\)\{\.arena_ = \(_z_stage1_live_arena = false, arena_\), \.modules_ = storedModules_\}/,
   );
   const parsedBatchDestructor = emission.stdout.match(
     /static __attribute__\(\(unused\)\) void Z_ParsedModuleBatch_deinit\(Z_ParsedModuleBatch \*self\) \{[^]*?\n\}/,

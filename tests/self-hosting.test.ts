@@ -7961,14 +7961,11 @@ test("lowers filesystem lock ownership through the native frontend", () => {
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(emission.stdout, /typedef struct Z_FsLock/);
   assert.match(emission.stdout, /z_stage1_fs_lock/);
-  assert.match(
-    emission.stdout,
-    /Z_FsLock_deinit\(&\(lock_\)\);\n  return/,
-  );
-  assert.doesNotMatch(
-    emission.stdout,
-    /Z_FsLock_deinit\(&\(lock_?\)\);[\s\S]*Z_FsLock_deinit\(&lock_?\)/,
-  );
+  // `unlock` releases the lock, so the release at the end checks that it still
+  // holds one.
+  assert.match(emission.stdout, /\(_z_stage1_live_lock = false, Z_FsLock_deinit\(&\(lock_\)\)\);/);
+  assert.match(emission.stdout, /if \(_z_stage1_live_lock\) Z_FsLock_deinit\(&lock_\);\n  return/);
+  assert.doesNotMatch(emission.stdout, /\n\s*Z_FsLock_deinit\(&lock_\)/);
 
   const directory = mkdtempSync("/tmp/z-self-host-fs-lock-");
   const executable = resolve(directory, "fs-lock");

@@ -1,0 +1,154 @@
+  released note 1
+moved: failed 7
+  released note 2
+returned: failed 7
+  consumed note 3
+  released note 3
+  released note 4
+between: failed 7
+  released note 10
+each pass: failed 7
+  released note 7
+method: failed 7
+  released note 6
+closure: failed 7
+  released item 1
+  consumed note 1
+  released note 1
+moved: 2
+  released note 2
+returned: 2
+  consumed note 3
+  released note 3
+  consumed note 4
+  released note 4
+between: 5
+  consumed note 10
+  released note 10
+  consumed note 11
+  released note 11
+each pass: 21
+  consumed note 7
+  released note 7
+method: 8
+  consumed note 6
+  released note 6
+closure: 7
+  released item 1
+  released note 5
+without waiting: failed 7
+  consumed note 5
+  released note 5
+without waiting: 6
+  released note 20
+first: 8
+  consumed note 20
+  released note 20
+first: 20
+  released note 23
+branch or: 9
+  consumed note 23
+  released note 23
+branch or: 24
+  released note 21
+both: false
+  consumed note 21
+  released note 21
+both: true
+  released note 22
+either: true
+  consumed note 22
+  released note 22
+either: true
+  released item 31
+  released item 30
+branch: 31
+branch: 5
+  released item 31
+  released item 32
+  released item 30
+loop: 32
+  released item 31
+  released item 32
+  ended with item 30
+  released item 30
+loop: 0
+  released item 31
+  released item 32
+  released item 30
+  released item 31
+  released item 30
+two loops: 63
+  released item 31
+  left the loop
+  released item 30
+stored: 31
+flag true, fails true
+  released item 1
+shared: 11
+  released item 3
+  released item 1
+shared second: failed 7
+  released note 1
+given up: 1
+  released item 1
+field: 11
+  released item 1
+element: 11
+  released item 1
+across waits: 11
+flag true, fails false
+  released item 1
+shared: 11
+  released item 3
+  released item 2
+  released item 1
+shared second: 21
+  released note 1
+given up: 1
+  released item 1
+field: 11
+  released item 1
+element: 11
+  released item 1
+across waits: 11
+flag false, fails true
+  released item 1
+shared: failed 7
+  released item 3
+  released item 1
+shared second: 11
+  released note 1
+given up: failed 7
+  released item 1
+field: failed 7
+  released item 1
+element: failed 7
+  released item 1
+across waits: failed 7
+flag false, fails false
+  released item 2
+  released item 1
+shared: 21
+  released item 3
+  released item 1
+shared second: 11
+  released note 2
+  released note 1
+given up: 2
+  released item 2
+  released item 1
+field: 21
+  released item 2
+  released item 1
+element: 21
+  released item 2
+  released item 1
+across waits: 21
+  released item 1
+field or match: 11
+  released item 4
+  released item 1
+field or match: 41
+  released item 1
+field or match: 11

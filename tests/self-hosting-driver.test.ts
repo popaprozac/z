@@ -5393,9 +5393,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // values, what lent closures read, and Objective-C objects and C++ values.
   // Then values that C borrows from no variable, loops in a program with a C++
   // header, and awaited Objective-C methods. Then other names for `Weak<T>`, and
-  // the places that can change a TextBuffer.
+  // the places that can change a TextBuffer. Then values released once however a
+  // function, a loop, or a conditional's arm is left.
   for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp",
-    "native-lent-values", "native-cpp-lists", "native-awaited-messages", "native-weak-aliases"]) {
+    "native-lent-values", "native-cpp-lists", "native-awaited-messages", "native-weak-aliases",
+    "native-early-exit-releases"]) {
     const fixture = resolve(projectRoot, "tests/fixtures", name);
     const run = spawnSync(driver, ["run", `${fixture}.zs`], {
       encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
