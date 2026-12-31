@@ -23,6 +23,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   LoweredParameter,
   LoweredParameterMode,
   LoweredProgram,
+  LoweredSet,
   LoweredStatement,
   LoweredStatementKind,
   LoweredStruct,
@@ -29891,8 +29892,38 @@ function appendTypeDefinitions(
     output.append(declaration.name);
     output.append(";\n\n");
   }
+  let fixedArrayStates = Array<u8>();
+  let structStates = Array<u8>();
+  let enumStates = Array<u8>();
+  let stateIndex: usize = 0;
+  while (stateIndex < program.fixedArrays.length) {
+    fixedArrayStates.push(0);
+    stateIndex = stateIndex + 1;
+  }
+  stateIndex = 0;
+  while (stateIndex < program.structs.length) {
+    structStates.push(0);
+    stateIndex = stateIndex + 1;
+  }
+  stateIndex = 0;
+  while (stateIndex < program.enums.length) {
+    enumStates.push(0);
+    stateIndex = stateIndex + 1;
+  }
   for (const declaration of program.sets) {
-    if (declaration.elementType.kind == LoweredTypeKind.structType) {
+    // C can't name an enum before it is defined.
+    if (declaration.elementType.kind == LoweredTypeKind.enumType) {
+      let element: usize = 0;
+      while (element < program.enums.length) {
+        if (program.enums[element].name == declaration.elementType.name) {
+          try appendEnumDefinition(inout output, program, element, inout fixedArrayStates, inout structStates,
+            inout enumStates);
+        }
+        element = element + 1;
+      }
+    }
+    if (declaration.elementType.kind == LoweredTypeKind.structType
+      || declaration.elementType.kind == LoweredTypeKind.classType) {
       output.append("typedef struct Z_");
       output.append(declaration.elementType.name);
       output.append(" Z_");
@@ -29942,24 +29973,6 @@ function appendTypeDefinitions(
     || program.maps.length > 0
     || program.sets.length > 0
   ) output.append("\n");
-  let fixedArrayStates = Array<u8>();
-  let structStates = Array<u8>();
-  let enumStates = Array<u8>();
-  let stateIndex: usize = 0;
-  while (stateIndex < program.fixedArrays.length) {
-    fixedArrayStates.push(0);
-    stateIndex = stateIndex + 1;
-  }
-  stateIndex = 0;
-  while (stateIndex < program.structs.length) {
-    structStates.push(0);
-    stateIndex = stateIndex + 1;
-  }
-  stateIndex = 0;
-  while (stateIndex < program.enums.length) {
-    enumStates.push(0);
-    stateIndex = stateIndex + 1;
-  }
   for (const declaration of program.structs) {
     if (declaration.nativeCName.byteLength > 0) {
       output.append("typedef struct ");
@@ -30656,6 +30669,15 @@ function appendArrayPopRuntime(
   }
 }
 
+function appendSetElementRelease(
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredSet, in indent: String, in place: String
+): void {
+  if (!loweredTypeNeedsDeinit(program, declaration.elementType)) return;
+  output.append(`${indent}Z_${declaration.elementType.name}`);
+  if (declaration.elementType.kind == LoweredTypeKind.classType) output.append(`_release(${place});\n`);
+  else output.append(`_deinit(&${place});\n`);
+}
+
 function appendSetRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -30783,11 +30805,7 @@ function appendSetRuntime(
     output.append("    } else if ((stored >> 32) == hash && Z_");
     output.append(declaration.name);
     output.append("_equal(self->values[(uint32_t)stored - 1], value)) {\n");
-    if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
-      output.append("      Z_");
-      output.append(declaration.elementType.name);
-      output.append("_deinit(&value);\n");
-    }
+    appendSetElementRelease(inout output, program, declaration, "      ", "value");
     output.append("      return false;\n    }\n");
     output.append("    slot = (slot + 1) & (self->bucketCount - 1);\n");
     output.append("  }\n");
@@ -30900,11 +30918,7 @@ function appendSetRuntime(
     output.append("_equal(self->values[(uint32_t)stored - 1], value)) {\n");
     output.append("      const size_t entry = (uint32_t)stored - 1;\n");
     output.append("      const size_t last = self->length - 1;\n");
-    if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
-      output.append("      Z_");
-      output.append(declaration.elementType.name);
-      output.append("_deinit(&self->values[entry]);\n");
-    }
+    appendSetElementRelease(inout output, program, declaration, "      ", "self->values[entry]");
     output.append("      self->buckets[slot] = UINT64_MAX;\n");
     output.append("      self->tombstones += 1;\n");
     output.append("      if (entry != last) {\n");
@@ -30928,11 +30942,7 @@ function appendSetRuntime(
     output.append(declaration.name);
     output.append(" *self) {\n");
     output.append("  while (self->length > 0) {\n    self->length -= 1;\n");
-    if (loweredTypeNeedsDeinit(program, declaration.elementType)) {
-      output.append("    Z_");
-      output.append(declaration.elementType.name);
-      output.append("_deinit(&self->values[self->length]);\n");
-    }
+    appendSetElementRelease(inout output, program, declaration, "    ", "self->values[self->length]");
     if (strongSlots) output.append(`    self->values[self->length] = (${elementType}){};\n`);
     output.append("  }\n");
     output.append("  if (self->bucketCount > 0) memset(self->buckets, 0, self->bucketCount * sizeof(uint64_t));\n");

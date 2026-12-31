@@ -318,8 +318,10 @@ import {
 } from "./semantic-pattern-validation.zs";
 import {
   binaryOperatorType,
+  keyTypeProblem,
   operatorOperandType,
   scalarViewValueType,
+  typeCanBeKey,
   typeIsHashed,
   unaryOperatorType,
 } from "./semantic-operators.zs";
@@ -12993,29 +12995,13 @@ function inferExpressionNodeKind(
     match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
-        recordForeignValueResolution(
-          modules,
-          moduleIndex,
-          tree,
-          index,
-          modules[location.moduleIndex].symbols[
-            location.symbolIndex
-          ].valueType,
-          targetName,
-          inout evidence
-        );
+        const constantType = constantTypeName(modules, location, moduleIndex);
+        recordForeignValueResolution(modules, moduleIndex, tree, index, constantType, targetName, inout evidence);
         const constant = view modules[location.moduleIndex].symbols[location.symbolIndex];
         if (constant.foreignStored || constant.foreignHeader.byteLength == 0) {
           evidence.storedConstantReads.add(tree.nodes[index].offset);
         }
-        return modules[location.moduleIndex].symbols[
-          location.symbolIndex
-        ].valueType.copyBytes(
-          0,
-          modules[location.moduleIndex].symbols[
-            location.symbolIndex
-          ].valueType.byteLength
-        );
+        return constantType;
       }
       none => {}
     }
@@ -13883,29 +13869,13 @@ function inferExpressionNodeKind(
     match (foreignValueSymbolLocation(modules, moduleIndex, tree, index, bindings)) {
       some(location) => {
         const targetName = valueSymbolTargetName(modules, location);
-        recordForeignValueResolution(
-          modules,
-          moduleIndex,
-          tree,
-          index,
-          modules[location.moduleIndex].symbols[
-            location.symbolIndex
-          ].valueType,
-          targetName,
-          inout evidence
-        );
+        const constantType = constantTypeName(modules, location, moduleIndex);
+        recordForeignValueResolution(modules, moduleIndex, tree, index, constantType, targetName, inout evidence);
         const constant = view modules[location.moduleIndex].symbols[location.symbolIndex];
         if (constant.foreignStored || constant.foreignHeader.byteLength == 0) {
           evidence.storedConstantReads.add(tree.nodes[index].offset);
         }
-        return modules[location.moduleIndex].symbols[
-          location.symbolIndex
-        ].valueType.copyBytes(
-          0,
-          modules[location.moduleIndex].symbols[
-            location.symbolIndex
-          ].valueType.byteLength
-        );
+        return constantType;
       }
       none => {}
     }
@@ -15603,7 +15573,8 @@ function inferExpressionNodeKind(
     // A `thread.spawn` closure's body is a worker body, and so are closures
     // nested in it (as in Stage 0); helper functions are not.
     const threadBodyMarker = threadBodyClosureBindingName(node.offset);
-    const threadBody = valueBindingType(bindings, threadBodyMarker) == "true"
+    const threadBodyMarkerSet = valueBindingType(bindings, threadBodyMarker) == "true";
+    const threadBody = threadBodyMarkerSet
       || valueBindingType(bindings, "__z_native_thread_body") == "true" ? "true" : "";
     addValueBinding(inout closureBindings, "__z_native_thread_body", threadBody);
     const runOnceMarker = runOnceClosureBindingName(node.offset);
@@ -15813,7 +15784,10 @@ function inferExpressionNodeKind(
           let visiting = Array<String>();
           if (typeHasCleanup(modules, moduleIndex, captureType, visiting)) {
             const sharedCapture = sharedCaptureBindingName(capture);
-            const keeps = runsOnce ? "false" : "true";
+            // A body that runs once inside one that can run again takes from
+            // the outer closure, unless it is a worker with its own reference.
+            const outerKeeps = threadBodyMarkerSet ? "" : valueBindingType(bindings, sharedCapture);
+            const keeps = runsOnce && outerKeeps != "true" ? "false" : "true";
             addValueBinding(inout closureBindings, sharedCapture, keeps);
           }
         }
@@ -16776,6 +16750,13 @@ function inferExpressionNodeKind(
         return "";
       }
       const base = identifierLookupName(callee);
+      if (importedStandardType(module, base, "std/hash", "Hasher")) throw resolutionError(
+        ModuleResolveErrorKind.unknownName,
+        module.path,
+        "a Hasher cannot be made; a Map or a Set gives one to its key's `hash` method",
+        tree.nodes[calleeIndex].line,
+        tree.nodes[calleeIndex].column
+      );
       const callAdvice = intrinsicTypeCallAdvice(base);
       if (callAdvice.byteLength > 0) throw resolutionError(
         ModuleResolveErrorKind.unknownName,
@@ -17392,6 +17373,17 @@ function inferExpressionNodeKind(
           inout evidence
         );
         return copiedString(callee);
+      }
+      // A generic function meets its real key type only here.
+      if (base == "Map" || base == "Set") {
+        const key = match (genericTypeShape(callee)) {
+          some(container) => copy container.arguments[0];
+          none => "";
+        };
+        if (key.byteLength > 0 && !typeCanBeKey(modules, moduleIndex, key)) {
+          const problem = keyTypeProblem(base, key);
+          throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path, problem, node.line, node.column);
+        }
       }
       if (base == "Once") {
         match (genericTypeShape(callee)) {
@@ -18531,6 +18523,11 @@ function inferExpressionNodeKind(
           const argumentNodes = callArgumentNodes(children);
           if (argumentNodes.length != 1) throw resolutionError(
             ModuleResolveErrorKind.typeMismatch, module.path, "Hasher.add expects exactly one value", node.line, node.column
+          );
+          const hasherRoot = expressionStorageRootName(tree, receiverIndex);
+          if (hasherRoot.byteLength == 0 || !valueBindingIsMutable(bindings, hasherRoot)) throw resolutionError(
+            ModuleResolveErrorKind.typeMismatch, module.path, "Hasher.add changes the hasher, so it needs an `inout` one",
+            tree.nodes[receiverIndex].line, tree.nodes[receiverIndex].column
           );
           const added = argumentNodes[0];
           let addedType = try inferExpressionNodeType(module, modules, moduleIndex, arena, tree, added,
@@ -24065,6 +24062,18 @@ function requireDispatchCarriedSyntax(
     }
     none => {}
   }
+}
+
+// The type of a constant as `moduleIndex` names it: the module that declares
+// the constant may know the type by a name that means another one here, or none.
+function constantTypeName(
+  in modules: Array<ResolvedModule>,
+  in location: ModuleSymbolLocation,
+  moduleIndex: usize
+): String {
+  const declared = view modules[location.moduleIndex].symbols[location.symbolIndex].valueType;
+  if (location.moduleIndex == moduleIndex) return copy declared;
+  return rebaseTypeName(modules, location.moduleIndex, moduleIndex, declared);
 }
 
 // The type of a constant's value, checked with no locals in scope as `expected`

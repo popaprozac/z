@@ -4306,6 +4306,11 @@ and readonly nominal `Hashable` elements across `add`, `has`, `remove`,
 `delete`, and `clear`; `remove` transfers the owned element through
 `Option<T>`, while `delete` destroys it in place.
 
+Natively an object is a key or an element too, found by its identity. A type
+that can't be hashed, such as an `Array`, an `Option`, an enum with payloads, or
+a struct that isn't `Hashable`, is refused where the `Map` or `Set` is written;
+in a generic function, for each type it is used with.
+
 `Map` supports ordinary Z values, shared Z-class and Objective-C identity,
 ARC-managed function values, and move-only native C++ values. Inserting a
 function value retains its callable handle, `get` returns an independently
@@ -4378,9 +4383,10 @@ safety and cleanup rules after it adds more pages.
 
 Native lowering uses aligned stable pages plus type-specific create
 helpers; cleanup-bearing values register one reverse-order cleanup record while
-cleanup-free values register none. Selective aliases such as
-`import { Arena as Region } from "std/memory";` preserve the same ownership and
-runtime behavior.
+cleanup-free values register none. A selective import may give a standard type
+another name, as `import { Arena as Region } from "std/memory";` or
+`import { Map as Dict } from "std/collections";` does: it is the same type
+wherever that name is written.
 
 A local value struct may retain multiple views from one proven owner and then
 move directly into that same Arena:
@@ -4789,8 +4795,10 @@ the program, so a rule about a type, such as what may hold a `view`, is the
 same under each of its names. Errors and the types that editors show for
 locals spell the type itself.
 
-Methods may introduce type parameters independently of their owner. Arguments
-are inferred at the call site or supplied explicitly:
+Methods may introduce type parameters independently of their owner. Natively a
+type parameter needs a name that isn't a type already in view: a declared or
+imported type, an alias, a built-in type, or its owner's type parameter.
+Arguments are inferred at the call site or supplied explicitly:
 
 ```z
 struct Slot {

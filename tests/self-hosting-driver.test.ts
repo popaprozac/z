@@ -5013,6 +5013,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released 20", "released 20", "toggle 20 20 0 0", "released 31", "released 30", "list 2 2",
     "released 31", "released 30", "grow 2 3", "chain 41 42", "worker 7", "released 40", "",
   ].join("\n"));
+  // Sets of enums and objects, buffers in a list, standard types under other
+  // names, a shared object given to a worker, a `try` in an arm and in what an
+  // arm calls, an imported enum from a worker, and a worker from a `deinit`.
+  const elementsRun = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-elements-and-captures/main.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(elementsRun.status, 0, elementsRun.stderr);
+  assert.equal(elementsRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "true false true", "false true 1", "true false true true", "true 1", "cleared 0",
+    "page 2 released", "page 1 released", "abé", "renamed 1 1 7 6 8",
+    "page 5 released", "page 3 released", "pair 35", "page 6 released", "page 5 released", "nested 56",
+    "page 4 released", "page 3 released", "pair 34", "nested 0",
+    "page 3 released", "failed nine", "nested failed nine",
+    "worker 7", "rows 1 second 4", "half 2", "nothing", "half failed odd 5",
+    "job 1 released", "job 1 finished", "",
+  ].join("\n"));
   // A name declared again in a frame is a variable of its own: in branches,
   // loops, patterns, scopes, generators, async closures and methods.
   const repeatedNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-repeated-names.zs")], {
@@ -5976,6 +5992,60 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "",
     ].join("\n"));
     const refused = spawnSync(driver, ["check", closureRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, body).toBe(1);
+    expect(refused.stderr, body).toContain(message);
+  }
+  // A type parameter is a new name: it can't repeat a type in view.
+  const nameRefusal = resolve(directory, "type-parameter-refusal.zs");
+  for (const [declaration, name] of [
+    ["function same<Name>(value: Name): Name { return value; }", "Name"],
+    ["function same<Size>(value: Size): Size { return value; }", "Size"],
+    ["function same<String>(value: String): String { return value; }", "String"],
+    ["function same<T, T>(value: T): T { return value; }", "T"],
+    ["struct Box<T> { value: T; function other<T>(next: T): T { return next; } }", "T"],
+    ["class Box<Name> { value: Name; constructor(value: Name) { this.value = value; } }", "Name"],
+  ]) {
+    writeFileSync(nameRefusal, [
+      "type Name = String;",
+      "enum Size { small, big }",
+      declaration,
+      "function main(): i32 { return 0; }",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", nameRefusal], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    expect(refused.status, declaration).toBe(1);
+    expect(refused.stderr, declaration).toContain(`"${name}" is already a type here`);
+  }
+  // So is a key that can't be found again, and a Hasher that can't change.
+  const keyRefusal = resolve(directory, "key-refusal.zs");
+  for (const [body, message] of [
+    ["const a = Map<Array<i32>, i32>();", "a Map key cannot be Array<i32>"],
+    ["const a = Map<Option<i32>, i32>();", "a Map key cannot be Option<i32>"],
+    ["const a = Set<Loose>();", "a Set cannot hold Loose"],
+    ["const a = Set<Size>();", "a Set cannot hold Size"],
+    ["const a = Set<() => i32>();", "a Set cannot hold () => i32"],
+    ["const a = held(Size.small);", "a Set cannot hold Size"],
+    ["const a = Hasher();", "a Hasher cannot be made"],
+    ["let h = Hasher();", "a Hasher cannot be made"],
+  ]) {
+    writeFileSync(keyRefusal, [
+      'import { Map, Set } from "std/collections";',
+      'import { Hasher } from "std/hash";',
+      "struct Loose { x: i32; }",
+      "enum Size { small, big i32 }",
+      "function feed(in hasher: Hasher): void {}",
+      "function held<T>(value: T): usize { const all = Set<T>(); return all.length; }",
+      "function main(): i32 {",
+      `  ${body}`,
+      "  return 0;",
+      "}",
+      "",
+    ].join("\n"));
+    const refused = spawnSync(driver, ["check", keyRefusal], {
       encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
     });
     expect(refused.status, body).toBe(1);

@@ -410,7 +410,6 @@ export const selfHostEmitFixtureClassifications: Readonly<
   "self-host-emit-thread-owned-local.zs": focusedPositive,
   "self-host-emit-thread-owned-result.zs": focusedPositive,
   "self-host-emit-thread-shared-capture.zs": differential,
-  "self-host-emit-thread-shared-removal-invalid.zs": focusedNegative,
   "self-host-emit-thread-task.zs": differential,
   "self-host-emit-thread-void.zs": focusedPositive,
   "self-host-emit-thread-worker-result-context.zs": focusedPositive,

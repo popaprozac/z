@@ -293,6 +293,8 @@ export struct LoweredEnum {
   variants: Array<LoweredVariant>;
   payloadBearing: boolean;
   needsDeinit: boolean;
+  // A worker may give it to another thread, judged where it is declared.
+  workerDestructible: boolean = false;
   // A payload holds a C++ value: the enum is a C++ struct whose union member
   // is constructed and destroyed explicitly, built through factories.
   cxxPayloads: boolean = false;
@@ -15081,10 +15083,10 @@ function attachThreadCaptureMoveFlags(
   }
 }
 
-function validateOwnedThreadCaptures(
+function prepareThreadCaptureMoves(
   in captures: Array<LoweredClosureCapture>,
   in captureMode: String,
-  in expressions: Array<LoweredExpression>,
+  inout expressions: Array<LoweredExpression>,
   bodyStart: usize
 ): void throws String {
   for (const capture of captures) {
@@ -15092,12 +15094,29 @@ function validateOwnedThreadCaptures(
     if (capture.owned && captureMode != "move") {
       throw `native thread.spawn requires a move closure to transfer ownership-bearing capture ${capture.name}`;
     }
-    if (
-      sharedArc
-      && loweredRangeMovesName(expressions, bodyStart, capture.name)
-    ) {
-      throw `native thread.spawn cannot consume shared ARC capture ${capture.name}`;
+    // The worker holds a reference to a shared object until it ends, so giving
+    // the object away takes another one.
+    if (sharedArc) shareMovedCapture(inout expressions, bodyStart, capture);
+  }
+}
+
+function shareMovedCapture(
+  inout expressions: Array<LoweredExpression>,
+  bodyStart: usize,
+  in capture: LoweredClosureCapture
+): void {
+  let index = bodyStart;
+  while (index < expressions.length) {
+    if (expressions[index].kind == LoweredExpressionKind.moveValue && expressions[index].children.length == 1) {
+      const operand = expressions[index].children[0];
+      if ((expressions[operand].kind == LoweredExpressionKind.localValue
+        || expressions[operand].kind == LoweredExpressionKind.parameterValue)
+        && expressions[operand].value == capture.name) {
+        expressions[index].kind = LoweredExpressionKind.retainValue;
+        expressions[index].value = copy capture.type.name;
+      }
     }
+    index = index + 1;
   }
 }
 
@@ -22129,10 +22148,10 @@ function lowerExpressionNode(
             0,
             tree.nodes[closureInput].offset
           );
-          try validateOwnedThreadCaptures(
+          try prepareThreadCaptureMoves(
             captures,
             tree.nodes[closureInput].value,
-            output,
+            inout output,
             bodyStart
           );
           for (const capture of captures) {
@@ -22532,6 +22551,7 @@ function lowerExpressionNode(
               receiverInput,
               inout output
             );
+            markMutableStorage(inout output, receiver);
             const argumentInput = tree.nodes[index].children[1];
             const lowered = try lowerExpression(
               program,
@@ -24054,6 +24074,7 @@ function lowerExpressionNode(
         receiverInput,
         inout output
       );
+      markMutableStorage(inout output, receiver);
       let children = Array<usize>();
       children.push(receiver);
       let argument: usize = 1;
@@ -29902,24 +29923,36 @@ function lowerValueArmStatement(
     arena.nodes[index].kind == StatementKind.expressionStatement
     || arena.nodes[index].kind == StatementKind.selectStatement
   ) {
-    return match (in arena.nodes[index].expression) {
-      some(expression) => try lowerValueDestination(
-        program,
-        importedTypes,
-        evidence,
-        arena,
-        ownerName,
-        context,
-        index,
-        expression,
-        returnValue,
-        valueBinding,
-        valueTypeName,
-        inout expressions,
-        inout statements
-      );
+    // What the value holds inside it runs first: a `try` under the root
+    // (the root's own is the destination's) and a `match` value.
+    let preludes = Array<usize>();
+    let lowered: usize = 0;
+    match (in arena.nodes[index].expression) {
+      some(expression) => {
+        try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, expression,
+          false, inout expressions, inout statements, inout preludes);
+        try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
+          true, expression, inout expressions, inout statements, inout preludes);
+        lowered = try lowerValueDestination(
+          program,
+          importedTypes,
+          evidence,
+          arena,
+          ownerName,
+          context,
+          index,
+          expression,
+          returnValue,
+          valueBinding,
+          valueTypeName,
+          inout expressions,
+          inout statements
+        );
+      }
       none => throw "native value-match lowering received an empty arm";
-    };
+    }
+    if (preludes.length == 0) return lowered;
+    return wrapStatementPreludes(expressions, inout statements, preludes, lowered);
   }
   if (arena.nodes[index].kind == StatementKind.blockStatement) {
     if (arena.nodes[index].children.length == 0) {
@@ -33114,10 +33147,11 @@ function completeNativeClosureBlocks(
       if (expressions[expressionIndex].labels.length < 6) {
         throw "native thread.spawn lowering lost its capture mode";
       }
-      try validateOwnedThreadCaptures(
+      const captureMode = copy expressions[expressionIndex].labels[4];
+      try prepareThreadCaptureMoves(
         captures,
-        expressions[expressionIndex].labels[4],
-        expressions,
+        captureMode,
+        inout expressions,
         bodyExpressionStart
       );
       for (const capture of captures) {
@@ -34103,6 +34137,12 @@ function collectNestedTryExpressions(
     if (expressionTreeContainsTry(tree, index)) {
       throw `native nested try propagation inside a value-if branch at ${tree.nodes[index].line}:${tree.nodes[index].column} still requires value-if branch-result normalization`;
     }
+    return;
+  }
+  // An arm runs its own `try`s, and only when it is chosen.
+  if (tree.nodes[index].kind == ExpressionKind.matchExpression && tree.nodes[index].children.length > 0) {
+    const subject = tree.nodes[index].children[0];
+    try collectNestedTryExpressions(tree, subject, true, inout output);
     return;
   }
   for (const child of tree.nodes[index].children) {
@@ -36316,23 +36356,9 @@ function lowerStatementWithResult(
 ): usize throws String {
   for (const selected of context.valueSelects) {
     if (selected == index) {
-      // What the value holds inside it runs first: a `try` under the root
-      // (the root's own is the destination's) and a `match` value.
-      let valuePreludes = Array<usize>();
-      match (in arena.nodes[index].expression) {
-        some(syntax) => {
-          try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, syntax,
-            false, inout expressions, inout statements, inout valuePreludes);
-          try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
-            true, syntax, inout expressions, inout statements, inout valuePreludes);
-        }
-        none => {}
-      }
-      const loweredValue = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
+      return try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
         index, context.valueSelectReturns, context.valueSelectBinding, context.valueSelectType, inout expressions,
         inout statements);
-      if (valuePreludes.length == 0) return loweredValue;
-      return wrapStatementPreludes(expressions, inout statements, valuePreludes, loweredValue);
     }
   }
   for (const selected of context.scopeSelects) {
@@ -41815,7 +41841,7 @@ function appendIntrinsicEnumImportedTypes(
       kind: LoweredTypeKind.enumType,
       executorBound: false,
       threadShareable: false,
-      workerDestructible: !declaration.needsDeinit,
+      workerDestructible: !declaration.needsDeinit || declaration.workerDestructible,
       needsDeinit: declaration.needsDeinit,
       resourceRelease: "",
       fields: Array<LoweredField>(),
@@ -42376,6 +42402,7 @@ function loweredEnumCopy(
       variants,
       payloadBearing: declaration.payloadBearing,
       needsDeinit: declaration.needsDeinit,
+      workerDestructible: declaration.workerDestructible,
     }));
   }
   return Option<LoweredEnum>.none;
@@ -42820,7 +42847,7 @@ function appendReachableTypeDefinitions(
       types.push(LoweredImportedType({
         localName: copy identity, targetName: copy emitted, nativeTypeName: "",
         kind: LoweredTypeKind.enumType, executorBound: false, threadShareable: false,
-        workerDestructible: !definition.needsDeinit, needsDeinit: definition.needsDeinit,
+        workerDestructible: !definition.needsDeinit || definition.workerDestructible, needsDeinit: definition.needsDeinit,
         resourceRelease: "", fields: Array<LoweredField>(), variants: copy definition.variants,
         payloadBearing: definition.payloadBearing, underlyingType: "",
       }));
@@ -43474,7 +43501,7 @@ function importedTypesForModule(
             kind: LoweredTypeKind.enumType,
             executorBound: false,
             threadShareable: false,
-            workerDestructible: !declaration.needsDeinit,
+            workerDestructible: !declaration.needsDeinit || declaration.workerDestructible,
             needsDeinit: declaration.needsDeinit,
             resourceRelease: "",
             fields: Array<LoweredField>(),
@@ -43675,7 +43702,7 @@ function importedTypesForModule(
             kind: LoweredTypeKind.enumType,
             executorBound: false,
             threadShareable: false,
-            workerDestructible: !declaration.needsDeinit,
+            workerDestructible: !declaration.needsDeinit || declaration.workerDestructible,
             needsDeinit: declaration.needsDeinit,
             resourceRelease: "",
             fields: Array<LoweredField>(),
@@ -43785,7 +43812,7 @@ function importedTypesForModule(
             kind: LoweredTypeKind.enumType,
             executorBound: false,
             threadShareable: false,
-            workerDestructible: !declaration.needsDeinit,
+            workerDestructible: !declaration.needsDeinit || declaration.workerDestructible,
             needsDeinit: declaration.needsDeinit,
             resourceRelease: "",
             fields: Array<LoweredField>(),
@@ -44169,7 +44196,7 @@ function importedTypesForModule(
                 }
                 payloadBearing = declaration.payloadBearing;
                 needsDeinit = declaration.needsDeinit;
-                workerDestructible = !declaration.needsDeinit;
+                workerDestructible = !declaration.needsDeinit || declaration.workerDestructible;
               }
               none => {}
             }
@@ -44617,7 +44644,7 @@ function appendGenericDemandArgumentTypes(
             kind: LoweredTypeKind.enumType,
             executorBound: false,
             threadShareable: false,
-            workerDestructible: !declaration.needsDeinit,
+            workerDestructible: !declaration.needsDeinit || declaration.workerDestructible,
             needsDeinit: declaration.needsDeinit,
             resourceRelease: "",
             fields: Array<LoweredField>(),
@@ -45716,6 +45743,13 @@ function appendLoweredProgram(
       const constructorOwner = semanticMethodOwnerName(aggregate.name, initializer.name);
       try collectLiftedWorkers(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
     }
+    match (in aggregate.deinitializer) {
+      some(finalizer) => {
+        const finalizerOwner = semanticMethodOwnerName(aggregate.name, "deinit");
+        try collectLiftedWorkers(program, liftingTypes, evidence, finalizer.body, finalizerOwner, inout lifted);
+      }
+      none => {}
+    }
   }
   // Outside `main`, placed work hops to the main executor: the function may
   // run on any executor, so its placed work is never run in place.
@@ -46079,6 +46113,8 @@ function appendLoweredProgramBody(
     for (const variant of variants) {
       importedVariants.push(copyLoweredVariant(variant));
     }
+    const visitedTypes = Array<String>();
+    const workerDestructible = moduleTypeIsWorkerDestructible(program, importedTypes, declaration.name, visitedTypes);
     enums.push(LoweredEnum({
       name: emittedName.copyBytes(0, emittedName.byteLength),
       nativeCName: declaration.nativeCLayout
@@ -46088,6 +46124,7 @@ function appendLoweredProgramBody(
       variants,
       payloadBearing,
       needsDeinit,
+      workerDestructible,
       displayName: copy declaration.name,
     }));
     importedTypes.push(LoweredImportedType({

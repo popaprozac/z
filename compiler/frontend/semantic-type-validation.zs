@@ -45,6 +45,7 @@ import {
   weakTargetTypeSupported,
 } from "./semantic-type-identities.zs";
 import { NativeValueBinding, addValueBinding } from "./semantic-flow-state.zs";
+import { keyTypeProblem, typeCanBeKey } from "./semantic-operators.zs";
 import {
   NativeFixedArrayShape,
   NativeGenericTypeShape,
@@ -360,10 +361,14 @@ function weakTargetSupported(
   in typeBindings: Array<NativeTypeParameterBinding>,
   in target: String
 ): boolean {
+  return boundTypeParameter(typeBindings, target) || weakTargetTypeSupported(modules, moduleIndex, target);
+}
+
+function boundTypeParameter(in typeBindings: Array<NativeTypeParameterBinding>, in name: String): boolean {
   for (const binding of typeBindings) {
-    if (binding.name == target) return true;
+    if (binding.name == name) return true;
   }
-  return weakTargetTypeSupported(modules, moduleIndex, target);
+  return false;
 }
 
 function mutexPayloadTypeSupported(in name: String): boolean {
@@ -704,6 +709,12 @@ function validateTypeNameShape(
           column
         );
       }
+      if ((genericBase == "Map" || genericBase == "Set") && genericArgumentCount > 0
+        && !boundTypeParameter(typeBindings, generic.arguments[0])
+        && !typeCanBeKey(modules, moduleIndex, generic.arguments[0])) {
+        const problem = keyTypeProblem(genericBase, generic.arguments[0]);
+        throw validationError(ModuleResolveErrorKind.typeMismatch, module.path, problem, line, column);
+      }
       if (
         genericBase == "Weak"
         && genericArgumentCount == 1
@@ -890,7 +901,29 @@ function validateTypeParameters(
   in parameters: Array<TypeParameter>
 ): Array<NativeTypeParameterBinding> throws ModuleResolveError {
   const bindings = typeParameterBindings(inherited, parameters);
+  let position: usize = 0;
   for (const parameter of parameters) {
+    // A type parameter is a new name, so it can't repeat a type in view.
+    let taken = boundTypeParameter(inherited, parameter.name);
+    let earlier: usize = 0;
+    while (earlier < position) {
+      if (parameters[earlier].name == parameter.name) taken = true;
+      earlier = earlier + 1;
+    }
+    match (intrinsicTypeArity(parameter.name)) {
+      some(_) => taken = true;
+      none => {}
+    }
+    match (typeSymbolLocation(modules, moduleIndex, parameter.name)) {
+      some(_) => taken = true;
+      none => {}
+    }
+    if (taken) {
+      throw validationError(ModuleResolveErrorKind.typeMismatch, module.path,
+        `"${parameter.name}" is already a type here; give the type parameter another name`,
+        parameter.line, parameter.column);
+    }
+    position = position + 1;
     for (const constraint of parameter.constraints) {
       try validateTypeReference(module, modules, moduleIndex, bindings, constraint);
     }
