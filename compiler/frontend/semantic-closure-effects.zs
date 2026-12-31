@@ -8,6 +8,7 @@ import {
   endBindingNarrowingAt,
   liveViewBindingForStoragePath,
   setValueBindingType,
+  valueBindingDeclaration,
   valueBindingIndex,
   valueBindingType,
   viewOwnerContains,
@@ -21,6 +22,7 @@ import {
 } from "./semantic-model.zs";
 import { NativeCallAccess, callAccessPathsOverlap } from "./semantic-call-contracts.zs";
 import { ParsedModule } from "./module-symbols.zs";
+import { identifierLookupName } from "./semantic-expression-ownership.zs";
 import { ExpressionKind, ExpressionTree } from "./parser.zs";
 import { nativeFunctionSignature, stringStartsWith } from "./semantic-type-shapes.zs";
 import { transparentTypeName } from "./semantic-type-identities.zs";
@@ -81,6 +83,27 @@ function logVariableChange(
   }));
 }
 
+// Notes which declaration the name at the root of the place at `index` means.
+// A place that is changed is not always read, so no read notes it.
+function recordChangedName(
+  in tree: ExpressionTree,
+  index: usize,
+  in root: String,
+  in bindings: Array<NativeValueBinding>,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  let node = index;
+  while (tree.nodes[node].kind != ExpressionKind.identifierExpression
+    && tree.nodes[node].kind != ExpressionKind.argumentBindingExpression) {
+    if (tree.nodes[node].children.length == 0) return;
+    node = tree.nodes[node].children[0];
+  }
+  const declaredAt = valueBindingDeclaration(bindings, root);
+  if (declaredAt > 0 && identifierLookupName(tree.nodes[node].value) == root) {
+    evidence.nameDeclarations.set(tree.nodes[node].offset, declaredAt);
+  }
+}
+
 // The code at `index` changes `path`, or gives its variable `root` another
 // value. `place` is the same change without the caution `path` has about what
 // a class object's method can reach.
@@ -96,6 +119,7 @@ export function recordVariableChange(
 ): void {
   const variable = valueBindingIndex(bindings, root);
   if (root.byteLength == 0 || variable == bindings.length) return;
+  recordChangedName(tree, index, root, bindings, inout evidence);
   const kind = replaces ? ClosureEffectKind.replaces : ClosureEffectKind.changes;
   recordClosureEffect(bindings, kind, variable, path, inout evidence);
   markClosureCaptureMutation(inout bindings, variable);

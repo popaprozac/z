@@ -611,7 +611,7 @@ export struct LoweredExpression {
   // its root at that body, which completion lowers as `return <body>;`.
   closureReturnBody: Array<ExpressionTree> = Array<ExpressionTree>();
   closureBodyLowered: boolean = false;
-  // The source closure's offset, for a closure completed apart from its tree.
+  // The source closure's offset, for a value or a call made from a closure.
   closureSourceOffset: usize = 0;
   closureReturnType: String = "";
   closureAsynchronous: boolean = false;
@@ -6553,6 +6553,7 @@ struct CallableReturnContext {
   // its value to and falls through, or returns it, as a match arm's does.
   valueSelects: Array<usize> = Array<usize>();
   valueSelectBinding: String = "";
+  valueSelectType: String = "";
   valueSelectReturns: boolean = false;
   // Whether that scope is attempted: its `select` then gives `success(value)`.
   scopeSelectAttempted: boolean = false;
@@ -15872,7 +15873,7 @@ function resolveCallableCaptures(
 }
 
 // Whether a closure may assign a binding it captures from outside the
-// lowered body: a `let` binding, or an `inout` parameter of its owner.
+// lowered body: a `let` binding, or an `inout` parameter.
 function capturedBindingIsMutable(
   in program: Program,
   in evidence: ModuleSemanticEvidence,
@@ -15880,30 +15881,30 @@ function capturedBindingIsMutable(
   in captureName: String,
   useOffset: usize
 ): boolean {
+  const declaration = recordedDeclaration(evidence, captureName, useOffset);
+  if (declaration == 0) return false;
+  const taken = liftedFrameParameter(program, evidence, ownerName, captureName, useOffset, declaration);
+  match (in taken) {
+    some(parameter) => return parameter.mode == ParameterMode.inputOutput;
+    none => {}
+  }
+  const declared = declaredParameter(program, captureName, declaration);
+  match (in declared) {
+    some(parameter) => return parameter.mode == ParameterMode.inputOutput;
+    none => {}
+  }
+  for (const extent of evidence.closureScopes) {
+    let parameter: usize = 0;
+    while (parameter < extent.parameterOffsets.length) {
+      if (extent.parameterOffsets[parameter] == declaration && extent.parameterNames[parameter] == captureName) {
+        return extent.parameterInout[parameter];
+      }
+      parameter = parameter + 1;
+    }
+  }
   let mutableBinding = false;
   for (const binding of evidence.bindingResolutions) {
-    if (binding.name == captureName && binding.offset <= useOffset
-      && !closureHidesBinding(evidence, binding.offset, useOffset)) {
-      mutableBinding = binding.mutableBinding;
-    }
-  }
-  for (const declaration of program.functions) {
-    if (declaration.name != ownerName) continue;
-    for (const parameter of declaration.parameters) {
-      if (parameter.name == captureName) {
-        mutableBinding = parameter.mode == ParameterMode.inputOutput;
-      }
-    }
-  }
-  for (const aggregate of program.aggregates) {
-    for (const method of aggregate.methods) {
-      if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
-      for (const parameter of method.parameters) {
-        if (parameter.name == captureName) {
-          mutableBinding = parameter.mode == ParameterMode.inputOutput;
-        }
-      }
-    }
+    if (binding.offset == declaration && binding.name == captureName) mutableBinding = binding.mutableBinding;
   }
   return mutableBinding;
 }
@@ -16135,37 +16136,6 @@ function resolvedExpressionTargetName(
   ));
 }
 
-// The latest annotated binding of `name` in scope at `useOffset`, unless one
-// bound later is already `resolved`; `heldOnly` keeps those a closure around
-// the use holds.
-function annotatedBindingTypeInArena(
-  in arena: StatementArena,
-  in evidence: ModuleSemanticEvidence,
-  in name: String,
-  useOffset: usize,
-  heldOnly: boolean,
-  inout resolved: String,
-  inout resolvedOffset: usize
-): void {
-  for (const statement of arena.nodes) {
-    if (
-      statement.kind != StatementKind.variableStatement
-      || statement.name != name
-      || statement.nameOffset > useOffset
-      || statement.nameOffset < resolvedOffset
-      || closureHidesBinding(evidence, statement.nameOffset, useOffset)
-      || (heldOnly && !closureHoldsBinding(evidence, statement.nameOffset, useOffset))
-    ) continue;
-    match (in statement.typeAnnotation) {
-      some(type) => {
-        resolved = type.name.copyBytes(0, type.name.byteLength);
-        resolvedOffset = statement.nameOffset;
-      }
-      none => {}
-    }
-  }
-}
-
 // A name may be bound again in a closure, and in the initializer of the local
 // it names. A binding inside one is out of scope outside it; a closure's own
 // position is outside it, as its captures are named there.
@@ -16192,67 +16162,16 @@ function declaresVisibleLocal(
     && !closureHidesBinding(evidence, statement.declarationOffset, useOffset);
 }
 
-// Whether a closure around `useOffset` holds the binding at `bindingOffset`.
-function closureHoldsBinding(in evidence: ModuleSemanticEvidence, bindingOffset: usize, useOffset: usize): boolean {
-  for (const extent of evidence.closureScopes) {
-    if (closureScopeHolds(extent, bindingOffset) && closureScopeHolds(extent, useOffset)) return true;
-  }
-  return false;
-}
-
 function closureScopeHolds(in extent: ModuleClosureScope, offset: usize): boolean {
   return extent.offset < offset && offset < extent.endOffset;
 }
 
-// The innermost binding of `name` a closure around `useOffset` holds: one of
-// its parameters, or a local bound in it before the use. It hides any
-// binding of the name outside the closure.
-function closureHeldBindingTypeName(
-  in program: Program,
-  in evidence: ModuleSemanticEvidence,
-  in name: String,
-  useOffset: usize
-): Option<String> {
-  let enclosed = false;
-  let resolved = "";
-  let resolvedOffset: usize = 0;
-  for (const extent of evidence.closureScopes) {
-    if (!closureScopeHolds(extent, useOffset)) continue;
-    enclosed = true;
-    let parameter: usize = 0;
-    while (parameter < extent.parameterNames.length && parameter < extent.parameterTypes.length) {
-      if (extent.parameterNames[parameter] == name && extent.offset >= resolvedOffset) {
-        resolved = copy extent.parameterTypes[parameter];
-        resolvedOffset = extent.offset;
-      }
-      parameter = parameter + 1;
-    }
-  }
-  if (!enclosed) return Option<String>.none;
-  for (const binding of evidence.bindingResolutions) {
-    if (
-      binding.name != name
-      || binding.offset > useOffset
-      || binding.offset < resolvedOffset
-      || closureHidesBinding(evidence, binding.offset, useOffset)
-      || !closureHoldsBinding(evidence, binding.offset, useOffset)
-    ) continue;
-    resolved = copy binding.typeName;
-    resolvedOffset = binding.offset;
-  }
-  annotatedLocalBinding(program, evidence, name, useOffset, true, inout resolved, inout resolvedOffset);
-  if (resolved.byteLength == 0) return Option<String>.none;
-  return Option.some(move resolved);
-}
-
 // Where the function, constructor, deinitializer, or method holding a source
 // offset starts: the latest one declared at or before it. A lifted frame (a
-// worker or an `on thread.main` block) starts inside the declaration it was
-// lifted from; `liftedFrames` says whether it counts as a declaration.
-function enclosingDeclarationOffset(in program: Program, useOffset: usize, liftedFrames: boolean): usize {
+// worker or an `on thread.main` block) counts as one.
+function enclosingDeclarationOffset(in program: Program, useOffset: usize): usize {
   let ownerOffset: usize = 0;
   for (const declaration of program.functions) {
-    if (!liftedFrames && declaration.liftedFromOffset != 0) continue;
     if (
       declaration.offset <= useOffset
       && declaration.offset >= ownerOffset
@@ -16275,70 +16194,6 @@ function enclosingDeclarationOffset(in program: Program, useOffset: usize, lifte
     }
   }
   return ownerOffset;
-}
-
-// The latest annotated local of `name` in scope at `useOffset`, as
-// annotatedBindingTypeInArena.
-function annotatedLocalBinding(
-  in program: Program,
-  in evidence: ModuleSemanticEvidence,
-  in name: String,
-  useOffset: usize,
-  heldOnly: boolean,
-  inout resolved: String,
-  inout resolvedOffset: usize
-): void {
-  const ownerOffset = enclosingDeclarationOffset(program, useOffset, true);
-  annotatedBindingTypeInOwner(program, evidence, name, useOffset, ownerOffset, heldOnly,
-    inout resolved, inout resolvedOffset);
-  // A lifted closure body sits at the closure's position inside the
-  // declaration it was lifted from, so it is the nearest owner of every use
-  // after the closure too. A name its body does not bind is that
-  // declaration's, as for unannotated bindings.
-  const sourceOffset = enclosingDeclarationOffset(program, useOffset, false);
-  if (sourceOffset == ownerOffset) return;
-  annotatedBindingTypeInOwner(program, evidence, name, useOffset, sourceOffset, heldOnly,
-    inout resolved, inout resolvedOffset);
-}
-
-function annotatedBindingTypeInOwner(
-  in program: Program,
-  in evidence: ModuleSemanticEvidence,
-  in name: String,
-  useOffset: usize,
-  ownerOffset: usize,
-  heldOnly: boolean,
-  inout resolved: String,
-  inout resolvedOffset: usize
-): void {
-  for (const declaration of program.functions) {
-    if (declaration.offset != ownerOffset) continue;
-    annotatedBindingTypeInArena(declaration.body, evidence, name, useOffset, heldOnly,
-      inout resolved, inout resolvedOffset);
-    return;
-  }
-  for (const aggregate of program.aggregates) {
-    for (const initializer of aggregate.constructors) {
-      if (initializer.offset != ownerOffset) continue;
-      annotatedBindingTypeInArena(initializer.body, evidence, name, useOffset, heldOnly,
-        inout resolved, inout resolvedOffset);
-      return;
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => if (deinitializer.offset == ownerOffset) {
-        annotatedBindingTypeInArena(deinitializer.body, evidence, name, useOffset, heldOnly,
-          inout resolved, inout resolvedOffset);
-        return;
-      }
-      none => {}
-    }
-    for (const method of aggregate.methods) {
-      if (method.offset != ownerOffset) continue;
-      annotatedBindingTypeInArena(method.body, evidence, name, useOffset, heldOnly,
-        inout resolved, inout resolvedOffset);
-      return;
-    }
-  }
 }
 
 function loweredIntegerSourceType(
@@ -16717,6 +16572,108 @@ function uniquelyResolvedFieldTypeName(
   return Option.some(move resolved);
 }
 
+// Where the local or parameter that `name` means at `useOffset` was declared:
+// the use is the name itself, or a closure that captures it. 0 if it means
+// something else: `this`, or a name the compiler made.
+function recordedDeclaration(in evidence: ModuleSemanticEvidence, in name: String, useOffset: usize): usize {
+  for (const entry of evidence.closureCaptures) {
+    if (entry.offset != useOffset) continue;
+    let index: usize = 0;
+    while (index < entry.names.length && index < entry.declarations.length) {
+      if (entry.names[index] == name) return entry.declarations[index];
+      index = index + 1;
+    }
+  }
+  const found = evidence.nameDeclarations.get(useOffset);
+  const declaration: usize = match (in found) {
+    some(offset) => offset;
+    none => 0;
+  };
+  return declaration;
+}
+
+// The parameter that takes the variable `name`, declared at `declaration`,
+// into the frame lifted from a closure around `useOffset`. A frame called
+// `ownerName` is known; otherwise it is the latest one before the use.
+function liftedFrameParameter(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in ownerName: String,
+  in name: String,
+  useOffset: usize,
+  declaration: usize
+): Option<Parameter> {
+  let frame = program.functions.length;
+  let index: usize = 0;
+  while (index < program.functions.length) {
+    const candidate = view program.functions[index];
+    const holds = ownerName.byteLength > 0
+      ? candidate.name == ownerName
+      : candidate.offset <= useOffset && !closureHidesBinding(evidence, candidate.offset, useOffset)
+        && (frame == program.functions.length || candidate.offset >= program.functions[frame].offset);
+    if (holds && candidate.liftedFromOffset != 0) frame = index;
+    index = index + 1;
+  }
+  if (frame == program.functions.length) return Option<Parameter>.none;
+  if (recordedDeclaration(evidence, name, program.functions[frame].liftedFromOffset) != declaration) {
+    return Option<Parameter>.none;
+  }
+  for (const parameter of program.functions[frame].parameters) {
+    if (parameter.name == name) return Option.some(copy parameter);
+  }
+  return Option<Parameter>.none;
+}
+
+// The parameter `name` of a function, constructor, or method declared at `offset`.
+function declaredParameter(in program: Program, in name: String, offset: usize): Option<Parameter> {
+  for (const declaration of program.functions) {
+    for (const parameter of declaration.parameters) {
+      if (parameter.offset == offset && parameter.name == name && declaration.liftedFromOffset == 0) {
+        return Option.some(copy parameter);
+      }
+    }
+  }
+  for (const aggregate of program.aggregates) {
+    for (const initializer of aggregate.constructors) {
+      for (const parameter of initializer.parameters) {
+        if (parameter.offset == offset && parameter.name == name) return Option.some(copy parameter);
+      }
+    }
+    for (const method of aggregate.methods) {
+      for (const parameter of method.parameters) {
+        if (parameter.offset == offset && parameter.name == name) return Option.some(copy parameter);
+      }
+    }
+  }
+  return Option<Parameter>.none;
+}
+
+// The type of `this` in the constructor, method, or deinitializer that is
+// called `ownerName`, or that holds `useOffset`.
+function receiverTypeName(in program: Program, in ownerName: String, useOffset: usize): String {
+  const holder = enclosingDeclarationOffset(program, useOffset);
+  for (const aggregate of program.aggregates) {
+    if (ownerName.byteLength > 0) {
+      if (ownerConstructor(ownerName, aggregate) < aggregate.constructors.length
+        || ownerReceiverAggregate(ownerName, aggregate)) return copy aggregate.name;
+      continue;
+    }
+    for (const initializer of aggregate.constructors) {
+      if (initializer.offset == holder) return copy aggregate.name;
+    }
+    match (in aggregate.deinitializer) {
+      some(finalizer) => if (finalizer.offset == holder) return copy aggregate.name;
+      none => {}
+    }
+    for (const method of aggregate.methods) {
+      if (method.offset == holder) return copy aggregate.name;
+    }
+  }
+  return "";
+}
+
+// The type of the local or parameter that `name` means at `useOffset`, or of
+// `this`. None for a name that is neither, such as a function's or a type's.
 function namedValueTypeName(
   in program: Program,
   in evidence: ModuleSemanticEvidence,
@@ -16724,155 +16681,50 @@ function namedValueTypeName(
   in name: String,
   useOffset: usize
 ): Option<String> {
-  // As the checker scopes names: a closure's parameter or local hides any
-  // binding of its name outside the closure, and one inside a closure the
-  // use is not in is out of scope.
-  match (closureHeldBindingTypeName(program, evidence, name, useOffset)) {
-    some(typeName) => return Option.some(move typeName);
+  if (name == "this") {
+    const receiver = receiverTypeName(program, ownerName, useOffset);
+    if (receiver.byteLength > 0) return Option.some(receiver);
+    return Option<String>.none;
+  }
+  const declaration = recordedDeclaration(evidence, name, useOffset);
+  const taken = liftedFrameParameter(program, evidence, ownerName, name, useOffset, declaration);
+  match (in taken) {
+    some(parameter) => return Option.some(copy parameter.type.name);
     none => {}
   }
-  if (ownerName.byteLength > 0) {
-    for (const declaration of program.functions) {
-      if (declaration.name != ownerName) continue;
-      for (const parameter of declaration.parameters) {
-        if (parameter.name == name) {
-          return Option.some(parameter.type.name.copyBytes(
-            0,
-            parameter.type.name.byteLength
-          ));
-        }
-      }
-    }
-    let methodType = "";
-    for (const aggregate of program.aggregates) {
-      // A method's or constructor's receiver is a parameter named `this`.
-      const constructorIndex = ownerConstructor(ownerName, aggregate);
-      const ownsConstructor = constructorIndex < aggregate.constructors.length;
-      if (name == "this" && (ownsConstructor
-        || ownerReceiverAggregate(ownerName, aggregate))) return Option.some(copy aggregate.name);
-      if (ownsConstructor) {
-        for (const parameter of aggregate.constructors[constructorIndex].parameters) {
-          if (parameter.name == name) return Option.some(copy parameter.type.name);
-        }
-      }
-      for (const method of aggregate.methods) {
-        if (!semanticMethodOwnerMatches(
-          ownerName,
-          aggregate.name,
-          method.name
-        )) continue;
-        for (const parameter of method.parameters) {
-          if (parameter.name != name) continue;
-          if (methodType.byteLength == 0) {
-            methodType = parameter.type.name.copyBytes(
-              0,
-              parameter.type.name.byteLength
-            );
-          } else if (methodType != parameter.type.name) {
-            return Option<String>.none;
-          }
-        }
-      }
-    }
-    if (methodType.byteLength > 0) return Option.some(move methodType);
-  } else {
-    let scopedOwnerFound = false;
-    let scopedOwnerOffset: usize = 0;
-    let scopedParameterType = "";
-    for (const declaration of program.functions) {
-      if (
-        declaration.offset > useOffset
-        || (
-          scopedOwnerFound
-          && declaration.offset < scopedOwnerOffset
-        )
-        || closureHidesBinding(evidence, declaration.offset, useOffset)
-      ) continue;
-      scopedOwnerFound = true;
-      scopedOwnerOffset = declaration.offset;
-      scopedParameterType = "";
-      for (const parameter of declaration.parameters) {
-        if (parameter.name == name) {
-          scopedParameterType = parameter.type.name.copyBytes(
-            0,
-            parameter.type.name.byteLength
-          );
-        }
-      }
-    }
-    for (const aggregate of program.aggregates) {
-      for (const initializer of aggregate.constructors) {
-        if (
-          initializer.offset <= useOffset
-          && (
-            !scopedOwnerFound
-            || initializer.offset >= scopedOwnerOffset
-          )
-        ) {
-          scopedOwnerFound = true;
-          scopedOwnerOffset = initializer.offset;
-          scopedParameterType = name == "this" ? copy aggregate.name : "";
-          for (const parameter of initializer.parameters) {
-            if (parameter.name == name) {
-              scopedParameterType = parameter.type.name.copyBytes(
-                0,
-                parameter.type.name.byteLength
-              );
-            }
-          }
-        }
-      }
-      for (const method of aggregate.methods) {
-        if (
-          method.offset > useOffset
-          || (
-            scopedOwnerFound
-            && method.offset < scopedOwnerOffset
-          )
-        ) continue;
-        scopedOwnerFound = true;
-        scopedOwnerOffset = method.offset;
-        // A method's receiver is a parameter named `this`.
-        scopedParameterType = name == "this" ? copy aggregate.name : "";
-        for (const parameter of method.parameters) {
-          if (parameter.name == name) {
-            scopedParameterType = parameter.type.name.copyBytes(
-              0,
-              parameter.type.name.byteLength
-            );
-          }
-        }
-      }
-    }
-    if (scopedParameterType.byteLength > 0) {
-      return Option.some(move scopedParameterType);
-    }
-  }
-  let resolved = "";
-  let resolvedOffset: usize = 0;
-  annotatedLocalBinding(program, evidence, name, useOffset, false, inout resolved, inout resolvedOffset);
-  if (resolved.byteLength > 0) return Option.some(move resolved);
-  // A binding of this name in an earlier declaration is another variable.
-  // A lifted frame's use still sees the bindings of the declaration it was
-  // lifted from.
-  const ownerOffset = enclosingDeclarationOffset(program, useOffset, false);
+  if (declaration == 0) return Option<String>.none;
+  const typeName = declaredTypeName(program, evidence, name, declaration);
+  if (typeName.byteLength == 0) return Option<String>.none;
+  return Option.some(typeName);
+}
+
+// The type of the local or parameter `name` declared at `offset`, or "".
+function declaredTypeName(
+  in program: Program,
+  in evidence: ModuleSemanticEvidence,
+  in name: String,
+  offset: usize
+): String {
+  let typeName = "";
   for (const binding of evidence.bindingResolutions) {
-    if (
-      binding.name == name
-      && binding.offset <= useOffset
-      && binding.offset >= ownerOffset
-      && (
-        resolved.byteLength == 0
-        || binding.offset >= resolvedOffset
-      )
-      && !closureHidesBinding(evidence, binding.offset, useOffset)
-    ) {
-      resolved = binding.typeName.copyBytes(0, binding.typeName.byteLength);
-      resolvedOffset = binding.offset;
+    if (binding.offset == offset && binding.name == name) typeName = copy binding.typeName;
+  }
+  if (typeName.byteLength > 0) return typeName;
+  for (const extent of evidence.closureScopes) {
+    let parameter: usize = 0;
+    while (parameter < extent.parameterOffsets.length && parameter < extent.parameterTypes.length) {
+      if (extent.parameterOffsets[parameter] == offset && extent.parameterNames[parameter] == name) {
+        return copy extent.parameterTypes[parameter];
+      }
+      parameter = parameter + 1;
     }
   }
-  if (resolved.byteLength > 0) return Option.some(move resolved);
-  return Option<String>.none;
+  const declared = declaredParameter(program, name, offset);
+  match (in declared) {
+    some(parameter) => typeName = copy parameter.type.name;
+    none => {}
+  }
+  return typeName;
 }
 
 function fieldTypeNameForOwner(
@@ -18610,6 +18462,7 @@ function lowerLentValueCall(
   for (const capture of captures) {
     if (capture.mutableBinding) output[lowered].placedMutableCaptures.push(copy capture.name);
   }
+  output[lowered].closureSourceOffset = tree.nodes[closureInput].offset;
   if (bodyKind == "block") {
     for (const sourceStatement of tree.nodes[closureInput].statements) {
       output[lowered].statements.push(sourceStatement);
@@ -21659,6 +21512,7 @@ function lowerExpressionNode(
           Array<usize>(),
           labels
         );
+        output[pooled].closureSourceOffset = tree.nodes[operationInput].offset;
         for (const statement of tree.nodes[operationInput].statements) {
           output[pooled].statements.push(statement);
         }
@@ -22342,6 +22196,7 @@ function lowerExpressionNode(
           children,
           labels
         );
+        output[lowered].closureSourceOffset = tree.nodes[closureInput].offset;
         if (bodyKind == "block") {
           for (const sourceStatement of tree.nodes[closureInput].statements) {
             output[lowered].statements.push(sourceStatement);
@@ -28169,8 +28024,7 @@ function lowerExpressionExpected(
         let forwarded = Array<usize>();
         let lowered = bodyStart;
         while (lowered < output.length) {
-          if (output[lowered].kind == LoweredExpressionKind.closureValue
-            && (!output[lowered].closureBlockBody || output[lowered].closureBodyLowered)) {
+          if (output[lowered].kind == LoweredExpressionKind.closureValue && output[lowered].closureBodyLowered) {
             forwarded.push(output[lowered].closureSourceOffset);
           }
           lowered = lowered + 1;
@@ -28348,6 +28202,7 @@ function lowerExpressionExpected(
         // releases it off main too.
         output[closure].threadSafe = signature.threadContract.byteLength > 0;
         output[closure].closureAsynchronous = closureAsynchronous;
+        output[closure].closureSourceOffset = tree.nodes[index].offset;
         output[closure].closureParameterCount = parameterNames.length;
         for (const flag of parameterFlags) {
           output[closure].closureParameterLiveFlags.push(copy flag.name);
@@ -29679,32 +29534,6 @@ function matchEnumDeclaration(
   };
 }
 
-// The checked type of the binding a value construct stores into: a named
-// binding's, or the one recorded on a match value's prelude local.
-function valueBindingTypeName(
-  in program: Program,
-  in evidence: ModuleSemanticEvidence,
-  in ownerName: String,
-  in valueBinding: String,
-  useOffset: usize,
-  in expressions: Array<LoweredExpression>
-): String {
-  let typeName = "";
-  match (namedValueTypeName(program, evidence, ownerName, valueBinding, useOffset)) {
-    some(name) => typeName = move name;
-    none => {}
-  }
-  if (typeName.byteLength > 0) return typeName;
-  for (const lowered of expressions) {
-    if (lowered.kind == LoweredExpressionKind.localValue
-      && lowered.value == valueBinding
-      && expressionHasLabel(lowered, "nested-match-binding")) {
-      return copy lowered.labels[1];
-    }
-  }
-  return typeName;
-}
-
 function lowerValueDestination(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -29716,6 +29545,7 @@ function lowerValueDestination(
   in expression: ExpressionSyntax,
   returnValue: boolean,
   in valueBinding: String,
+  in valueTypeName: String,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
@@ -29735,16 +29565,15 @@ function lowerValueDestination(
           root,
           returnValue,
           valueBinding,
+          valueTypeName,
           inout expressions,
           inout statements
         );
       }
       // An `if` value as an arm's value gives the arm's destination its value.
       if (tree.nodes[root].kind == ExpressionKind.ifExpression) {
-        const armTypeName = returnValue ? "" : valueBindingTypeName(program, evidence, ownerName, valueBinding,
-          expression.offset, expressions);
         return try lowerIfValueBlock(program, importedTypes, evidence, arena, ownerName, context, tree,
-          returnValue, valueBinding, armTypeName, inout expressions, inout statements);
+          returnValue, valueBinding, valueTypeName, inout expressions, inout statements);
       }
       if (
         tree.nodes[root].kind == ExpressionKind.tryExpression
@@ -29793,7 +29622,6 @@ function lowerValueDestination(
           arena,
           ownerName,
           context,
-          sourceStatementIndex,
           callStart,
           inout expressions,
           inout statements
@@ -29864,8 +29692,7 @@ function lowerValueDestination(
       none => {}
     }
   } else if (valueBinding.byteLength > 0) {
-    expectedTypeName = valueBindingTypeName(program, evidence, ownerName, valueBinding, expression.offset,
-      expressions);
+    expectedTypeName = copy valueTypeName;
   }
   let value: usize = 0;
   const valueStart = expressions.length;
@@ -29943,7 +29770,6 @@ function lowerValueDestination(
     arena,
     ownerName,
     context,
-    sourceStatementIndex,
     valueStart,
     inout expressions,
     inout statements
@@ -30022,6 +29848,7 @@ function lowerValueArmStatement(
   index: usize,
   returnValue: boolean,
   in valueBinding: String,
+  in valueTypeName: String,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
@@ -30042,6 +29869,7 @@ function lowerValueArmStatement(
             root,
             returnValue,
             valueBinding,
+            valueTypeName,
             inout expressions,
             inout statements
           );
@@ -30085,6 +29913,7 @@ function lowerValueArmStatement(
         expression,
         returnValue,
         valueBinding,
+        valueTypeName,
         inout expressions,
         inout statements
       );
@@ -30126,6 +29955,7 @@ function lowerValueArmStatement(
           sourceChild,
           returnValue,
           valueBinding,
+          valueTypeName,
           inout expressions,
           inout statements
         );
@@ -30179,6 +30009,7 @@ function lowerValueArmBody(
   bodyIndex: usize,
   returnValue: boolean,
   in valueBinding: String,
+  in valueTypeName: String,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
@@ -30193,7 +30024,7 @@ function lowerValueArmBody(
   }
   if (early.length == 0) {
     return try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
-      bodyIndex, returnValue, valueBinding, inout expressions, inout statements);
+      bodyIndex, returnValue, valueBinding, valueTypeName, inout expressions, inout statements);
   }
   // An async function keeps its locals in a frame; nothing there runs this yet.
   if (callableOwnerIsAsynchronous(program, ownerName)) {
@@ -30207,19 +30038,18 @@ function lowerValueArmBody(
     childContext.valueSelects = move early;
     childContext.valueSelectReturns = true;
     childContext.valueSelectBinding = "";
+    childContext.valueSelectType = "";
   } else {
-    const typeName = valueBindingTypeName(program, evidence, ownerName, valueBinding,
-      arena.nodes[bodyIndex].offset, expressions);
-    if (typeName.byteLength == 0) throw "native value-match lowering lost the type an early select gives";
+    if (valueTypeName.byteLength == 0) throw "native value-match lowering lost the type an early select gives";
     exit = `_z_stage1_arm_value_${arena.nodes[bodyIndex].offset}`;
     childContext.scopeSelects = move early;
     childContext.scopeSelectName = copy valueBinding;
-    childContext.scopeSelectType = move typeName;
+    childContext.scopeSelectType = copy valueTypeName;
     childContext.scopeSelectAttempted = false;
     childContext.scopeSelectExit = copy exit;
   }
   const loweredBlock = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, childContext,
-    bodyIndex, returnValue, valueBinding, inout expressions, inout statements);
+    bodyIndex, returnValue, valueBinding, valueTypeName, inout expressions, inout statements);
   if (exit.byteLength > 0) {
     statements[loweredBlock].name = move exit;
     statements[loweredBlock].labels.push("value-block");
@@ -30361,6 +30191,7 @@ function lowerMatchTree(
   root: usize,
   returnValueArms: boolean,
   in valueBinding: String,
+  in valueTypeName: String,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
@@ -30387,7 +30218,6 @@ function lowerMatchTree(
     arena,
     ownerName,
     context,
-    sourceStatementIndex,
     subjectStart,
     inout expressions,
     inout statements
@@ -30500,6 +30330,7 @@ function lowerMatchTree(
         bodyIndex,
         returnValueArms,
         valueBinding,
+        valueTypeName,
         inout expressions,
         inout statements
       );
@@ -31008,57 +30839,27 @@ function testExpressionTypeName(
 function threadCaptureBindingOffset(
   in program: Program,
   in evidence: ModuleSemanticEvidence,
-  in arena: StatementArena,
   in ownerName: String,
   in name: String,
   useOffset: usize
 ): usize throws String {
-  let resolvedOffset: usize = 0;
-  for (const statement of arena.nodes) {
-    // A named `async scope` binds its handle like a local.
-    if (
-      (statement.kind == StatementKind.variableStatement
-        || statement.kind == StatementKind.asyncScopeStatement)
-      && statement.name == name
-      && statement.nameOffset < useOffset
-      && statement.nameOffset >= resolvedOffset
-      && !closureHidesBinding(evidence, statement.nameOffset, useOffset)
-    ) resolvedOffset = statement.nameOffset;
-    if (statement.kind != StatementKind.destructureStatement) continue;
-    for (const binding of statement.objectBindings) {
-      if (
-        binding.bindingName == name
-        && binding.bindingOffset < useOffset
-        && binding.bindingOffset >= resolvedOffset
-        && !closureHidesBinding(evidence, binding.bindingOffset, useOffset)
-      ) resolvedOffset = binding.bindingOffset;
-    }
-  }
-  if (resolvedOffset > 0) return resolvedOffset;
-  for (const declaration of program.functions) {
-    if (declaration.name != ownerName) continue;
-    for (const parameter of declaration.parameters) {
-      if (parameter.name == name) return parameter.offset;
-    }
-  }
-  // A method's or constructor's parameter is identified by its declaration,
-  // and its receiver `this` by the method or constructor itself.
-  for (const aggregate of program.aggregates) {
-    const constructorIndex = ownerConstructor(ownerName, aggregate);
-    if (constructorIndex < aggregate.constructors.length) {
-      if (name == "this") return aggregate.constructors[constructorIndex].offset;
-      for (const parameter of aggregate.constructors[constructorIndex].parameters) {
-        if (parameter.name == name) return parameter.offset;
-      }
-    }
-    for (const method of aggregate.methods) {
-      if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
-      if (name == "this") return method.offset;
-      for (const parameter of method.parameters) {
-        if (parameter.name == name) return parameter.offset;
+  // The receiver is identified by the constructor or method itself.
+  if (name == "this") {
+    for (const aggregate of program.aggregates) {
+      const constructorIndex = ownerConstructor(ownerName, aggregate);
+      if (constructorIndex < aggregate.constructors.length) return aggregate.constructors[constructorIndex].offset;
+      for (const method of aggregate.methods) {
+        if (semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) return method.offset;
       }
     }
   }
+  const declaration = recordedDeclaration(evidence, name, useOffset);
+  const taken = liftedFrameParameter(program, evidence, ownerName, name, useOffset, declaration);
+  match (in taken) {
+    some(parameter) => return parameter.offset;
+    none => {}
+  }
+  if (declaration > 0) return declaration;
   throw `native thread.spawn cannot resolve binding identity for capture ${name}`;
 }
 
@@ -31093,7 +30894,6 @@ function bindThreadMainTask(
 function resolveThreadCaptureBindingOffsets(
   in program: Program,
   in evidence: ModuleSemanticEvidence,
-  in arena: StatementArena,
   in ownerName: String,
   useOffset: usize,
   expressionIndex: usize,
@@ -31113,7 +30913,6 @@ function resolveThreadCaptureBindingOffsets(
     const bindingOffset = try threadCaptureBindingOffset(
       program,
       evidence,
-      arena,
       ownerName,
       name,
       useOffset
@@ -31635,24 +31434,7 @@ function liftedOperationCaptures(
       match (in enclosing) {
         some(parameter) => mutableBinding = parameter.mutableBinding;
         none => {
-          for (const binding of evidence.bindingResolutions) {
-            if (binding.name == name && binding.offset <= closureOffset
-              && !closureHidesBinding(evidence, binding.offset, closureOffset)) mutableBinding = binding.mutableBinding;
-          }
-          for (const candidate of program.functions) {
-            if (candidate.name != ownerName) continue;
-            for (const parameter of candidate.parameters) {
-              if (parameter.name == name) mutableBinding = parameter.mode == ParameterMode.inputOutput;
-            }
-          }
-          for (const aggregate of program.aggregates) {
-            for (const method of aggregate.methods) {
-              if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
-              for (const parameter of method.parameters) {
-                if (parameter.name == name) mutableBinding = parameter.mode == ParameterMode.inputOutput;
-              }
-            }
-          }
+          mutableBinding = capturedBindingIsMutable(program, evidence, ownerName, name, closureOffset);
         }
       }
       const owned = moduleTypeNeedsCleanup(program, importedTypes, type);
@@ -32951,15 +32733,14 @@ function completeNativeClosureBlocks(
   in arena: StatementArena,
   in ownerName: String,
   in enclosingContext: CallableReturnContext,
-  sourceStatementIndex: usize,
   start: usize,
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): void throws String {
-  const closureUseOffset = arena.nodes[sourceStatementIndex].offset;
   let expressionIndex = start;
   const expressionEnd = expressions.length;
   while (expressionIndex < expressionEnd) {
+    const closureUseOffset = expressions[expressionIndex].closureSourceOffset;
     if (expressions[expressionIndex].kind == LoweredExpressionKind.closureValue
       && !expressions[expressionIndex].closureBlockBody
       && !expressions[expressionIndex].closureAsynchronous
@@ -33089,7 +32870,6 @@ function completeNativeClosureBlocks(
       try resolveThreadCaptureBindingOffsets(
       program,
       evidence,
-      arena,
       ownerName,
       closureUseOffset,
       expressionIndex,
@@ -33103,7 +32883,7 @@ function completeNativeClosureBlocks(
       && programLiftsWorker(program, arena, expressions[expressionIndex].statements)
     ) {
       try attachLiftedWorker(program, importedTypes, evidence, arena, ownerName, expressionIndex, inout expressions);
-      try resolveThreadCaptureBindingOffsets(program, evidence, arena, ownerName, closureUseOffset, expressionIndex, inout expressions);
+      try resolveThreadCaptureBindingOffsets(program, evidence, ownerName, closureUseOffset, expressionIndex, inout expressions);
       expressionIndex = expressionIndex + 1;
       continue;
     }
@@ -33319,10 +33099,6 @@ function completeNativeClosureBlocks(
         placedExpression = placedExpression + 1;
       }
       const bodyExpressionEnd = expressions.length;
-      let captureUseOffset: usize = 0;
-      if (sourceStatements.length > 0) {
-        captureUseOffset = arena.nodes[sourceStatements[0]].offset;
-      }
       const captures = try collectThreadClosureCaptures(
         program,
         importedTypes,
@@ -33332,7 +33108,7 @@ function completeNativeClosureBlocks(
         bodyExpressionStart,
         statements,
         bodyStatementStart,
-        captureUseOffset
+        closureUseOffset
       );
       if (expressions[expressionIndex].labels.length < 6) {
         throw "native thread.spawn lowering lost its capture mode";
@@ -33367,7 +33143,6 @@ function completeNativeClosureBlocks(
       try resolveThreadCaptureBindingOffsets(
         program,
         evidence,
-        arena,
         ownerName,
         closureUseOffset,
         expressionIndex,
@@ -33465,10 +33240,6 @@ function completeNativeClosureBlocks(
       const resultType = try lowerModuleTypeName(program, importedTypes, poolResult);
       typeClosureReturns(resultType, bodyStatementStart, inout statements);
       const bodyExpressionEnd = expressions.length;
-      let useOffset: usize = 0;
-      if (sourceStatements.length > 0) {
-        useOffset = arena.nodes[sourceStatements[0]].offset;
-      }
       const captures = try collectObjCPoolClosureCaptures(
         program,
         importedTypes,
@@ -33478,7 +33249,7 @@ function completeNativeClosureBlocks(
         statements,
         bodyExpressionStart,
         bodyStatementStart,
-        useOffset
+        closureUseOffset
       );
       for (const capture of captures) {
         rewriteClosureParameterValues(
@@ -33582,10 +33353,6 @@ function completeNativeClosureBlocks(
       0,
       expressions[expressionIndex].labels[0].byteLength
     );
-    let useOffset: usize = 0;
-    if (sourceStatements.length > 0) {
-      useOffset = arena.nodes[sourceStatements[0]].offset;
-    }
     const captures = try collectMutexClosureCaptures(
       program,
       importedTypes,
@@ -33594,7 +33361,7 @@ function completeNativeClosureBlocks(
       expressions,
       bodyExpressionStart,
       parameterName,
-      useOffset,
+      closureUseOffset,
       expressions[expressionIndex].labels[6] == "move"
     );
     const parameterUses = capturedUses(expressions, bodyExpressionStart, parameterName);
@@ -35452,7 +35219,7 @@ function appendMatchValuePrelude(
   pushExpression(inout expressions, LoweredExpressionKind.localValue,
     bindingName, Array<usize>(), Array<String>("nested-match-binding", copy typeName));
   const loweredMatch = try lowerMatchTree(program, importedTypes, evidence,
-    arena, ownerName, context, sourceIndex, tree, root, false, bindingName,
+    arena, ownerName, context, sourceIndex, tree, root, false, bindingName, typeName,
     inout expressions, inout statements);
   const type = try lowerModuleTypeName(program, importedTypes, typeName);
   const local = statements.length;
@@ -35744,7 +35511,7 @@ function lowerScopeSelect(
         value = try wrapOwnedStorage(program, importedTypes, tree, root, valueTypeName, value,
           inout expressions);
         try completeNativeClosureBlocks(program, importedTypes, evidence, arena, ownerName, context,
-          index, expressionStart, inout expressions, inout statements);
+          expressionStart, inout expressions, inout statements);
         let lowered = emptyLoweredStatement(LoweredStatementKind.breakStatement);
         let storedTypeName = copy valueTypeName;
         if (failure || context.scopeSelectAttempted) {
@@ -36329,6 +36096,7 @@ function lowerIfValueBlock(
   collectIfValueSelects(extended, branch, inout childContext.valueSelects);
   childContext.valueSelectReturns = returns;
   childContext.valueSelectBinding = copy binding;
+  childContext.valueSelectType = copy bindingTypeName;
   // A `select` before a branch's end gives the `if` its value from where it
   // is and leaves it: it stores and jumps past the `if`, or returns.
   let early = Array<usize>();
@@ -36490,6 +36258,7 @@ function lowerLoopValueLocal(
   const exhausted = arena.nodes.length + 2;
   let childContext = copy context;
   childContext.scopeSelectName = copy arena.nodes[index].name;
+  childContext.valueSelectType = copy typeName;
   childContext.scopeSelectType = move typeName;
   childContext.scopeSelectAttempted = false;
   childContext.scopeSelectExit = `_z_stage1_loop_value_${arena.nodes[index].offset}`;
@@ -36559,7 +36328,8 @@ function lowerStatementWithResult(
         none => {}
       }
       const loweredValue = try lowerValueArmStatement(program, importedTypes, evidence, arena, ownerName, context,
-        index, context.valueSelectReturns, context.valueSelectBinding, inout expressions, inout statements);
+        index, context.valueSelectReturns, context.valueSelectBinding, context.valueSelectType, inout expressions,
+        inout statements);
       if (valuePreludes.length == 0) return loweredValue;
       return wrapStatementPreludes(expressions, inout statements, valuePreludes, loweredValue);
     }
@@ -37772,7 +37542,6 @@ function lowerStatementCore(
               arena,
               ownerName,
               context,
-              index,
               callStart,
               inout expressions,
               inout statements
@@ -37867,7 +37636,6 @@ function lowerStatementCore(
                 arena,
                 ownerName,
                 context,
-                index,
                 callStart,
                 inout expressions,
                 inout statements
@@ -37967,7 +37735,6 @@ function lowerStatementCore(
                 arena,
                 ownerName,
                 context,
-                index,
                 callStart,
                 inout expressions,
                 inout statements
@@ -38044,6 +37811,7 @@ function lowerStatementCore(
                   arena.nodes[index].name.byteLength
                 )
                 : "";
+              const valueTypeName = declaredTypeName(program, evidence, valueBinding, arena.nodes[index].nameOffset);
               const loweredMatch = try lowerMatchTree(
                 program,
                 importedTypes,
@@ -38056,6 +37824,7 @@ function lowerStatementCore(
                 root,
                 arena.nodes[index].kind == StatementKind.returnStatement,
                 valueBinding,
+                valueTypeName,
                 inout expressions,
                 inout statements
               );
@@ -38506,7 +38275,6 @@ function lowerStatementCore(
           arena,
           ownerName,
           context,
-          index,
           expressionStart,
           inout expressions,
           inout statements
@@ -38709,7 +38477,7 @@ function lowerStatementCore(
           secondExpression = Option.some(loweredExpression);
           try completeNativeClosureBlocks(
             program, importedTypes, evidence, arena, ownerName, context,
-            index, expressionStart, inout expressions, inout statements
+            expressionStart, inout expressions, inout statements
           );
         }
         none => throw "native lowering cannot lower an opaque expression";
@@ -45573,6 +45341,7 @@ function lowerInlinePlacedBlock(
   const block = pushExpression(inout output, LoweredExpressionKind.objectiveCAutoreleasePool,
     `${node.offset}`, Array<usize>(), labels);
   output[block].placedInline = true;
+  output[block].closureSourceOffset = node.offset;
   for (const child of node.children) {
     if (tree.nodes[child].kind == ExpressionKind.executorCaptureExpression
       && tree.nodes[child].value != "in" && tree.nodes[child].labels.length == 1) {

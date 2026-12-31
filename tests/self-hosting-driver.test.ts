@@ -5032,15 +5032,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "released 20", "released 20", "toggle 20 20 0 0", "released 31", "released 30", "list 2 2",
     "released 31", "released 30", "grow 2 3", "chain 41 42", "worker 7", "released 40", "",
   ].join("\n"));
-  // A closure captures the variable outside it, not another closure's local of
-  // the same name.
+  // A closure captures the variable outside it, not another closure's or
+  // another function's local of the same name.
   const captureNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-capture-names.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
   assert.equal(captureNames.status, 0, captureNames.stderr);
   assert.equal(captureNames.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
     "kinds 22", "wide 4", "named 3", "7 seven eight 8", "total 10", "stair", "thread 12",
-    "lock 214", "worker 213", "",
+    "lock 214", "changed 5", "worker 213", "page 6", "",
   ].join("\n"));
   // A field declared in another file takes such a function too.
   const importedFields = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-imported-throwing-fields/main.zs")], {

@@ -6,6 +6,7 @@ import {
   ownerlessViewOwner,
   valueBindingViewOwner,
   viewOwnerIsOwnerless,
+  setValueBindingDeclaration,
 } from "./semantic-flow-state.zs";
 import {
   NativeFieldShape,
@@ -328,6 +329,7 @@ export function addMatchArmValueBindings(
       0,
       tree.nodes[patterns[0]].value.byteLength
     );
+    setValueBindingDeclaration(inout bindings, bindingName, bindingOffset);
     recordBindingResolution(
       modules,
       moduleIndex,
@@ -436,6 +438,7 @@ export function addMatchArmValueBindings(
         0,
         tree.nodes[fieldChildren[0]].value.byteLength
       );
+      setValueBindingDeclaration(inout bindings, bindingName, bindingOffset);
       recordBindingResolution(
         modules,
         moduleIndex,

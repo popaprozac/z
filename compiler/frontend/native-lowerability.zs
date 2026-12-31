@@ -1064,7 +1064,6 @@ function resolvedExpressionType(
     return resolvedLocalBindingType(
       graph,
       moduleIndex,
-      nodeValue,
       nodeOffset
     );
   }
@@ -1119,23 +1118,23 @@ function resolvedExpressionType(
 function resolvedLocalBindingType(
   in graph: ModuleGraph,
   moduleIndex: usize,
-  in name: String,
   useOffset: usize
 ): String {
   if (moduleIndex >= graph.modules.length) return "";
-  let selectedOffset: usize = 0;
-  let selectedType = "";
+  const found = graph.modules[moduleIndex].semanticEvidence.nameDeclarations.get(useOffset);
+  const declaration: usize = match (in found) {
+    some(offset) => offset;
+    none => 0;
+  };
+  return declaredLocalType(graph, moduleIndex, declaration);
+}
+
+// The type of the local whose name is at `offset`, or "" for a parameter.
+function declaredLocalType(in graph: ModuleGraph, moduleIndex: usize, offset: usize): String {
   for (const binding of graph.modules[moduleIndex].semanticEvidence.bindingResolutions) {
-    if (
-      binding.name == name
-      && binding.offset < useOffset
-      && (selectedType.byteLength == 0 || binding.offset >= selectedOffset)
-    ) {
-      selectedOffset = binding.offset;
-      selectedType = binding.typeName.copyBytes(0, binding.typeName.byteLength);
-    }
+    if (binding.offset == offset) return copy binding.typeName;
   }
-  return selectedType;
+  return "";
 }
 
 // Closures of this function that capture a `TaskScope`: lowering keeps such a
@@ -1146,8 +1145,10 @@ function scopeCapturingClosures(
   let offsets = Array<usize>();
   if (moduleIndex >= graph.modules.length) return offsets;
   for (const entry of graph.modules[moduleIndex].semanticEvidence.closureCaptures) {
+    let captured: usize = 0;
     for (const name of entry.names) {
-      let typeName = resolvedLocalBindingType(graph, moduleIndex, name, entry.offset);
+      let typeName = declaredLocalType(graph, moduleIndex, entry.declarations[captured]);
+      captured = captured + 1;
       for (const parameter of declaration.parameters) {
         if (parameter.name == name) typeName = copy parameter.type.name;
       }
@@ -1257,7 +1258,7 @@ function validateNativeThreadCaptureExpression(
     && !directCallee
     && !closureParameterNamed(tree, closureIndex, node.value)
   ) {
-    const typeName = resolvedLocalBindingType(graph, moduleIndex, node.value, node.offset);
+    const typeName = resolvedLocalBindingType(graph, moduleIndex, node.offset);
     try requireNativeThreadCaptureType(path, moduleIndex, graph, node.value, typeName, node.line, node.column, false);
   }
   let childIndex: usize = 0;
@@ -1769,8 +1770,7 @@ function validateLentSliceCall(
         const lent = tree.nodes[input].children[0];
         let lentType = resolvedExpressionType(graph, moduleIndex, tree, lent);
         if (lentType.byteLength == 0) {
-          const lentName = copy tree.nodes[lent].value;
-          lentType = resolvedLocalBindingType(graph, moduleIndex, lentName, tree.nodes[lent].offset);
+          lentType = resolvedLocalBindingType(graph, moduleIndex, tree.nodes[lent].offset);
         }
         const lentStorage = transparentTypeName(graph.modules, moduleIndex, lentType);
         if (lentStorage.byteLength > 0 && !typeUsesGeneric(lentStorage, "Slice")) {

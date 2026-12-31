@@ -137,6 +137,9 @@ export struct NativeValueBinding {
   // Declared by a statement with an error, so its type is not known: an error
   // in what uses it follows from that one.
   failed: boolean = false;
+  // The offset of the name in its declaration, or 0 for `this` and the
+  // checker's own bindings.
+  declaredAt: usize = 0;
 }
 
 // What running a closure does to a variable outside it: change it in place,
@@ -209,6 +212,7 @@ export function copyValueBindings(
       outputParameter: binding.outputParameter,
       ownedViewBearing: binding.ownedViewBearing,
       failed: binding.failed,
+      declaredAt: binding.declaredAt,
     }));
   }
   return copied;
@@ -598,6 +602,23 @@ export function valueBindingIndex(in bindings: Array<NativeValueBinding>, in nam
   return bindings.length;
 }
 
+// Notes that the innermost `name` was declared at `offset`.
+export function setValueBindingDeclaration(
+  inout bindings: Array<NativeValueBinding>,
+  in name: String,
+  offset: usize
+): void {
+  const index = valueBindingIndex(bindings, name);
+  if (index < bindings.length) bindings[index].declaredAt = offset;
+}
+
+// The offset of the name in the declaration `name` means here, or 0.
+export function valueBindingDeclaration(in bindings: Array<NativeValueBinding>, in name: String): usize {
+  const index = valueBindingIndex(bindings, name);
+  if (index >= bindings.length) return 0;
+  return bindings[index].declaredAt;
+}
+
 export function valueBindingType(
   in bindings: Array<NativeValueBinding>,
   in name: String
@@ -685,6 +706,7 @@ export function setValueBindingClassAlias(
       outputParameter: bindings[index].outputParameter,
       ownedViewBearing: bindings[index].ownedViewBearing,
       failed: bindings[index].failed,
+      declaredAt: bindings[index].declaredAt,
     });
     return;
   }
@@ -725,6 +747,7 @@ function replaceBindingClassAliasContained(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -939,6 +962,7 @@ function replaceBindingInitialization(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -992,6 +1016,7 @@ function replaceBindingType(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -1033,6 +1058,7 @@ function replaceBindingViewOwner(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -1074,6 +1100,7 @@ function replaceBindingViewPath(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -1118,6 +1145,7 @@ function replaceBindingViewLive(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -1365,6 +1393,7 @@ function replaceBindingOwnership(
     outputParameter: bindings[index].outputParameter,
     ownedViewBearing: bindings[index].ownedViewBearing,
     failed: bindings[index].failed,
+    declaredAt: bindings[index].declaredAt,
   });
 }
 
@@ -1475,6 +1504,7 @@ export function borrowValueBindingInPlace(
         movedColumn: bindings[index].movedColumn,
         movedLength: bindings[index].movedLength,
         outputParameter: bindings[index].outputParameter,
+        declaredAt: bindings[index].declaredAt,
       });
       return;
     }
@@ -1520,6 +1550,7 @@ export function borrowMatchValueBindingInPlace(
         movedColumn: bindings[index].movedColumn,
         movedLength: bindings[index].movedLength,
         outputParameter: bindings[index].outputParameter,
+        declaredAt: bindings[index].declaredAt,
       });
       return;
     }
@@ -1568,6 +1599,7 @@ export function borrowClosureBindingInPlace(
         movedColumn: bindings[index].movedColumn,
         movedLength: bindings[index].movedLength,
         outputParameter: bindings[index].outputParameter,
+        declaredAt: bindings[index].declaredAt,
       });
       return;
     }
@@ -1644,6 +1676,7 @@ export function copyBindingFlowStates(
       outputParameter: target[index].outputParameter,
       ownedViewBearing: target[index].ownedViewBearing,
       failed: target[index].failed,
+      declaredAt: target[index].declaredAt,
     });
     index = index + 1;
   }
