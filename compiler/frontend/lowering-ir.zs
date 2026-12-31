@@ -12895,11 +12895,12 @@ function expressionIsPointerView(
 }
 
 // The standard calls that give their text to the system as C text: every path,
-// the program to run, and a variable's name. What `fs.writeText` writes goes by
-// its length.
+// the program to run, and a variable's name. What `fs.writeText` and
+// `fs.saveText` write goes by its length.
 function standardTextEndsInZero(in target: String, argument: usize): boolean {
   if (target == "process.run" || target == "process.environment") return argument == 1;
   if (target == "fs.writeText" || target == "fs.writeBytes") return argument == 1;
+  if (target == "fs.saveText" || target == "fs.saveBytes") return argument == 1;
   return stringStartsWith(target, "fs.");
 }
 
@@ -25562,6 +25563,8 @@ function lowerExpressionNode(
           || target == "fs.readText"
           || target == "fs.writeText"
           || target == "fs.writeBytes"
+          || target == "fs.saveText"
+          || target == "fs.saveBytes"
           || target == "fs.replace"
           || target == "fs.exists"
           || target == "fs.isDirectory"

@@ -76,6 +76,7 @@ import { channelIdentityKind, channelKindRetains, channelPayloadIdentity } from 
 import { channelHandleDefinitions, channelRuntimeDeclarations, channelRuntimeDefinitions } from "./channel-runtime.zs";
 import { taskScopeJoinRuntime } from "./task-scope-join-runtime.zs";
 import { asyncHostWakeRuntime, hostWakePlatforms } from "./async-host-wake-runtime.zs";
+import { fsSaveBytesRuntime, fsSaveIncludes, fsSaveRuntime } from "./fs-save-runtime.zs";
 import { asyncExecutorWaitRuntime, mainRunLoopWaitRuntime } from "./async-executor-wait-runtime.zs";
 
 function labelsContain(in labels: Array<String>, in candidate: String): boolean {
@@ -8507,6 +8508,16 @@ function appendExpressionItself(
         == LoweredExpressionKind.localValue
       && declaration.expressions[callee].value == "fs.writeBytes"
     ) output.append("z_stage1_fs_write_bytes");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.saveText"
+    ) output.append("z_stage1_fs_save_text");
+    else if (
+      declaration.expressions[callee].kind
+        == LoweredExpressionKind.localValue
+      && declaration.expressions[callee].value == "fs.saveBytes"
+    ) output.append("z_stage1_fs_save_bytes");
     else if (
       declaration.expressions[callee].kind
         == LoweredExpressionKind.localValue
@@ -33378,7 +33389,8 @@ function programTestCount(in program: LoweredProgram): usize {
 }
 
 // Whether a program names files or programs, or reads its arguments or its
-// environment, which Windows takes and gives as UTF-16. `fs.list` and its deletes convert their own.
+// environment, which Windows takes and gives as UTF-16. `fs.list`, its deletes and `fs.saveText`
+// convert their own.
 function programUsesWindowsText(in program: LoweredProgram): boolean {
   return programUsesStandardCall(program, "fs.lock")
     || programUsesStandardCall(program, "fs.readBytes")
@@ -33393,6 +33405,11 @@ function programUsesWindowsText(in program: LoweredProgram): boolean {
     || programUsesStandardCall(program, "process.args")
     || programUsesStandardCall(program, "process.environment")
     || programUsesStandardCall(program, "process.run");
+}
+
+function programSavesFiles(in program: LoweredProgram): boolean {
+  return programUsesStandardCall(program, "fs.saveText")
+    || programUsesStandardCall(program, "fs.saveBytes");
 }
 
 function appendSystemStandardRuntime(
@@ -33773,7 +33790,8 @@ static __attribute__((unused)) bool z_stage1_fs_is_windows_directory(const char 
     output.append("  return (Z___z_Result_void_String){ .tag = Z___z_Result_void_StringTag_success };\n");
     output.append("}\n\n");
   }
-  if (usesList || usesDelete || usesDeleteTree) {
+  const savesFiles = programSavesFiles(program);
+  if (usesList || usesDelete || usesDeleteTree || savesFiles) {
     output.append(`#if defined(_WIN32)
 // Windows failures as errno codes, so every system reports the same messages.
 static __attribute__((unused)) int z_stage1_fs_windows_error(void) {
@@ -33781,7 +33799,13 @@ static __attribute__((unused)) int z_stage1_fs_windows_error(void) {
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND: return ENOENT;
     case ERROR_ACCESS_DENIED: return EACCES;
-    case ERROR_SHARING_VIOLATION: return EBUSY;
+    case ERROR_WRITE_PROTECT: return EROFS;
+    case ERROR_HANDLE_DISK_FULL:
+    case ERROR_DISK_FULL: return ENOSPC;
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_UNABLE_TO_REMOVE_REPLACED:
+    case ERROR_UNABLE_TO_MOVE_REPLACEMENT:
+    case ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: return EBUSY;
     case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
     case ERROR_DIRECTORY: return ENOTDIR;
     case ERROR_INVALID_NAME: return EINVAL;
@@ -33836,6 +33860,8 @@ static __attribute__((unused)) bool z_stage1_fs_is_dot_entry(const wchar_t *name
 
 `);
   }
+  if (savesFiles) output.append(fsSaveRuntime());
+  if (programUsesStandardCall(program, "fs.saveBytes")) output.append(fsSaveBytesRuntime());
   if (usesList || usesDeleteTree) {
     output.append(`// Appends the name of each entry and a null byte to names; returns an errno code.
 #if defined(_WIN32)
@@ -35625,6 +35651,7 @@ function emitLoweredC(
   const usesDelete = programUsesStandardCall(program, "fs.delete");
   const usesDeleteTree = programUsesStandardCall(program, "fs.deleteTree");
   const usesListOrDelete = usesList || usesDelete || usesDeleteTree;
+  const savesFiles = programSavesFiles(program);
   const usesRealPath = programUsesStandardCall(program, "fs.realPath");
   const usesProcessRun = programUsesStandardCall(program, "process.run");
   const usesProcessExecutablePath = programUsesStandardCall(
@@ -35688,6 +35715,7 @@ function emitLoweredC(
     || usesWriteText
     || usesWriteBytes
     || usesReplace
+    || savesFiles
     || usesExists
     || usesIsDirectory
     || usesCreateDirectories
@@ -35710,6 +35738,7 @@ function emitLoweredC(
     usesRealPath
     || usesCreateDirectories
     || usesListOrDelete
+    || savesFiles
     || usesProcessExecutablePath
     || usesSleep
     || usesMainDelay
@@ -35767,6 +35796,7 @@ function emitLoweredC(
     || usesWriteText
     || usesWriteBytes
     || usesReplace
+    || savesFiles
     || usesCreateDirectories
     || usesListOrDelete
     || usesRealPath
@@ -35825,6 +35855,7 @@ function emitLoweredC(
   if (usesListOrDelete) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#else\n#include <dirent.h>\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif\n#if defined(__APPLE__)\n#include <sys/param.h>\n#include <sys/mount.h>\n#endif\n");
   }
+  if (savesFiles) output.append(fsSaveIncludes());
   if (usesProcessExecutablePath) {
     output.append("#if defined(_WIN32)\n#include <windows.h>\n#elif defined(__APPLE__)\n#include <mach-o/dyld.h>\n#endif\n");
   }

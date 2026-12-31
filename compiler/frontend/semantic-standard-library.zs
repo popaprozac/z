@@ -169,6 +169,21 @@ function fsCall(in memberName: String): Option<NativeStandardCallShape> {
       ),
     }));
   }
+  if (memberName == "saveText" || memberName == "saveBytes") {
+    parameterModes.push("in");
+    parameterTypes.push("String");
+    parameterModes.push("in");
+    parameterTypes.push(memberName == "saveText" ? "String" : "Array<u8>");
+    return Option.some(NativeStandardCallShape({
+      name: `fs.${memberName}`,
+      signature: standardSignature(
+        move parameterModes,
+        move parameterTypes,
+        "void",
+        "String"
+      ),
+    }));
+  }
   if (memberName == "replace") {
     parameterModes.push("in");
     parameterTypes.push("String");

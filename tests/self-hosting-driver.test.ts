@@ -3662,6 +3662,97 @@ test("replaces files that are open elsewhere natively", () => {
   ].join("\n"));
 }, 300_000);
 
+test("saves over a file and keeps what it has besides its text natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const root = realpathSync(mkdtempSync(resolve(directory, "fs-save-")));
+  const strict = ["-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+  const build = (source: string, name: string) => {
+    const program = resolve(root, name);
+    const built = spawnSync(driver, ["build", source, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(built.status, 0, built.stderr);
+    const sanitized = `${program}-sanitized`;
+    const compiled = spawnSync("clang", [...strict, `${program}.c`, "-o", sanitized], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    return [program, sanitized];
+  };
+  // The fixture works in the current directory and cleans up. CI also runs it
+  // on Linux and Windows.
+  const work = resolve(root, "work");
+  mkdirSync(work);
+  for (const program of build(resolve(projectRoot, "tests/fixtures/native-fs-save.zs"), "fixture")) {
+    const run = spawnSync(program, [], { cwd: work, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, [
+      "new file: saved, now first",
+      "like a written one: true",
+      "old file: saved, now second, details kept true",
+      "through a link: saved, now third, details kept true",
+      "link to nowhere: failed, still links true",
+      "held open: saved, now fourth, details kept true",
+      "read-only file: failed, now locked",
+      "folder: failed",
+      "in no folder: failed",
+      "empty path: failed",
+      "bytes: 3, 0 255 10",
+      "empty text: saved, now \"\"",
+      "files: dangling.txt folder link.txt locked.txt new.txt old.txt written.txt",
+      "cleanup: true",
+      "",
+    ].join("\n"));
+    assert.deepEqual(readdirSync(work), []);
+  }
+
+  // What only macOS has, set up from here.
+  if (process.platform !== "darwin") return;
+  const toolSource = resolve(root, "tool.zs");
+  writeFileSync(toolSource, `import console from "std/console";
+import fs from "std/fs";
+import process from "std/process";
+
+function main(): i32 {
+  const arguments = process.args();
+  match (attempt fs.saveText(arguments[0], "new")) {
+    success => console.log("saved");
+    failure(message) => console.log(message);
+  }
+  return 0;
+}
+`);
+  for (const [index, tool] of build(toolSource, "tool").entries()) {
+    const folder = resolve(root, `rules-${index}`);
+    const file = resolve(folder, "file.txt");
+    mkdirSync(folder);
+    const chmod = (...parameters: string[]) => assert.equal(spawnSync("/bin/chmod", parameters).status, 0);
+    const save = (path: string) => spawnSync(tool, [path], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" }).stdout;
+    const rules = () => spawnSync("/bin/ls", ["-le", file], { encoding: "utf8" }).stdout.split("\n").slice(1).join("\n");
+    writeFileSync(file, "old");
+    chmod("600", file);
+    // New files in this folder can be read by everyone. This one is older.
+    chmod("+a", "everyone allow read,file_inherit", folder);
+    // The mark of a download, which has macOS ask before it opens the file.
+    assert.equal(spawnSync("/usr/bin/xattr", ["-w", "com.apple.quarantine", "0081;0;test;", file]).status, 0);
+    const created = statSync(file).birthtimeMs;
+    assert.equal(save(file), "saved\n");
+    assert.equal(spawnSync("/usr/bin/xattr", ["-p", "com.apple.quarantine", file], { encoding: "utf8" }).stdout, "0081;0;test;\n");
+    assert.equal(rules(), "");
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(file).birthtimeMs, created);
+    // Its own rules stay.
+    chmod("+a", "staff allow read", file);
+    const before = rules();
+    assert.match(before, /staff allow read/);
+    assert.equal(save(file), "saved\n");
+    assert.equal(rules(), before);
+    // A folder that takes no new file.
+    chmod("500", folder);
+    const refusal = save(file);
+    chmod("700", folder);
+    assert.equal(refusal, "could not make a second file beside it: Permission denied\n");
+    assert.equal(readFileSync(file, "utf8"), "new");
+    assert.deepEqual(readdirSync(folder), ["file.txt"]);
+  }
+}, 300_000);
+
 test("reads a file until it ends, whatever size the system reports", () => {
   const { directory, driver } = standaloneDriver();
   const work = realpathSync(mkdtempSync(resolve(directory, "fs-read-")));
