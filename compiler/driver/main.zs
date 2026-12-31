@@ -18,6 +18,8 @@ import {
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { emitProgramMetadata, ProgramExport } from "../frontend/program-metadata.zs";
 import { ModuleGraph, ModuleResolveError } from "../frontend/semantic-model.zs";
+import { embedBytesInitializer } from "../frontend/module-symbols.zs";
+import { embeddedFilePath } from "../frontend/semantic-standard-library.zs";
 import {
   decodeRawForeignDeclarations,
 } from "../frontend/foreign-declaration-protocol.zs";
@@ -1249,6 +1251,23 @@ function runCacheMetadata(
       "module",
       module.path
     );
+    for (const constant of module.program.constants) {
+      match (in constant.initializer.tree) {
+        some(tree) => {
+          if (embedBytesInitializer(module, tree)) {
+            const literal = tree.nodes[tree.root].children[1];
+            const path = embeddedFilePath(module.path, tree.nodes[literal].value);
+            try appendFileCacheEvidence(inout output, inout inputs, inout recordedInputs, "embedded", path);
+          }
+        }
+        none => {}
+      }
+    }
+  }
+  for (const module of project.graph.modules) {
+    for (const path of module.semanticEvidence.embeddedFiles) {
+      try appendFileCacheEvidence(inout output, inout inputs, inout recordedInputs, "embedded", path);
+    }
   }
   for (const foreignModule of project.foreignModules) {
     appendCacheField(

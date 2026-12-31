@@ -313,6 +313,9 @@ export struct ModuleSemanticEvidence {
   targetFactReads: Array<usize> = Array<usize>();
   compileTimeBranches: boolean = false;
   availabilityChecks: Array<ModuleAvailabilityCheck> = Array<ModuleAvailabilityCheck>();
+  // Each file an `embed.bytes` in a body reads: a build is out of date once
+  // one changes. Module constants name theirs in the syntax.
+  embeddedFiles: Array<String> = Array<String>();
   // How often something checked so far needed thread.main and was on it.
   mainThreadUses: usize = 0;
   // Each closure passed as an Objective-C block, by offset: 0 where any thread

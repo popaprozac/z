@@ -16360,6 +16360,34 @@ test("builds manifest and package projects through the standalone native driver"
     defaultManifestProjectRun.stderr,
   );
 
+  // A file that `embed.bytes` reads, for a module constant or in a body, is as
+  // much a part of the build as a module is.
+  const embeddingProject = resolve(directory, "embedding-project");
+  mkdirSync(embeddingProject);
+  writeFileSync(resolve(embeddingProject, "main.zs"), `import console from "std/console";
+import embed from "std/embed";
+const PAGE: embed.StaticBytes = embed.bytes("./page.html");
+function icon(): usize { return embed.bytes("./icon.svg").length; }
+function main(): i32 { console.log(\`\${PAGE.length} \${icon()}\`); return 0; }
+`);
+  writeFileSync(resolve(embeddingProject, "z.json"),
+    JSON.stringify({ target: { name: "embedding", entry: "main.zs" } }));
+  writeFileSync(resolve(embeddingProject, "page.html"), "one");
+  writeFileSync(resolve(embeddingProject, "icon.svg"), "two");
+  const buildEmbedding = (): string => {
+    const build = spawnSync(driver, ["build", embeddingProject], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    const run = spawnSync(resolve(embeddingProject, "build/embedding"), [], { encoding: "utf8" });
+    return `${/cache hit:/.test(build.stdout) ? "reused" : "built"} ${run.stdout}`;
+  };
+  assert.equal(buildEmbedding(), "built 3 3\n");
+  assert.equal(buildEmbedding(), "reused 3 3\n");
+  writeFileSync(resolve(embeddingProject, "page.html"), "longer");
+  assert.equal(buildEmbedding(), "built 6 3\n");
+  writeFileSync(resolve(embeddingProject, "icon.svg"), "longer too");
+  assert.equal(buildEmbedding(), "built 6 10\n");
+  assert.equal(buildEmbedding(), "reused 6 10\n");
+
   const projectWithoutMain = resolve(directory, "project-without-main");
   mkdirSync(projectWithoutMain);
   const projectWithoutMainEntry = resolve(projectWithoutMain, "tests.zs");

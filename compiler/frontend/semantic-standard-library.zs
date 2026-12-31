@@ -415,6 +415,10 @@ function embedCall(
   }));
 }
 
+export function embeddedFilePath(in modulePath: String, in literal: String): String {
+  return normalizedModulePath(`${directoryName(modulePath)}/${literal}`);
+}
+
 // `embed.bytes("./file")` takes one string literal naming, relative to the
 // module containing the call, a file that exists when the program compiles.
 // `children` are the call's children: the callee, then the arguments.
@@ -430,7 +434,7 @@ export function requireEmbeddedFile(
       tree.nodes[calleeIndex].line, tree.nodes[calleeIndex].column, 1);
   }
   const literal = view tree.nodes[children[1]];
-  const requested = normalizedModulePath(`${directoryName(modulePath)}/${literal.value}`);
+  const requested = embeddedFilePath(modulePath, literal.value);
   if (fs.exists(requested) && !fs.isDirectory(requested)) return;
   throw codedModuleResolutionError(ModuleResolveErrorKind.missingModule, "Z0602", modulePath,
     `could not embed file "${literal.value}"`, literal.line, literal.column, literal.value.byteLength + 2);
