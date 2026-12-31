@@ -2383,6 +2383,20 @@ function validateDeclaredFunction(
   try validateViewReturn(module, modules, moduleIndex, declaration, false, false);
 }
 
+export function typeAliasFailures(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize
+): Array<DeclarationFailure> {
+  const empty = Array<NativeTypeParameterBinding>();
+  let failures = Array<DeclarationFailure>();
+  for (const declaration of module.program.typeAliases) {
+    const outcome = attempt validateTypeReference(module, modules, moduleIndex, empty, declaration.target);
+    reportDeclaration(outcome, declaration.offset, inout failures);
+  }
+  return failures;
+}
+
 // Checks the types a module writes, and returns the first error in each
 // declaration that has one. An error in a statement goes to the report.
 export function moduleTypeFailures(
@@ -2392,11 +2406,7 @@ export function moduleTypeFailures(
   inout report: ErrorReport
 ): Array<DeclarationFailure> {
   const empty = Array<NativeTypeParameterBinding>();
-  let failures = Array<DeclarationFailure>();
-  for (const declaration of module.program.typeAliases) {
-    const outcome = attempt validateTypeReference(module, modules, moduleIndex, empty, declaration.target);
-    reportDeclaration(outcome, declaration.offset, inout failures);
-  }
+  let failures = typeAliasFailures(module, modules, moduleIndex);
   for (const declaration of module.program.constants) {
     const outcome = attempt validateModuleConstantType(module, modules, moduleIndex, empty, declaration);
     reportDeclaration(outcome, declaration.offset, inout failures);

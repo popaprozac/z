@@ -26,6 +26,7 @@ import {
   ModuleTypeParameterConstraint,
   ResolvedModule,
   ModuleTypeSignature,
+  withDeclaredNames,
 } from "./semantic-model.zs";
 
 export struct ModuleSymbolLocation {
@@ -301,7 +302,10 @@ export function sourceTypeDisplayName(
   if (spelled != name) return sourceTypeDisplayName(modules, moduleIndex, spelled);
   // A closure's checked type carries an internal marker; show its signature.
   const functionDisplay = nativeFunctionDisplayType(name);
-  if (functionDisplay.byteLength > 0) return sourceTypeDisplayName(modules, moduleIndex, functionDisplay);
+  if (functionDisplay.byteLength > 0) {
+    const declared = withDeclaredNames(functionDisplay);
+    return sourceTypeDisplayName(modules, moduleIndex, declared);
+  }
   const nullable = nullableTargetType(name);
   if (nullable.byteLength > 0) {
     const displayed = sourceTypeDisplayName(modules, moduleIndex, nullable);
@@ -655,30 +659,105 @@ function standardTypeName(
   return copy name;
 }
 
+// A type alias a Z module declares. A header's second name for a class is an
+// alias symbol too, and stays the name that the header gave.
+export function isZTypeAlias(in modules: Array<ResolvedModule>, in location: ModuleSymbolLocation): boolean {
+  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  return symbol.kind == ModuleSymbolKind.typeAliasSymbol && symbol.foreignHeader.byteLength == 0
+    && symbol.importedName != symbol.name;
+}
+
+function containsString(in values: Array<String>, in value: String): boolean {
+  for (const candidate of values) {
+    if (candidate == value) return true;
+  }
+  return false;
+}
+
+function namesFunctionType(in name: String): boolean {
+  return match (nativeFunctionSignature(name)) {
+    some(_) => true;
+    none => false;
+  };
+}
+
+function openedAliasTarget(
+  in modules: Array<ResolvedModule>,
+  in location: ModuleSymbolLocation,
+  toModuleIndex: usize
+): String {
+  const target = copy modules[location.moduleIndex].symbols[location.symbolIndex].importedName;
+  const everyAlias = Option.some(Array<String>());
+  const closed = Option<Array<String>>.none;
+  const opened = translateTypeName(modules, location.moduleIndex, toModuleIndex, target, everyAlias);
+  // Without another alias in it, the target stays as its module wrote it.
+  if (location.moduleIndex == toModuleIndex
+    && opened == translateTypeName(modules, location.moduleIndex, toModuleIndex, target, closed)) return target;
+  return opened;
+}
+
 export function rebaseTypeName(
   in modules: Array<ResolvedModule>,
   fromModuleIndex: usize,
   toModuleIndex: usize,
   in name: String
 ): String {
+  const closed = Option<Array<String>>.none;
+  return translateTypeName(modules, fromModuleIndex, toModuleIndex, name, closed);
+}
+
+// `name` with each alias in it replaced by the type it names, apart from the
+// names in `kept`. No alias may name itself through others (circularAliases).
+// An array of functions, and a function or null, have no spelling of their own
+// and keep the alias.
+export function openedTypeName(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in name: String,
+  in kept: Array<String>
+): String {
+  const opening = Option.some(copy kept);
+  return translateTypeName(modules, moduleIndex, moduleIndex, name, opening);
+}
+
+function translateTypeName(
+  in modules: Array<ResolvedModule>,
+  fromModuleIndex: usize,
+  toModuleIndex: usize,
+  in name: String,
+  in opening: Option<Array<String>>
+): String {
+  const closed = Option<Array<String>>.none;
+  const opens = match (in opening) {
+    some(_) => true;
+    none => false;
+  };
   const nullableTarget = nullableTargetType(name);
   if (nullableTarget.byteLength > 0) {
-    const rebased = rebaseTypeName(modules, fromModuleIndex, toModuleIndex, nullableTarget);
+    const rebased = translateTypeName(modules, fromModuleIndex, toModuleIndex, nullableTarget, opening);
+    if (opens && namesFunctionType(rebased)) {
+      return translateTypeName(modules, fromModuleIndex, toModuleIndex, name, closed);
+    }
+    const twice = nullableTargetType(rebased);
+    if (twice.byteLength > 0) return rebased;
     return `${rebased} | null`;
   }
   if (stringStartsWith(name, "view ")) {
     const target = name.copyBytes(5, name.byteLength);
-    const rebased = rebaseTypeName(modules, fromModuleIndex, toModuleIndex, target);
+    const rebased = translateTypeName(modules, fromModuleIndex, toModuleIndex, target, opening);
     return `view ${rebased}`;
   }
   if (stringStartsWith(name, "readonly ")) {
     const target = name.copyBytes(9, name.byteLength);
-    const rebased = rebaseTypeName(modules, fromModuleIndex, toModuleIndex, target);
+    const rebased = translateTypeName(modules, fromModuleIndex, toModuleIndex, target, opening);
     return `readonly ${rebased}`;
   }
   match (fixedArrayShape(name)) {
     some(array) => {
-      const element = rebaseTypeName(modules, fromModuleIndex, toModuleIndex, array.elementType);
+      const element = translateTypeName(modules, fromModuleIndex, toModuleIndex, array.elementType, opening);
+      if (opens && namesFunctionType(element)) {
+        return translateTypeName(modules, fromModuleIndex, toModuleIndex, name, closed);
+      }
       return `${element}[${array.length}]`;
     }
     none => {}
@@ -691,20 +770,22 @@ export function rebaseTypeName(
       }
       let parameterTypes = Array<String>();
       for (const parameter of signature.parameterTypes) {
-        parameterTypes.push(rebaseTypeName(
+        parameterTypes.push(translateTypeName(
           modules,
           fromModuleIndex,
           toModuleIndex,
-          parameter
+          parameter,
+          opening
         ));
       }
       let errorType = "";
       if (signature.errorType.byteLength > 0) {
-        errorType = rebaseTypeName(
+        errorType = translateTypeName(
           modules,
           fromModuleIndex,
           toModuleIndex,
-          signature.errorType
+          signature.errorType,
+          opening
         );
       }
       const rebased = ModuleFunctionSignature({
@@ -725,11 +806,12 @@ export function rebaseTypeName(
         viewParameter: Option<usize>.none,
         invalidatesParameters: Array<usize>(),
         invalidatesLifetimes: Array<String>(),
-        returnType: rebaseTypeName(
+        returnType: translateTypeName(
           modules,
           fromModuleIndex,
           toModuleIndex,
-          signature.returnType
+          signature.returnType,
+          opening
         ),
         errorType,
       });
@@ -750,11 +832,12 @@ export function rebaseTypeName(
       let index: usize = 0;
       while (index < generic.arguments.length) {
         if (index > 0) output.append(", ");
-        const argument = rebaseTypeName(
+        const argument = translateTypeName(
           modules,
           fromModuleIndex,
           toModuleIndex,
-          generic.arguments[index]
+          generic.arguments[index],
+          opening
         );
         output.append(argument);
         index = index + 1;
@@ -765,7 +848,17 @@ export function rebaseTypeName(
     none => {}
   }
   return match (typeSymbolLocation(modules, fromModuleIndex, name)) {
-    some(location) => localTypeSpelling(modules, toModuleIndex, location);
+    some(location) => {
+      match (in opening) {
+        some(kept) => {
+          if (!containsString(kept, name) && isZTypeAlias(modules, location)) {
+            return openedAliasTarget(modules, location, toModuleIndex);
+          }
+        }
+        none => {}
+      }
+      select localTypeSpelling(modules, toModuleIndex, location);
+    }
     none => rebaseExternalTypeName(modules, fromModuleIndex, toModuleIndex, name);
   };
 }

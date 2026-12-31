@@ -5395,10 +5395,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // header, and awaited Objective-C methods. Then other names for `Weak<T>`, and
   // the places that can change a TextBuffer. Then values released once however a
   // function, a loop, or a conditional's arm is left. Then main-only calls that
-  // generic code and methods calling through `this` make from a worker.
+  // generic code and methods calling through `this` make from a worker. Then
+  // aliases wherever a type is written, or its name used as a value.
   for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp",
     "native-lent-values", "native-cpp-lists", "native-awaited-messages", "native-weak-aliases",
-    "native-early-exit-releases", "native-main-calls-by-owner"]) {
+    "native-early-exit-releases", "native-main-calls-by-owner", "native-type-aliases/main"]) {
     const fixture = resolve(projectRoot, "tests/fixtures", name);
     const run = spawnSync(driver, ["run", `${fixture}.zs`], {
       encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -10330,6 +10331,46 @@ test("reports parameter names in native program metadata", () => {
       [["add", ["amount", "label"]]],
     );
     assert.deepEqual(counter.constructorSignature!.parameterNames, ["start", "step"]);
+  }
+}, 300_000);
+
+test("names type aliases in native program metadata as declarations do", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-type-aliases");
+  mkdirSync(project, { recursive: true });
+  const library = resolve(project, "lib.zs");
+  writeFileSync(library, [
+    "struct Hidden { code: i32; }",
+    "export type Secret = Option<Hidden>;",
+    "export struct Holder { secret: Secret; }",
+    "export function hide(code: i32): Secret { return Secret.some(Hidden({ code })); }",
+    "export function hold(secret: Secret): Holder { return Holder({ secret }); }",
+    "export function run(): Holder { return hold(hide(1)); }",
+    "",
+  ].join("\n"));
+  type Signature = { parameterTypes: string[]; returnType: string };
+  for (const mode of [[], ["--declarations"]]) {
+    const metadata = spawnSync(driver, ["metadata", library, ...mode], { encoding: "utf8" });
+    assert.equal(metadata.status, 0, metadata.stderr);
+    const [module] = (JSON.parse(metadata.stdout) as {
+      modules: Array<{
+        symbols: Array<{
+          name: string;
+          functionSignature: Signature | null;
+          typeSignature: { fields: Array<{ typeName: string }> } | null;
+        }>;
+        calls: Array<Signature & { target: { name: string } }>;
+      }>;
+    }).modules;
+    const symbol = (name: string) => module.symbols.find((candidate) => candidate.name === name)!;
+    assert.equal(symbol("Holder").typeSignature!.fields[0].typeName, "Secret");
+    assert.equal(symbol("hide").functionSignature!.returnType, "Secret");
+    assert.deepEqual(symbol("hold").functionSignature!.parameterTypes, ["Secret"]);
+    // A call has its checked types.
+    assert.deepEqual(
+      module.calls.map((call) => [call.target.name, call.parameterTypes, call.returnType]).sort(),
+      mode.length > 0 ? [] : [["hide", ["i32"], "Option<Hidden>"], ["hold", ["Option<Hidden>"], "Holder"]],
+    );
   }
 }, 300_000);
 
@@ -17243,6 +17284,30 @@ test("checks and runs overloaded functions through the standalone native driver"
       "function each(): Generator<usize> {", "  match (find()) { some(row) => { yield 1; yield row.list.count; } none => {} }", "}",
       "function main(): i32 { return 0; }"].join("\n"),
       [':6:25: error[Z1000]: a match arm that waits cannot keep "row", a value with an Objective-C object in it, in the native compiler yet']],
+    // A Result that holds a function value moves, however its type is written.
+    ...["(value: i32) => i32", "Change"].map((change): [string, string[]] => [
+      ["type Change = (value: i32) => i32;", "struct Bad { code: i32; }",
+        `function use(result: Result<${change}, Bad>): i32 { return match (result) { success(f) => f(1); failure(bad) => bad.code; }; }`,
+        "function main(): i32 {", "  const total: i32 = 5;",
+        `  const result: Result<${change}, Bad> = Result.success(move (value: i32): i32 => value + total);`,
+        "  return use(result) + use(result);", "}"].join("\n"),
+      [':7:28: error[Z0201]: use of moved value "result"']]),
+    // An alias hides nothing about the type it names, and names it in errors.
+    ...([
+      ['import { Arena } from "std/memory";\nstruct Cell { a: i32; }\ntype Edge = Option<view Cell>;',
+        "function keep(): Edge { let scratch = Arena(); const cell = scratch.create(Cell({ a: 1 })); return Edge.some(cell); }",
+        ":4:109: error[Z0206]: an optional view return must preserve direct owner provenance"],
+      ['import { Map } from "std/collections";\ntype Found = Option<view String>;',
+        "function find(): Found { let titles = Map<String, String>(); const found = titles.get(\"a\"); return found; }",
+        ":3:18: error[Z0206]: the first parameter-view tier requires a concrete Z struct"],
+      ["struct Cell { a: i32; }\ntype Edge = Option<view Cell>;", "class Holder { edge: Edge; }",
+        ":3:22: error: ARC class fields cannot store owner-tied views"],
+      ["type Nothing = void;", "struct Holder { nothing: Nothing; }", ":2:26: error: void is not a value type"],
+      ["type Maybe = Option<i32>;", 'function find(): Maybe { return "none"; }', ":2:33: error: expected Option<i32>, found String"],
+      ["type First = Second;\ntype Second = Array<First>;", "function find(): First { return First(); }",
+        ":1:1: error: circular type alias: First -> Second -> First"],
+    ] as const).map(([header, rest, error]): [string, string[]] =>
+      [`${header}\n${rest}\nfunction main(): i32 { return 0; }`, [error]]),
     [['import { Generator } from "std/iteration";', "class Box {", "  count: i32;",
       "  function each(): Generator<i32> { yield this.count; }", "}", "function main(): i32 { return 0; }"].join("\n"),
       [':4:3: error[Z0700]: generator method "each" is not executable in the native compiler yet; write a generator function that takes the value as a parameter']],

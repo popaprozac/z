@@ -12,6 +12,7 @@ import {
   ModuleCallResolution,
   ModuleFunctionSignature,
   ModuleGraph,
+  ResolvedModule,
   ModuleMethodSignature,
   ModuleResolveError,
   ModuleStructLiteralResolution,
@@ -1077,11 +1078,24 @@ export struct ProgramExport {
   module: usize;
 }
 
-// `diagnostics` are the declaration errors `z metadata --declarations` found;
-// a fully checked program has none.
+function appendExportedSymbols(inout output: TextBuffer, in module: ResolvedModule): void {
+  let emittedSymbols: usize = 0;
+  for (const symbol of module.symbols) {
+    if (!symbol.exported) continue;
+    if (emittedSymbols > 0) output.append(",");
+    appendSymbol(inout output, symbol);
+    emittedSymbols = emittedSymbols + 1;
+  }
+}
+
+// The symbols are `declared`'s, whose types name aliases as the source does;
+// checked bodies have none. Its modules are the graph's first ones: generated
+// call adapters add theirs at the end. `diagnostics` are the declaration errors
+// `z metadata --declarations` found; a fully checked program has none.
 export function emitProgramMetadata(
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph,
+  in declared: ModuleGraph,
   in diagnostics: Array<ModuleResolveError>,
   in exports: Array<ProgramExport>
 ): String throws String {
@@ -1105,12 +1119,10 @@ export function emitProgramMetadata(
       dependencyIndex = dependencyIndex + 1;
     }
     output.append("],\"symbols\":[");
-    let emittedSymbols: usize = 0;
-    for (const symbol of resolved.symbols) {
-      if (!symbol.exported) continue;
-      if (emittedSymbols > 0) output.append(",");
-      appendSymbol(inout output, symbol);
-      emittedSymbols = emittedSymbols + 1;
+    if (moduleIndex < declared.modules.length) {
+      appendExportedSymbols(inout output, declared.modules[moduleIndex]);
+    } else {
+      appendExportedSymbols(inout output, resolved);
     }
     output.append("],\"calls\":[");
     let emittedCalls: usize = 0;

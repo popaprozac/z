@@ -19,14 +19,15 @@ import {
   findEntryModule,
   isStandardValueExport,
   moduleLoadErrors,
+  retypeSymbols,
   parseModuleSources,
   resolveModuleOrder,
 } from "./module-graph.zs";
 import { isStandardModuleHeader } from "./module-paths.zs";
+import { circularAliases, modulesWithoutAliases } from "./type-aliases.zs";
 import { appendReturnedTextRoots } from "./module-signatures.zs";
 import {
   ParsedModule,
-  ParsedModuleBatch,
   functionSymbolIndexAt,
   moduleSymbolIndex,
   moduleBindingName as bindingName,
@@ -373,6 +374,7 @@ import {
   typeHasMainExecutorLifecycle,
   constantHoldsData,
   moduleTypeFailures,
+  typeAliasFailures,
   validateModuleTypes,
 } from "./semantic-type-validation.zs";
 import {
@@ -386,7 +388,6 @@ import {
   typeContainsStoredView,
   typeContainsSlice,
   typeHasCleanup,
-  typeHasCleanupOrFunction,
   typeIsNativeFormattable,
   typeRequiresOwnedBinding,
   typeHasCustomConstructor,
@@ -12051,7 +12052,7 @@ function requireIntrinsicArrayMethodRules(
           if (
             // A function value may own an environment: a block copy would
             // make a second owner of it.
-            typeHasCleanupOrFunction(modules, moduleIndex, elementType, visiting)
+            typeHasCleanup(modules, moduleIndex, elementType, visiting)
             || typeMovesOnOwnedUse(modules, moduleIndex, elementType)
             || typeContainsStoredView(modules, moduleIndex, elementType, visiting)
             || typeContainsForeignValueStorage(modules, moduleIndex, elementType, visiting)
@@ -15788,7 +15789,7 @@ function inferExpressionNodeKind(
           }
         } else if (!evidence.report.inKnownError) {
           let visiting = Array<String>();
-          if (typeHasCleanupOrFunction(modules, moduleIndex, captureType, visiting)) {
+          if (typeHasCleanup(modules, moduleIndex, captureType, visiting)) {
             const sharedCapture = sharedCaptureBindingName(capture);
             const keeps = runsOnce ? "false" : "true";
             addValueBinding(inout closureBindings, sharedCapture, keeps);
@@ -25095,27 +25096,22 @@ export function resolveModules(
   in entryPath: String
 ): ModuleGraph throws ModuleResolveError {
   const parsedBatch = try parseModuleSources(sources);
-  return try resolveParsedModuleBatch(in parsedBatch, entryPath);
+  let parsed = copy parsedBatch.modules;
+  return try resolveParsedModules(inout parsed, entryPath);
 }
 
-export function resolveParsedModuleBatch(
-  in parsedBatch: ParsedModuleBatch,
-  in entryPath: String
-): ModuleGraph throws ModuleResolveError {
-  const parsed = parsedBatch.modules;
-  return try resolveParsedModules(in parsed, entryPath);
-}
-
+// As checkParsedModules, stopping with the first error. `parsed` is then what
+// the graph describes, without type aliases.
 export function resolveParsedModules(
-  in parsed: Array<ParsedModule>,
+  inout parsed: Array<ParsedModule>,
   in entryPath: String
 ): ModuleGraph throws ModuleResolveError {
   const foreignContracts = Array<NativeForeignModuleContract>();
-  return try resolveParsedModulesWithForeignContracts(
-    parsed,
-    entryPath,
-    foreignContracts
-  );
+  let remaining = Array<ParsedModule>();
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining);
+  if (graph.errors.length > 0) throw copy graph.errors[0];
+  if (remaining.length > 0) parsed = remaining;
+  return graph;
 }
 
 // A call that gives a trait value to a type parameter its trait bounds. The
@@ -25317,14 +25313,8 @@ function addFailure(in parsed: Array<ParsedModule>, error: ModuleResolveError, i
 // before it.
 function prepareDeclarations(
   in parsed: Array<ParsedModule>,
-  in foreignContracts: Array<NativeForeignModuleContract>,
   inout modules: Array<ResolvedModule>
 ): void throws ModuleResolveError {
-  // Foreign types participate in ordinary type validation, including
-  // Objective-C protocol conformance. Attach their checked semantic contracts
-  // before validating source declarations rather than relying on Stage 0
-  // evidence to fill an unresolved namespace afterward.
-  try attachForeignContracts(parsed, foreignContracts, inout modules);
   try validateNativeObjCSubclassDeclarations(parsed, modules);
   try prepareNativeObjCSubclassTypes(parsed, inout modules);
   try validateNativeObjCSubclassStorage(parsed, modules);
@@ -25335,13 +25325,49 @@ function prepareDeclarations(
   try validateNativeCExports(parsed, modules);
 }
 
+// Gives the modules' declarations the types their aliases name. An alias that
+// is wrong itself fails first, and what uses it is not checked. The modules
+// without aliases, or none when no module declares one.
+function openTypeAliases(
+  in parsed: Array<ParsedModule>,
+  inout modules: Array<ResolvedModule>,
+  inout round: DeclarationRound
+): Option<Array<ParsedModule>> {
+  const circularOnes = circularAliases(parsed, inout modules);
+  for (const circular of circularOnes) {
+    round.failed = true;
+    round.failures[circular.moduleIndex].push(DeclarationFailure({
+      offset: circular.offset,
+      error: copy circular.error,
+    }));
+  }
+  let index: usize = 0;
+  while (index < parsed.length) {
+    const failures = typeAliasFailures(parsed[index], modules, index);
+    for (const failure of failures) {
+      round.failed = true;
+      round.failures[index].push(copy failure);
+    }
+    index = index + 1;
+  }
+  if (round.failed) return Option<Array<ParsedModule>>.none;
+  const opened = modulesWithoutAliases(parsed, modules);
+  match (in opened) {
+    some(program) => retypeSymbols(program, inout modules);
+    none => {}
+  }
+  return opened;
+}
+
 // Checks the declarations of every module. The errors in statements, of names
 // and written types, go to `reports`; a place has one, however many rounds.
+// The rest of the check reads `opened` instead of `parsed` when it has modules.
 function checkDeclarations(
   in parsed: Array<ParsedModule>,
   in foreignContracts: Array<NativeForeignModuleContract>,
   inout modules: Array<ResolvedModule>,
-  inout reports: Array<ErrorReport>
+  inout reports: Array<ErrorReport>,
+  inout opened: Option<Array<ParsedModule>>
 ): DeclarationRound throws ModuleResolveError {
   let importErrors = Array<ModuleResolveError>();
   modules = buildResolvedModules(parsed, inout importErrors);
@@ -25361,8 +25387,37 @@ function checkDeclarations(
     index = index + 1;
   }
   for (const error of importErrors) { addFailure(parsed, copy error, inout round); }
+  // Foreign types participate in ordinary type validation, including
+  // Objective-C protocol conformance. Attach their checked semantic contracts
+  // before validating source declarations rather than relying on Stage 0
+  // evidence to fill an unresolved namespace afterward.
   if (!round.failed) {
-    match (attempt prepareDeclarations(parsed, foreignContracts, inout modules)) {
+    match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+      success => {}
+      failure(error) => addFailure(parsed, error, inout round);
+    }
+  }
+  opened = Option<Array<ParsedModule>>.none;
+  if (!round.failed) opened = openTypeAliases(parsed, inout modules, inout round);
+  match (in opened) {
+    some(program) => try checkOpenedDeclarations(program, parsed, inout modules, inout reports, inout round);
+    none => try checkOpenedDeclarations(parsed, parsed, inout modules, inout reports, inout round);
+  }
+  return round;
+}
+
+// As checkDeclarations, once no written type has an alias in it. The names are
+// checked as `written` has them.
+function checkOpenedDeclarations(
+  in parsed: Array<ParsedModule>,
+  in written: Array<ParsedModule>,
+  inout modules: Array<ResolvedModule>,
+  inout reports: Array<ErrorReport>,
+  inout round: DeclarationRound
+): void throws ModuleResolveError {
+  let index: usize = 0;
+  if (!round.failed) {
+    match (attempt prepareDeclarations(parsed, inout modules)) {
       success => {}
       failure(error) => addFailure(parsed, error, inout round);
     }
@@ -25373,7 +25428,7 @@ function checkDeclarations(
       if (checkInterrupted()) throw resolutionError(ModuleResolveErrorKind.typeMismatch, "", "interrupted", 1, 1);
       let report = copy reports[index];
       const failures = moduleTypeFailures(parsed[index], modules, index, inout report);
-      try validateModuleNames(parsed[index], modules[index].symbols, inout report);
+      try validateModuleNames(written[index], modules[index].symbols, inout report);
       if (failures.length > 0) round.failed = true;
       round.failures[index] = failures;
       reports[index] = report;
@@ -25389,7 +25444,6 @@ function checkDeclarations(
       index = index + 1;
     }
   }
-  return round;
 }
 
 function importsFailedNames(in modules: Array<ResolvedModule>, index: usize): boolean {
@@ -25447,8 +25501,17 @@ export function checkParsedModules(
     reports.push(report);
   }
   let modules = Array<ResolvedModule>();
-  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports);
-  if (!round.failed) return checkBodies(parsed, modules, reports, entry);
+  let opened = Option<Array<ParsedModule>>.none;
+  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports, inout opened);
+  if (!round.failed) {
+    match (opened) {
+      some(program) => {
+        remaining = program;
+        return checkBodies(remaining, modules, reports, entry);
+      }
+      none => return checkBodies(parsed, modules, reports, entry);
+    }
+  }
   remaining = copy parsed;
   while (round.failed) {
     const changed = leaveOutFailures(round, inout remaining, inout reports);
@@ -25461,7 +25524,11 @@ export function checkParsedModules(
       }
       return ModuleGraph({ modules, dependencyOrder: Array<usize>(), entry, errors });
     }
-    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports);
+    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports, inout opened);
+  }
+  match (opened) {
+    some(program) => remaining = program;
+    none => {}
   }
   return checkBodies(remaining, modules, reports, entry);
 }
@@ -25519,6 +25586,8 @@ export function resolveModuleDeclarations(
   const entry = try findEntryModule(parsed, entryPath);
   let modules = buildResolvedModules(parsed, inout errors);
   markCompileTimeConstants(parsed, inout modules);
+  const circularOnes = circularAliases(parsed, inout modules);
+  for (const circular of circularOnes) { errors.push(copy circular.error); }
   // Each step needs the one before it.
   match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
     success => match (attempt validateNativeObjCSubclassDeclarations(parsed, modules)) {
