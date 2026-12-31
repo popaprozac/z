@@ -599,28 +599,9 @@ export function recordForeignCallFacts(
         symbol.foreignHeader.copyBytes(0, symbol.foreignHeader.byteLength);
       // A call checked twice, as an argument whose type picks its callee's
       // shape is, still has one plan.
-      evidence.callResolutions[resolutionIndex].foreignSuccessValues = Array<String>();
-      evidence.callResolutions[resolutionIndex].foreignArguments = Array<ModuleForeignArgument>();
-      for (const successValue of symbol.foreignSuccessValues) {
-        evidence.callResolutions[resolutionIndex].foreignSuccessValues.push(
-          successValue.copyBytes(0, successValue.byteLength)
-        );
-      }
+      evidence.callResolutions[resolutionIndex].foreignSuccessValues = copy symbol.foreignSuccessValues;
+      evidence.callResolutions[resolutionIndex].foreignArguments = copy symbol.foreignArguments;
       for (const argument of symbol.foreignArguments) {
-        evidence.callResolutions[resolutionIndex].foreignArguments.push(
-          ModuleForeignArgument({
-            kind: argument.kind.copyBytes(0, argument.kind.byteLength),
-            source: argument.source,
-            value: argument.value.copyBytes(0, argument.value.byteLength),
-            mode: argument.mode.copyBytes(0, argument.mode.byteLength),
-            thread: argument.thread.copyBytes(0, argument.thread.byteLength),
-            adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
-            cxxType: copy argument.cxxType,
-            callbackFunction: copy argument.callbackFunction,
-            callbackParameter: copy argument.callbackParameter,
-            room: copy argument.room,
-          })
-        );
         if (
           argument.kind == "argument"
           && argument.source

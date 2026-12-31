@@ -15187,22 +15187,7 @@ function resolvedForeignArguments(
     resolution.kind != "foreign"
     || wrapper.byteLength > 0
   ) return Array<ModuleForeignArgument>();
-  let arguments = Array<ModuleForeignArgument>();
-  for (const argument of resolution.foreignArguments) {
-    arguments.push(ModuleForeignArgument({
-      kind: argument.kind.copyBytes(0, argument.kind.byteLength),
-      source: argument.source,
-      value: argument.value.copyBytes(0, argument.value.byteLength),
-      mode: argument.mode.copyBytes(0, argument.mode.byteLength),
-      thread: argument.thread.copyBytes(0, argument.thread.byteLength),
-      adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
-      cxxType: copy argument.cxxType,
-      callbackFunction: copy argument.callbackFunction,
-      callbackParameter: copy argument.callbackParameter,
-      room: copy argument.room,
-    }));
-  }
-  return arguments;
+  return copy resolution.foreignArguments;
 }
 
 function containsString(in values: Array<String>, in value: String): boolean {
@@ -15326,34 +15311,6 @@ function collectForeignLowering(
       importedTypes,
       resultName
     );
-    let successValues = Array<String>();
-    for (const successValue of resolution.foreignSuccessValues) {
-      successValues.push(
-        successValue.copyBytes(0, successValue.byteLength)
-      );
-    }
-    let parameterModes = Array<String>();
-    for (const parameterMode of resolution.parameterModes) {
-      parameterModes.push(parameterMode.copyBytes(
-        0,
-        parameterMode.byteLength
-      ));
-    }
-    let arguments = Array<ModuleForeignArgument>();
-    for (const argument of resolution.foreignArguments) {
-      arguments.push(ModuleForeignArgument({
-        kind: argument.kind.copyBytes(0, argument.kind.byteLength),
-        source: argument.source,
-        value: argument.value.copyBytes(0, argument.value.byteLength),
-        mode: argument.mode.copyBytes(0, argument.mode.byteLength),
-        thread: argument.thread.copyBytes(0, argument.thread.byteLength),
-        adapter: argument.adapter.copyBytes(0, argument.adapter.byteLength),
-        cxxType: copy argument.cxxType,
-        callbackFunction: copy argument.callbackFunction,
-        callbackParameter: copy argument.callbackParameter,
-        room: copy argument.room,
-      }));
-    }
     functions.push(LoweredForeignFunction({
       header: resolution.foreignHeader.copyBytes(
         0,
@@ -15370,9 +15327,9 @@ function collectForeignLowering(
       ),
       errorType,
       parameterTypes,
-      parameterModes,
-      arguments,
-      successValues,
+      parameterModes: copy resolution.parameterModes,
+      arguments: copy resolution.foreignArguments,
+      successValues: copy resolution.foreignSuccessValues,
       comCall: copy resolution.comCall,
       resultBridge: bridgeWord(resolution.foreignResultAcquire),
     }));
