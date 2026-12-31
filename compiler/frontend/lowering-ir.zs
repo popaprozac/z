@@ -7773,7 +7773,10 @@ function cleanupMoveIndex(
   }
   for (const expression of expressions) {
     if (expression.kind == LoweredExpressionKind.conditionalValue
-      || expression.kind == LoweredExpressionKind.optionalFallback) hasControlFlow = true;
+      || expression.kind == LoweredExpressionKind.optionalChain
+      || expression.kind == LoweredExpressionKind.optionalFallback
+      || (expression.kind == LoweredExpressionKind.binaryOperation
+        && (expression.value == "&&" || expression.value == "||"))) hasControlFlow = true;
     if (expression.kind == LoweredExpressionKind.objectiveCStringFromZ
       && expression.value == "borrowed" && expression.children.length == 1) {
       // Source-level return/call/assignment syntax may look consuming before
@@ -7805,6 +7808,11 @@ function cleanupMoveIndex(
     if (root.byteLength > 0) movedNames.add(move root);
   }
   for (const statement of statements) {
+    // Each of these may leave before a later move runs, or skip one.
+    if (statement.kind == LoweredStatementKind.tryStatement
+      || statement.kind == LoweredStatementKind.testExpectationStatement
+      || statement.kind == LoweredStatementKind.ifStatement
+      || statement.kind == LoweredStatementKind.forStatement) hasControlFlow = true;
     if (statement.kind != LoweredStatementKind.matchStatement) continue;
     hasControlFlow = true;
     if (!statement.matchConsumesSubject) continue;
@@ -8855,21 +8863,26 @@ function planCleanupStatement(
       passCleanups.push(readMarkCleanup(loweredIndex));
     }
     // A generator the loop itself made is destroyed after the loop; a
-    // `return` or a propagated error inside the body leaves before that.
+    // `return`, a propagated error, or a `select` inside the body leaves
+    // before that.
     if (
       loweredStatementHasLabel(statements[loweredIndex], "generator")
       && !loweredStatementHasLabel(statements[loweredIndex], "await")
     ) {
       match (in statements[loweredIndex].expression) {
         some(iterable) => {
-          if (!loopStepsStoredIterator(expressions, iterable)) passLive.push(LoweredCleanup({
-            name: generatorLoopTemporaryName(loweredIndex),
-            type: LoweredType({
-              kind: LoweredTypeKind.generatorType,
-              name: copy statements[loweredIndex].labels[0],
-            }),
-            guard: "",
-          }));
+          if (!loopStepsStoredIterator(expressions, iterable)) {
+            const made = LoweredCleanup({
+              name: generatorLoopTemporaryName(loweredIndex),
+              type: LoweredType({
+                kind: LoweredTypeKind.generatorType,
+                name: copy statements[loweredIndex].labels[0],
+              }),
+              guard: "",
+            });
+            if (insideValue) passValueCleanups.push(copyCleanup(made));
+            passLive.push(move made);
+          }
         }
         none => {}
       }
@@ -35928,37 +35941,10 @@ function appendNestedConditionalBranch(
     expectedTypeName,
     inout expressions
   );
-  branchValue = wrapImplicitOwnedTransfer(
-    tree,
-    branchInput,
-    branchValue,
-    inout expressions
-  );
-  if (
-    moduleTypeNeedsCleanup(program, importedTypes, destinationType)
-    && expressions[branchValue].kind == LoweredExpressionKind.localValue
-    && (
-      expressionHasLabel(
-        expressions[branchValue],
-        "nested-try-binding"
-      )
-      || expressionHasLabel(
-        expressions[branchValue],
-        "nested-conditional-binding"
-      )
-      || expressionHasLabel(expressions[branchValue], "nested-match-binding")
-    )
-  ) {
-    let moveChildren = Array<usize>();
-    moveChildren.push(branchValue);
-    branchValue = pushExpression(
-      inout expressions,
-      LoweredExpressionKind.moveValue,
-      "",
-      move moveChildren,
-      Array<String>()
-    );
-  }
+  // The destination owns the selected arm's value: a stored reference is
+  // shared, and any other owned value moves.
+  branchValue = wrapOwnedStorageType(program, importedTypes, tree, branchInput, destinationType, branchValue,
+    inout expressions);
   const destination = pushExpression(
     inout expressions,
     LoweredExpressionKind.localValue,
