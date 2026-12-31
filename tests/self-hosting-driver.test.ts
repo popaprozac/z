@@ -1919,7 +1919,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "  return flag ? await one() : 2;",
       "}",
       "async function main(): i32 { const value = await pick(true); return 0; }",
-    ], "5:7", 'suspending async function "pick" is not executable in the native compiler yet'],
+    ], "6:17", "an `await` inside `? :` is not executable in the native compiler yet; use an `if`"],
     [[
       ...nestedTryHead,
       "async function run(work: async () => i32): void { const value = await work(); }",
@@ -1930,7 +1930,7 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "  });",
       "  return 0;",
       "}",
-    ], "8:13", "suspending async closure is not executable in the native compiler yet"],
+    ], "9:19", "an `await` inside `? :` is not executable in the native compiler yet; use an `if`"],
     [[
       ...nestedTryHead,
       "async function run(work: async () => i32): void { const value = await work(); }",
@@ -2127,14 +2127,28 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     assert.ok(rejection.stderr.includes(`${unknownVariant}:${message}`), `${binding}: ${rejection.stderr}`);
     assert.ok(!binding.includes("Level") || rejection.stderr.includes("help: it has low, high"), `${binding}: ${rejection.stderr}`);
   }
-  // Async code no native frame or tier takes is refused where it is
-  // written; lowering stopped with an internal compiler error.
+  // Async code no native frame or tier takes is refused at the await, `task`
+  // or `thread.spawn` that keeps it out, not at the function that holds it.
   const unframed = resolve(directory, "unframed-async.zs");
   for (const [declaration, message] of [
     ["@thread(main)\nasync function start(in run: @thread(main) async (input: i32) => i32, input: i32): i32 {\n"
       + "  const loading = task run(input);\n  return await loading;\n}",
-      '7:7: error[Z0700]: suspending async function "start" is not executable in the native compiler yet'],
-  ]) {
+      "8:19: error[Z0700]: `task` on a function kept in a local or a parameter is not executable in the native compiler yet"],
+    ["async function run(n: i32): i32 {\n  if (n == 1) {\n    const worker = thread.spawn(move (): i32 => n);\n"
+      + "    return await worker;\n  }\n  return 0;\n}",
+      "8:20: error[Z0700]: a `thread.spawn` inside a block is not executable in the native compiler yet; move the block to a function of its own"],
+    ...([
+      ["  if (n > 1 || await ask(n)) return true;\n  return false;",
+        "8:16: error[Z0700]: an `await` beside `||` is not executable in the native compiler yet; use an `if`"],
+      ["  while (await ask(n)) {}\n  return false;",
+        "8:10: error[Z0700]: an `await` in the head of a loop is not executable in the native compiler yet; await in the body of a `while (true)` and `break`"],
+      ["  if (n > 1) { const asked = task ask(n); return await asked; }\n  return false;",
+        "8:30: error[Z0700]: a `task` inside a block is not executable in the native compiler yet; move the block to a function of its own"],
+    ] as const).map(([body, message]) => [
+      `async function ask(n: i32): boolean { await delay(1); return n == 1; }\nasync function run(n: i32): boolean {\n${body}\n}`,
+      message,
+    ] as const),
+  ] as const) {
     writeFileSync(unframed, [
       "import console from \"std/console\";",
       "import { thread } from \"std/thread\";",

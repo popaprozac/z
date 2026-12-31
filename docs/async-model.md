@@ -698,8 +698,8 @@ emit` produces readable C for this subset and `z run` executes it.
 Immutable parameters and direct-awaited mutable or cleanup-free output
 parameters use pointers into a stable suspended caller frame and are never
 destroyed by the child frame.
-Unsupported but valid async shapes report `Z0700` with a specific boundary
-diagnostic.
+Unsupported but valid async shapes report `Z0700`, at the `await`, `task`, or
+`thread.spawn` the native frame cannot hold.
 
 Class method frames retain `this`; consuming struct methods move `this`; static
 async methods carry no receiver. Function exit implicitly joins unacknowledged
