@@ -4788,6 +4788,11 @@ are compile-time errors. Generic alias declarations such as `type Lookup<T> =
 Map<String, T>` remain deferred. An alias is not an opaque type or newtype and
 therefore adds no conversion or runtime boundary.
 
+The native compiler replaces every alias in a written type before it checks
+the program, so a rule about a type, such as what may hold a `view`, is the
+same under each of its names. Errors and the types that editors show for
+locals spell the type itself.
+
 Methods may introduce type parameters independently of their owner. Arguments
 are inferred at the call site or supplied explicitly:
 

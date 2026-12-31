@@ -1,3 +1,4 @@
+import { TextBuffer } from "std/text";
 import { Map, Set } from "std/collections";
 import { NativeClosureEffect, NativeClosureEffects, NativeLoopExit, NativeVariableChange } from "./semantic-flow-state.zs";
 
@@ -63,6 +64,34 @@ export struct DeclarationFailure {
   error: ModuleResolveError;
 }
 
+// `message` with each type under the name its own module gives it. The checker
+// writes `__z_module_3_Cell` for a type that a module can't name itself.
+export function withDeclaredNames(in message: String): String {
+  const prefix = "__z_module_";
+  let output = TextBuffer();
+  let start: usize = 0;
+  let index: usize = 0;
+  while (index + prefix.byteLength < message.byteLength) {
+    let matched: usize = 0;
+    while (matched < prefix.byteLength && message.byteAt(index + matched) == prefix.byteAt(matched)) {
+      matched = matched + 1;
+    }
+    let end = index + matched;
+    if (matched == prefix.byteLength) {
+      while (end < message.byteLength && message.byteAt(end) >= 48 && message.byteAt(end) <= 57) { end = end + 1; }
+    }
+    if (matched == prefix.byteLength && end < message.byteLength && message.byteAt(end) == 95) {
+      output.append(message.copyBytes(start, index));
+      index = end + 1;
+      start = index;
+    } else {
+      index = index + 1;
+    }
+  }
+  output.append(message.copyBytes(start, message.byteLength));
+  return output.finish();
+}
+
 export function moduleResolutionError(
   kind: ModuleResolveErrorKind,
   in path: String,
@@ -74,7 +103,7 @@ export function moduleResolutionError(
     kind,
     code: "",
     path: path.copyBytes(0, path.byteLength),
-    message: message.copyBytes(0, message.byteLength),
+    message: withDeclaredNames(message),
     line,
     column,
     length: 1,
@@ -94,7 +123,7 @@ export function codedModuleResolutionError(
     kind,
     code: code.copyBytes(0, code.byteLength),
     path: path.copyBytes(0, path.byteLength),
-    message: message.copyBytes(0, message.byteLength),
+    message: withDeclaredNames(message),
     line,
     column,
     length,

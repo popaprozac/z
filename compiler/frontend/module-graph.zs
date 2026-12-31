@@ -41,6 +41,7 @@ import {
   ModuleResolveErrorKind,
   ModuleSemanticEvidence,
   ModuleSource,
+  ModuleSymbolKind,
   ResolvedModule,
   codedModuleResolutionError,
   moduleResolutionError,
@@ -426,6 +427,31 @@ export function buildResolvedModules(
   }
   inferCallbackNonescape(parsed, inout modules);
   return modules;
+}
+
+// Gives the symbols of each module's own declarations the types they have in
+// `parsed`, which may name aliases or have them opened.
+export function retypeSymbols(in parsed: Array<ParsedModule>, inout modules: Array<ResolvedModule>): void {
+  let moduleIndex: usize = 0;
+  while (moduleIndex < parsed.length) {
+    let symbols = buildModuleSymbols(parsed, parsed[moduleIndex]);
+    while (symbols.length > 0) {
+      const index = symbols.length - 1;
+      match (symbols.pop()) {
+        some(symbol) => {
+          // What a header gave an import stays.
+          if (symbol.kind != ModuleSymbolKind.importedSymbol && symbol.kind != ModuleSymbolKind.namespaceSymbol) {
+            let retyped = move symbol;
+            retyped.compileTimeBoolean = modules[moduleIndex].symbols[index].compileTimeBoolean;
+            modules[moduleIndex].symbols[index] = move retyped;
+          }
+        }
+        none => {}
+      }
+    }
+    moduleIndex = moduleIndex + 1;
+  }
+  inferCallbackNonescape(parsed, inout modules);
 }
 
 function visitModule(

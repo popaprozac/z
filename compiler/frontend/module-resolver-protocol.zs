@@ -13,8 +13,8 @@ import {
   ModuleSymbol,
   ResolvedModule,
 } from "./semantic-model.zs";
-import { resolveParsedModuleBatch } from "./module-resolver.zs";
-import { parseModuleSources } from "./module-graph.zs";
+import { resolveParsedModules } from "./module-resolver.zs";
+import { parseModuleSources, retypeSymbols } from "./module-graph.zs";
 import { checkGenericDemandInstances } from "./lowering-ir.zs";
 import { ParsedModuleBatch, moduleSymbolKindName } from "./module-symbols.zs";
 import { appendHexText, appendHexUsize } from "./parser-protocol.zs";
@@ -639,7 +639,8 @@ export function renderResolvedModuleGraph(in graph: ModuleGraph): String {
 }
 
 // The resolved graph, with every demanded generic instance checked with its
-// concrete types too, as it is before emission.
+// concrete types too, as it is before emission. Its symbols have their types
+// as declared, aliases included, as Stage 0's have.
 function resolveCheckedModules(
   in sources: Array<ModuleSource>,
   in entryPath: String
@@ -652,9 +653,10 @@ function resolveCheckedModuleBatch(
   in parsedBatch: ParsedModuleBatch,
   in entryPath: String
 ): ModuleGraph throws ModuleResolveError {
-  const graph = try resolveParsedModuleBatch(in parsedBatch, entryPath);
-  const parsed = parsedBatch.modules;
+  let parsed = copy parsedBatch.modules;
+  let graph = try resolveParsedModules(inout parsed, entryPath);
   try checkGenericDemandInstances(in parsed, graph);
+  retypeSymbols(parsedBatch.modules, inout graph.modules);
   return graph;
 }
 

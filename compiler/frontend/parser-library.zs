@@ -87,13 +87,10 @@ function emitParsedModuleBatch(
   in parsedBatch: ParsedModuleBatch,
   in entryPath: String
 ): String throws ModuleResolveError {
-  const graph = try resolveParsedModules(
-    in parsedBatch.modules,
-    entryPath
-  );
-  // The batch is readonly; the shared post-check step rewrites its own copy.
-  // Emission is in debug mode, as `z emit` is.
+  // The batch is readonly; the check and the shared post-check step rewrite
+  // their own copy. Emission is in debug mode, as `z emit` is.
   let parsed = copy parsedBatch.modules;
+  const graph = try resolveParsedModules(inout parsed, entryPath);
   try prepareCheckedModules(inout parsed, graph, false);
   const emitOutcome = attempt emitModulesC(in parsed, graph);
   return match (emitOutcome) {

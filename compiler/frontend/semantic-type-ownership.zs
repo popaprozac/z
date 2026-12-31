@@ -700,18 +700,7 @@ export function typeHasCleanup(
   in typeName: String,
   in visiting: Array<String>
 ): boolean {
-  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, false, false);
-}
-
-// typeHasCleanup, and a declared function type counts as well: a function
-// value may own an environment, so copying its bytes makes a second owner.
-export function typeHasCleanupOrFunction(
-  in modules: Array<ResolvedModule>,
-  moduleIndex: usize,
-  in typeName: String,
-  in visiting: Array<String>
-): boolean {
-  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, false, true);
+  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, false);
 }
 
 // Imported Objective-C references are cleaned up by ARC even when an ordinary
@@ -722,7 +711,7 @@ export function typeRequiresOwnedBinding(
   in typeName: String,
   in visiting: Array<String>
 ): boolean {
-  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, true, false);
+  return typeHasCleanupInner(modules, moduleIndex, typeName, visiting, true);
 }
 
 function typeHasCleanupInner(
@@ -730,12 +719,11 @@ function typeHasCleanupInner(
   moduleIndex: usize,
   in typeName: String,
   in visiting: Array<String>,
-  requiresOwnedBinding: boolean,
-  countFunctions: boolean
+  requiresOwnedBinding: boolean
 ): boolean {
   const nullableTarget = nullableTargetType(typeName);
   if (nullableTarget.byteLength > 0) {
-    return typeHasCleanupInner(modules, moduleIndex, nullableTarget, visiting, requiresOwnedBinding, countFunctions);
+    return typeHasCleanupInner(modules, moduleIndex, nullableTarget, visiting, requiresOwnedBinding);
   }
   if (stringStartsWith(typeName, "view ") || stringStartsWith(typeName, "Slice<")) {
     return false;
@@ -745,11 +733,11 @@ function typeHasCleanupInner(
   // through aliases, aggregate fields, and Option/Result payloads.
   if (stringStartsWith(typeName, "readonly ")) {
     const target = typeName.copyBytes(9, typeName.byteLength);
-    return typeHasCleanupInner(modules, moduleIndex, target, visiting, requiresOwnedBinding, countFunctions);
+    return typeHasCleanupInner(modules, moduleIndex, target, visiting, requiresOwnedBinding);
   }
   const transparent = transparentTypeName(modules, moduleIndex, typeName);
   if (transparent != typeName) {
-    return typeHasCleanupInner(modules, moduleIndex, transparent, visiting, requiresOwnedBinding, countFunctions);
+    return typeHasCleanupInner(modules, moduleIndex, transparent, visiting, requiresOwnedBinding);
   }
   if (
     typeName == "String"
@@ -757,13 +745,12 @@ function typeHasCleanupInner(
     || typeNameIsArena(modules, moduleIndex, typeName)
     || typeName == "fs.Lock"
     || typeName == "__z_std_fs_Lock"
-    || stringStartsWith(typeName, "__z_native_function:")
   ) return true;
-  if (countFunctions) {
-    match (nativeFunctionSignature(typeName)) {
-      some(_) => return true;
-      none => {}
-    }
+  // A function value may own an environment, so copying its bytes makes a
+  // second owner.
+  match (nativeFunctionSignature(typeName)) {
+    some(_) => return true;
+    none => {}
   }
   match (fixedArrayShape(typeName)) {
     some(array) => return typeHasCleanupInner(
@@ -771,8 +758,7 @@ function typeHasCleanupInner(
       moduleIndex,
       array.elementType,
       visiting,
-      requiresOwnedBinding,
-      countFunctions
+      requiresOwnedBinding
     );
     none => {}
   }
@@ -808,13 +794,12 @@ function typeHasCleanupInner(
           moduleIndex,
           generic.arguments[0],
           visiting,
-          requiresOwnedBinding,
-          countFunctions
+          requiresOwnedBinding
         );
       }
       if (generic.base == "Option" || generic.base == "Result") {
         for (const argument of generic.arguments) {
-          if (typeHasCleanupInner(modules, moduleIndex, argument, visiting, requiresOwnedBinding, countFunctions)) return true;
+          if (typeHasCleanupInner(modules, moduleIndex, argument, visiting, requiresOwnedBinding)) return true;
         }
         return false;
       }
@@ -877,8 +862,8 @@ function typeHasCleanupInner(
             );
             typeIndex = typeIndex + 1;
           }
-          // A stored function value may own an environment, and a copy of
-          // its aggregate does not retain it, so the aggregate owns it.
+          // A copy of an aggregate does not retain what its fields share, so
+          // the aggregate owns them.
           for (const field of signature.fields) {
             const fieldType = substituteGenericType(
               field.typeName,
@@ -889,8 +874,7 @@ function typeHasCleanupInner(
               location.moduleIndex,
               fieldType,
               nextVisiting,
-              requiresOwnedBinding,
-              true
+              requiresOwnedBinding
             )) return true;
           }
           for (const variant of signature.variants) {
@@ -904,8 +888,7 @@ function typeHasCleanupInner(
               location.moduleIndex,
               payloadType,
               nextVisiting,
-              requiresOwnedBinding,
-              true
+              requiresOwnedBinding
             )) return true;
           }
           return false;
@@ -1394,8 +1377,11 @@ export function typeMovesOnOwnedUse(
     || stringStartsWith(transparentManagedType, "Sender<")
     || stringStartsWith(transparentManagedType, "SyncSender<")
     || stringStartsWith(transparentManagedType, "OneshotSender<")
-    || stringStartsWith(transparentManagedType, "__z_native_function:")
   ) return false;
+  match (nativeFunctionSignature(transparentManagedType)) {
+    some(_) => return false;
+    none => {}
+  }
   if (typeIsClassSymbol(modules, moduleIndex, managedType)) return false;
   if (typeIsSharedOption(modules, moduleIndex, transparentManagedType)) return false;
   let visiting = Array<String>();

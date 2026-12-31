@@ -202,17 +202,20 @@ function metadataProject(
   const input = try resolveCommandInput(entryPath);
   try validateGeneratedProjectInput(input, generatedPath);
   if (declarations) {
-    const project = try loadProjectDeclarations(input.entryPath, generatedPath, input.projectMode);
-    const exports = programExports(project.config, project.graph);
-    const metadata = try emitProgramMetadata(project.modules, project.graph, project.errors, exports);
+    const declared = try loadProjectDeclarations(input.entryPath, generatedPath, input.projectMode);
+    const exports = programExports(declared.config, declared.graph);
+    const metadata = try emitProgramMetadata(
+      declared.modules, declared.graph, declared.graph, declared.errors, exports
+    );
     console.write(metadata);
     return 0;
   }
   const project = try loadProject(input.entryPath, generatedPath, false, input.projectMode);
   try validateExecutableEntry(project, false);
+  const declared = try loadProjectDeclarations(input.entryPath, generatedPath, input.projectMode);
   const noErrors = Array<ModuleResolveError>();
   const exports = programExports(project.config, project.graph);
-  const metadata = try emitProgramMetadata(project.modules, project.graph, noErrors, exports);
+  const metadata = try emitProgramMetadata(project.modules, project.graph, declared.graph, noErrors, exports);
   console.write(metadata);
   return 0;
 }
