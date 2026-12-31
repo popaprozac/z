@@ -1220,6 +1220,56 @@ export function normalizeMainPlacements(
   return changed;
 }
 
+// Whether `localName` is the import of a standard module's `importedName`.
+export function isImportedStandardBinding(
+  in program: Program,
+  in header: String,
+  in importedName: String,
+  in localName: String
+): boolean {
+  for (const declaration of program.imports) {
+    if (declaration.header != header) continue;
+    for (const binding of declaration.bindings) {
+      if (
+        binding.importedName == importedName
+        && binding.localName == localName
+      ) return true;
+    }
+  }
+  return false;
+}
+
+// `await scheduler.yield()` from std/async.
+export function expressionTreeIsSchedulerYieldAwait(
+  in program: Program,
+  in tree: ExpressionTree,
+  index: usize
+): boolean {
+  if (
+    tree.nodes[index].kind != ExpressionKind.awaitExpression
+    || tree.nodes[index].children.length != 1
+  ) return false;
+  const operation = tree.nodes[index].children[0];
+  if (
+    tree.nodes[operation].kind != ExpressionKind.callExpression
+    || tree.nodes[operation].children.length != 1
+  ) return false;
+  const callee = tree.nodes[operation].children[0];
+  if (
+    tree.nodes[callee].kind != ExpressionKind.memberExpression
+    || tree.nodes[callee].value != "yield"
+    || tree.nodes[callee].children.length != 1
+  ) return false;
+  const namespace = tree.nodes[callee].children[0];
+  return tree.nodes[namespace].kind == ExpressionKind.identifierExpression
+    && isImportedStandardBinding(
+      program,
+      "std/async",
+      "scheduler",
+      tree.nodes[namespace].value
+  );
+}
+
 export function isFrameSchedulerYield(
   in program: Program, in arena: StatementArena, index: usize
 ): boolean {
@@ -1228,25 +1278,7 @@ export function isFrameSchedulerYield(
     some(syntax) => match (in syntax.tree) {
       some(tree) => {
         const root = tree.root;
-        if (tree.nodes[root].kind != ExpressionKind.awaitExpression
-          || tree.nodes[root].children.length != 1) return false;
-        const call = tree.nodes[root].children[0];
-        if (tree.nodes[call].kind != ExpressionKind.callExpression
-          || tree.nodes[call].children.length != 1) return false;
-        const member = tree.nodes[call].children[0];
-        if (tree.nodes[member].kind != ExpressionKind.memberExpression
-          || tree.nodes[member].value != "yield"
-          || tree.nodes[member].children.length != 1) return false;
-        const receiver = tree.nodes[member].children[0];
-        if (tree.nodes[receiver].kind != ExpressionKind.identifierExpression) return false;
-        for (const imported of program.imports) {
-          if (imported.header != "std/async") continue;
-          for (const binding of imported.bindings) {
-            if (binding.importedName == "scheduler"
-              && binding.localName == tree.nodes[receiver].value) return true;
-          }
-        }
-        select false;
+        select expressionTreeIsSchedulerYieldAwait(program, tree, root);
       }
       none => false;
     }
