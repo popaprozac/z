@@ -48,6 +48,7 @@ struct Z_AsyncHostWake {
   void (*release_owner)(void *owner);
 #if defined(_WIN32)
   HWND window;
+  ATOM window_class;
 #elif defined(__linux__)
   int event_fd;
   int timer_fd;
@@ -157,9 +158,20 @@ static __attribute__((unused)) void z_stage1_async_host_attach_main(Z_AsyncExecu
 }
 #elif defined(_WIN32) || defined(__linux__)
 static void z_stage1_async_host_init(Z_AsyncExecutor *executor) { executor->host_wake = NULL; }
-// Only the main executor has a wake there, and it lives for the program.
+// Only the main executor has a wake there. It lives for a program; a library's
+// shutdown takes it down on main, so nothing calls into code its host unloads.
 static void z_stage1_async_host_destroy(Z_AsyncExecutor *executor) {
-  if (executor->host_wake != NULL) abort();
+  Z_AsyncHostWake *wake = executor->host_wake;
+  if (wake == NULL) return;
+  executor->host_wake = NULL;
+#if defined(_WIN32)
+  const HINSTANCE module = (HINSTANCE)GetWindowLongPtrW(wake->window, GWLP_HINSTANCE);
+  if (!DestroyWindow(wake->window)) abort();
+  if (!UnregisterClassW((LPCWSTR)(ULONG_PTR)wake->window_class, module)) abort();
+#else
+  if (close(wake->poll_fd) != 0 || close(wake->event_fd) != 0 || close(wake->timer_fd) != 0) abort();
+#endif
+  z_stage1_async_host_release(wake);
 }
 static __attribute__((unused)) void z_stage1_async_host_enable(Z_AsyncExecutor *executor) { (void)executor; }
 #endif
@@ -190,9 +202,14 @@ static __attribute__((unused)) void z_stage1_async_host_attach_main(Z_AsyncExecu
   memset(&window_class, 0, sizeof(window_class));
   window_class.lpfnWndProc = z_stage1_async_host_window_procedure;
   window_class.hInstance = module;
-  window_class.lpszClassName = L"ZMainExecutorWake";
-  if (!RegisterClassW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) abort();
-  HWND window = CreateWindowExW(0, L"ZMainExecutorWake", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, module, NULL);
+  // Named after this copy of the procedure: a program and a library linked
+  // into it share a module, and each must get its own wakes.
+  wchar_t class_name[64];
+  wsprintfW(class_name, L"ZMainExecutorWake%p", (void *)z_stage1_async_host_window_procedure);
+  window_class.lpszClassName = class_name;
+  const ATOM registered = RegisterClassW(&window_class);
+  if (registered == 0) abort();
+  HWND window = CreateWindowExW(0, (LPCWSTR)(ULONG_PTR)registered, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, module, NULL);
   if (window == NULL) abort();
   Z_AsyncHostWake *wake = (Z_AsyncHostWake *)calloc(1, sizeof(*wake));
   if (wake == NULL) abort();
@@ -200,6 +217,7 @@ static __attribute__((unused)) void z_stage1_async_host_attach_main(Z_AsyncExecu
   wake->executor = executor;
   wake->enabled = true;
   wake->window = window;
+  wake->window_class = registered;
   SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)wake);
   z_stage1_async_external_lock(executor);
   executor->host_wake = wake;

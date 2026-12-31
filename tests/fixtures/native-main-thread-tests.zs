@@ -1,6 +1,8 @@
 // A `@thread(main)` test runs its body as main-thread code, so it can
 // construct a main-thread class and call main-thread functions and
-// callables. The runner calls every test on the process main thread.
+// callables. The runner calls every test on the process main thread, which
+// also runs the calls that a test's workers await.
+import console from "std/console";
 import { expect } from "std/test";
 import { thread } from "std/thread";
 
@@ -30,4 +32,18 @@ test "an ordinary test beside it" {
 test "a failing main-thread test" {
   const got = hello();
   expect(got).toEqual("other");
+}
+
+@thread(main)
+function answer(): i32 {
+  console.log("asked main");
+  return 7;
+}
+
+async function ask(): i32 {
+  return await answer();
+}
+
+test "a worker that asks main" {
+  const worker = thread.spawn(async move (): i32 => await ask());
 }

@@ -1,0 +1,3 @@
+declare module "./host.h" {
+  export function host_show(text: _): _;
+}

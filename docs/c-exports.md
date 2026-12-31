@@ -491,12 +491,50 @@ must be thread-safe; its `context` must remain valid until shutdown succeeds.
 
 `is_main_thread` proves that a host call is executing on the platform's main
 thread. Headers define `ZMATH_RUNTIME_REQUIRES_MAIN_THREAD` as `1` when the
-configured runtime owner or emitted class lifecycle is main-bound. Such a
-library rejects a missing proof hook as invalid configuration and returns
-`ZMATH_RUNTIME_WRONG_THREAD` when initialization is attempted elsewhere. Z also
-checks that queued finalization actually arrives on main. This is a
-thread-identity proof, not a scheduler; `enqueue_release` remains responsible
-for delivering final cleanup.
+configured runtime owner or emitted class lifecycle is main-bound, or when the
+library places work on `thread.main`: a `TaskScope.schedule`, an awaited
+`@thread(main)` call, `thread.drainMain()`, or `thread.mainWakeDescriptor()`.
+Such a library rejects a missing proof hook as invalid configuration and returns
+`ZMATH_RUNTIME_WRONG_THREAD` when initialization is attempted elsewhere. Native
+`z` also asks macOS, which knows its main thread, so a hook that answers wrongly
+there is refused the same way. Z also checks that queued finalization actually
+arrives on main. This is a thread-identity proof, not a scheduler;
+`enqueue_release` remains responsible for delivering final cleanup.
+
+### Work on the main thread
+
+Native `z` starts main's executor when the host initializes the library on the
+thread `is_main_thread` names, before it makes the runtime root. Work placed on
+`thread.main` then runs as it does under a program's `main`
+([Executor placement](executor-placement.md#scheduling-and-cancellation)):
+AppKit's run loop and a Win32 message loop run it without the host's help, and
+any other loop does through an export that calls `thread.drainMain()`:
+
+```z
+@abi(c)
+export function zembed_drain(): i32 {
+  return match (thread.drainMain()) {
+    some(next) => next > 60000 ? 60000 : i32(next);
+    none => -1;
+  };
+}
+```
+
+Such a library is also shut down on that thread: elsewhere, shutdown reports
+`ZMATH_RUNTIME_WRONG_THREAD` and changes nothing. From inside main's own work it
+reports `ZMATH_RUNTIME_BUSY`. Destroying the runtime root cancels the jobs of the
+scopes it owns, and shutdown runs what is left of them. If main still has work
+after that, such as a call another thread waits for, shutdown reports
+`ZMATH_RUNTIME_DRAINING`, or `ZMATH_RUNTIME_BUSY` in a library without a root,
+and the host retries.
+
+An export called on another thread may wait for main, as one does that closes a
+scope with a job on `thread.main`. The host must not block main on that thread
+meanwhile: each would wait for the other.
+
+On macOS, a wake or a timer that main already queued still arrives after
+shutdown and does nothing. A host that unloads a shared library must let its
+main queue run those first.
 
 Runtime entry has an intentional atomic accounting cost. Direct internal Z
 calls still target the private implementation rather than re-entering through

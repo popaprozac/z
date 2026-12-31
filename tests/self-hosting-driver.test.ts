@@ -1171,6 +1171,38 @@ test("emits and compiles the standalone native driver", () => {
   assert.match(driverEmission.stdout, /Z_STRING_LITERAL\("-DNDEBUG"\)/);
 }, 300_000);
 
+test("runs a library's main-thread work from its host's loop through the standalone native driver", () => {
+  const { directory, driver } = standaloneDriver();
+  const fixture = resolve(projectRoot, "tests/fixtures/native-library-main-work");
+  const project = resolve(directory, "library-main-work");
+  mkdirSync(project);
+  for (const file of ["library.zs", "z.json", "host.h", "host.h.zd", "consumer.c"]) {
+    copyFileSync(resolve(fixture, file), resolve(project, file));
+  }
+  const build = spawnSync(driver, ["build", project], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(build.status, 0, build.stderr || String(build.error));
+  const header = readFileSync(resolve(project, "build/mainwork.h"), "utf8");
+  assert.match(header, /MAINWORK_RUNTIME_REQUIRES_MAIN_THREAD 1/);
+  const flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+    "-I", resolve(project, "build"), "-I", project, resolve(project, "consumer.c")];
+  for (const [name, inputs] of [
+    ["consumer", [resolve(project, "build/libmainwork.a")]],
+    ["consumer-sanitized", ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+      resolve(project, ".z-cache/build/mainwork.c")]],
+  ] as const) {
+    const consumer = resolve(project, name);
+    const compilation = spawnSync("clang", [...flags, ...inputs, "-o", consumer], {
+      encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.equal(compilation.status, 0, compilation.stderr);
+    const run = spawnSync(consumer, [], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+    assert.equal(run.status, 0, run.stderr || String(run.error));
+    assert.equal(run.stdout, readFileSync(resolve(fixture, "expected.txt"), "utf8"));
+  }
+}, 300_000);
+
 test("builds a library and plain fixtures through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
   exerciseGeneratedAdapterLinking([driver]);
@@ -4281,8 +4313,11 @@ test("waits in Apple's main run loop when a program imports foreign code", () =>
   assert.equal(libraryBuild.status, 0, libraryBuild.stderr);
   const consumer = resolve(library, "consumer.c");
   writeFileSync(consumer, [
-    '#include "answers.h"', "#include <stddef.h>", "int main(void) {",
-    "  if (answers_runtime_initialize(NULL) != ANSWERS_RUNTIME_OK) return 1;",
+    '#include "answers.h"', "#include <stddef.h>",
+    "static bool on_main(void *context) { (void)context; return true; }", "int main(void) {",
+    "  if (answers_runtime_initialize(NULL) != ANSWERS_RUNTIME_INVALID_CONFIG) return 4;",
+    "  const answers_runtime_config config = { .is_main_thread = on_main };",
+    "  if (answers_runtime_initialize(&config) != ANSWERS_RUNTIME_OK) return 1;",
     "  const int answer = z_lib_answer();",
     "  if (answers_runtime_shutdown() != ANSWERS_RUNTIME_OK) return 2;",
     "  return answer == 42 ? 0 : 3;", "}", "",
