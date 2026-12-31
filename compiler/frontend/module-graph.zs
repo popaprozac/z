@@ -22,6 +22,7 @@ import {
   ParsedModule,
   ParsedModuleBatch,
   buildModuleReexports,
+  buildModuleLinks,
   buildModuleSymbolIndices,
   buildModuleSymbols,
   findModule,
@@ -405,6 +406,7 @@ export function buildResolvedModules(
     const dependencies = resolveDependencies(parsed, parsed[index], inout importErrors);
     const symbols = buildModuleSymbols(parsed, parsed[index]);
     const symbolIndices = buildModuleSymbolIndices(symbols);
+    const moduleLinks = buildModuleLinks(symbols);
     const reexports = buildModuleReexports(parsed, parsed[index]);
     modules.push(ResolvedModule({
       path: parsed[index].path.copyBytes(0, parsed[index].path.byteLength),
@@ -412,6 +414,7 @@ export function buildResolvedModules(
       dependencies,
       symbols,
       symbolIndices,
+      moduleLinks,
       reexports,
       failedNames: copy parsed[index].program.failedNames,
       semanticEvidence: ModuleSemanticEvidence({

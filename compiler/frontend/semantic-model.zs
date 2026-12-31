@@ -136,6 +136,9 @@ export struct ResolvedModule {
   dependencies: Array<usize>;
   symbols: Array<ModuleSymbol>;
   symbolIndices: Map<String, usize>;
+  // The imports and namespaces in `symbols` that name another Z module, by
+  // index. Reading a header adds thousands of symbols, and none of these.
+  moduleLinks: Array<usize>;
   // `export { ... } from` entries (reexportSymbol): exports of this module
   // that are not names in it, so no lookup of `symbols` sees them.
   reexports: Array<ModuleSymbol>;
