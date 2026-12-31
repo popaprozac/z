@@ -6,6 +6,8 @@
 import console from "std/console";
 import { AsyncGenerator } from "std/iteration";
 import { thread } from "std/thread";
+import { TaskScope } from "std/async";
+import { delay } from "std/time";
 
 @raw(c)
 function onMain(): i32 {
@@ -166,6 +168,24 @@ readonly class Service {
   }
 }
 
+// A delay ahead of any branch and a join after one need no frame, so both
+// branches may declare a name.
+@thread(main)
+async function joinedPast(ready: boolean): i32 {
+  await delay(1);
+  const jobs = new TaskScope();
+  jobs.schedule(thread.main, async move (): void => { console.log("job"); });
+  if (ready) {
+    const note = "ready";
+    console.log(note);
+  } else {
+    const note = "not ready";
+    console.log(note);
+  }
+  await jobs.close();
+  return onMain();
+}
+
 async function drain(source: AsyncGenerator<i32>): i32 {
   let stream = move source;
   let total: i32 = 0;
@@ -210,6 +230,7 @@ async function main(): i32 {
     console.log(`this ${await service.tail()} ${await service.direct()} ${await service.several(Array<i32>(1, 2, 3))}`);
     const named = await service.publish();
     console.log(`named ${named} ${await view.refresh()}`);
+    console.log(`joined ${await joinedPast(true)} ${await joinedPast(false)}`);
     return 0;
   });
   return await worker;

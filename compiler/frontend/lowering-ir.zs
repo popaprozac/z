@@ -22,7 +22,7 @@ import {
   functionUsesFirstTierMatchedTailAwait, functionUsesFirstTierPlacedLinearAwait,
   functionUsesFirstTierPlacedTailAwait, functionUsesFirstTierPrefixedTailAwait,
   functionUsesFirstTierSchedulerYield, functionUsesFirstTierTailAwait,
-  statementContainsNestedLoopOrMatch, statementContainsSuspension,
+  statementContainsSuspension,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
 import { isContextualNumericLiteral, isContextualNumericOperand } from "./semantic-expression-types.zs";
@@ -716,42 +716,6 @@ export struct LoweredMainDelaySegment {
   milliseconds: String;
 }
 
-export struct LoweredMainDelayIf {
-  statement: usize;
-  prefixRoots: Array<usize>;
-  condition: usize;
-  thenBlock: usize;
-  thenSegments: Array<LoweredMainDelaySegment>;
-  thenRoots: Array<usize>;
-  elseBlock: Option<usize>;
-  elseSegments: Array<LoweredMainDelaySegment>;
-  elseRoots: Array<usize>;
-}
-
-export struct LoweredMainDelayMatchArm {
-  arm: usize;
-  block: usize;
-  segments: Array<LoweredMainDelaySegment>;
-  roots: Array<usize>;
-}
-
-export struct LoweredMainDelayMatch {
-  statement: usize;
-  prefixRoots: Array<usize>;
-  subject: usize;
-  subjectType: LoweredType;
-  arms: Array<LoweredMainDelayMatchArm>;
-}
-
-export struct LoweredMainDelayLoop {
-  statement: usize;
-  prefixRoots: Array<usize>;
-  condition: usize;
-  block: usize;
-  segments: Array<LoweredMainDelaySegment>;
-  roots: Array<usize>;
-}
-
 export enum LoweredStatementKind {
   localStatement,
   assignmentStatement,
@@ -923,9 +887,6 @@ export struct LoweredFunction {
   asyncSuspension: String;
   throwsError: boolean = false;
   mainDelaySegments: Array<LoweredMainDelaySegment>;
-  mainDelayIfs: Array<LoweredMainDelayIf>;
-  mainDelayMatches: Array<LoweredMainDelayMatch>;
-  mainDelayLoops: Array<LoweredMainDelayLoop>;
   receiverType: Option<LoweredType>;
   receiverMode: LoweredParameterMode;
   parameters: Array<LoweredParameter>;
@@ -7699,8 +7660,7 @@ function planNestedPreludeSequence(
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
-  inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean
+  inout liveFlags: Array<LoweredLiveFlag>
 ): Array<LoweredCleanup> throws String {
   let active = copy owners;
   let finalCleanups = Array<LoweredCleanup>();
@@ -7748,8 +7708,7 @@ function planNestedPreludeSequence(
           evidence, arena, ownerName, sourceIndex,
           branchRoots,
           active,
-          expressions, moveIndex, inout statements, inout liveFlags,
-          forceMoveLiveGuards
+          expressions, moveIndex, inout statements, inout liveFlags
         );
         appendStatementCleanupsSince(inout statements, branch, branchCleanups, 0);
       }
@@ -7757,12 +7716,12 @@ function planNestedPreludeSequence(
       const loweredMatch = statements[local].children[0];
       try planCleanupStatement(program, importedTypes, evidence, arena,
         ownerName, sourceIndex, loweredMatch, active, expressions, moveIndex,
-        inout statements, inout liveFlags, forceMoveLiveGuards);
+        inout statements, inout liveFlags);
     } else if (loweredStatementHasLabel(statements[local], "nested-scope")) {
       // The scope's body is planned with its local, as a whole initializer's is.
       try planCleanupStatement(program, importedTypes, evidence, arena,
         ownerName, sourceIndex, local, active, expressions, moveIndex,
-        inout statements, inout liveFlags, forceMoveLiveGuards);
+        inout statements, inout liveFlags);
     } else if (loweredStatementHasLabel(statements[local], "nested-spill")) {
       // An operand run ahead of a match value: a local with its initializer.
     } else {
@@ -7809,8 +7768,7 @@ function planMatchCleanup(
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
-  inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean
+  inout liveFlags: Array<LoweredLiveFlag>
 ): void throws String {
   match (in source) {
     some(syntax) => {
@@ -7882,7 +7840,7 @@ function planMatchCleanup(
               let guard = "";
               if (
                 moved
-                && (forceMoveLiveGuards || cleanupIndexNeedsGuard(moveIndex, bindingName))
+                && cleanupIndexNeedsGuard(moveIndex, bindingName)
               ) {
                 guard = ownerLiveFlag(bindingName);
                 statements[loweredArm].liveFlag = guard.copyBytes(
@@ -7934,8 +7892,7 @@ function planMatchCleanup(
               expressions,
               moveIndex,
               inout statements,
-              inout liveFlags,
-              forceMoveLiveGuards
+              inout liveFlags
             );
             // A `select` that left the arm's block early lands after the
             // block, so the arm ends there whatever the block's last statement.
@@ -7988,8 +7945,7 @@ function planCleanupStatement(
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
-  inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean
+  inout liveFlags: Array<LoweredLiveFlag>
 ): void throws String {
   if (
     statements[loweredIndex].kind == LoweredStatementKind.blockStatement
@@ -8014,8 +7970,7 @@ function planCleanupStatement(
       evidence, arena, ownerName, sourceIndex,
       normalizedRoots,
       owners,
-      expressions, moveIndex, inout statements, inout liveFlags,
-      forceMoveLiveGuards
+      expressions, moveIndex, inout statements, inout liveFlags
     );
     let finalOwners = copy owners;
     appendCleanupCopies(inout finalOwners.cleanups, finalTemporaryCleanups);
@@ -8034,8 +7989,7 @@ function planCleanupStatement(
       expressions,
       moveIndex,
       inout statements,
-      inout liveFlags,
-      forceMoveLiveGuards
+      inout liveFlags
     );
     if (loweredSequenceFallsThrough(
       statements,
@@ -8105,7 +8059,7 @@ function planCleanupStatement(
           let extended = copy arena;
           const branch = try appendValueConstructStatement(inout extended, tree, tree.root);
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, branch,
-            loweredIf, entered, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards);
+            loweredIf, entered, expressions, moveIndex, inout statements, inout liveFlags);
         }
         none => throw "native cleanup planning lost an if value's source";
       }
@@ -8132,9 +8086,9 @@ function planCleanupStatement(
         some(tree) => {
           const extended = try loopValueArena(arena, tree);
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 1,
-            loweredLoop, entered, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards);
+            loweredLoop, entered, expressions, moveIndex, inout statements, inout liveFlags);
           try planCleanupStatement(program, importedTypes, evidence, extended, ownerName, arena.nodes.length + 2,
-            loweredElse, entered, expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards);
+            loweredElse, entered, expressions, moveIndex, inout statements, inout liveFlags);
         }
         none => throw "native cleanup planning lost a loop value's source";
       }
@@ -8162,7 +8116,7 @@ function planCleanupStatement(
     // the `select` that leaves carries the cleanups, not the block.
     const unusedAtBlockEnd = try planCleanupSequence(
       program, importedTypes, evidence, arena, ownerName, scopeSource, scopeLowered, entered,
-      expressions, moveIndex, inout statements, inout liveFlags, forceMoveLiveGuards
+      expressions, moveIndex, inout statements, inout liveFlags
     );
     return;
   }
@@ -8185,8 +8139,7 @@ function planCleanupStatement(
       expressions,
       moveIndex,
       inout statements,
-      inout liveFlags,
-      forceMoveLiveGuards
+      inout liveFlags
     );
     return;
   }
@@ -8195,12 +8148,12 @@ function planCleanupStatement(
       try planMatchCleanup(arena.nodes[sourceIndex].secondExpression,
         program, importedTypes, evidence, arena, ownerName, sourceIndex,
         loweredIndex, owners, expressions, moveIndex, inout statements,
-        inout liveFlags, forceMoveLiveGuards);
+        inout liveFlags);
     } else {
       try planMatchCleanup(arena.nodes[sourceIndex].expression,
         program, importedTypes, evidence, arena, ownerName, sourceIndex,
         loweredIndex, owners, expressions, moveIndex, inout statements,
-        inout liveFlags, forceMoveLiveGuards);
+        inout liveFlags);
     }
     return;
   }
@@ -8234,8 +8187,7 @@ function planCleanupStatement(
       expressions,
       moveIndex,
       inout statements,
-      inout liveFlags,
-      forceMoveLiveGuards
+      inout liveFlags
     );
     if (
       sequenceFallsThrough(arena, sourceChildren)
@@ -8334,8 +8286,7 @@ function planCleanupStatement(
         expressions,
         moveIndex,
         inout statements,
-        inout liveFlags,
-        forceMoveLiveGuards
+        inout liveFlags
       );
       // The end of a pass that runs off the end of the body.
       if (statementFallsThrough(arena, sourceChild)) {
@@ -8358,8 +8309,7 @@ function planCleanupSequence(
   in expressions: Array<LoweredExpression>,
   in moveIndex: CleanupMoveIndex,
   inout statements: Array<LoweredStatement>,
-  inout liveFlags: Array<LoweredLiveFlag>,
-  forceMoveLiveGuards: boolean
+  inout liveFlags: Array<LoweredLiveFlag>
 ): Array<LoweredCleanup> throws String {
   let current = copy owners;
   let introduced = Array<LoweredCleanup>();
@@ -8435,7 +8385,7 @@ function planCleanupSequence(
             if (
               declaredWithoutValue
               || (moved
-                && (forceMoveLiveGuards || cleanupIndexNeedsGuard(moveIndex, bindingName)))
+                && cleanupIndexNeedsGuard(moveIndex, bindingName))
             ) {
               guard = ownerLiveFlag(arena.nodes[sourceIndex].name);
               statements[localIndex].liveFlag = guard.copyBytes(
@@ -8532,7 +8482,7 @@ function planCleanupSequence(
           bindingOffset
         );
         let guard = "";
-        if (moved && (forceMoveLiveGuards || cleanupIndexNeedsGuard(moveIndex, bindingName))) {
+        if (moved && cleanupIndexNeedsGuard(moveIndex, bindingName)) {
           guard = ownerLiveFlag(bindingName);
           statements[child].liveFlag = guard.copyBytes(
             0,
@@ -8578,8 +8528,7 @@ function planCleanupSequence(
       expressions,
       moveIndex,
       inout statements,
-      inout liveFlags,
-      forceMoveLiveGuards
+      inout liveFlags
     );
     appendCleanupCopies(inout current.cleanups, bound);
     appendCleanupCopies(inout introduced, bound);
@@ -32893,7 +32842,7 @@ function completeClosureBlockBody(
     program, importedTypes, evidence, arena, ownerName,
     sourceStatements, loweredStatements, closureOwners,
     expressions, closureMoveIndex, inout statements,
-    inout closureLiveFlags, false
+    inout closureLiveFlags
   );
   attachMoveLiveFlagsRange(
     inout expressions, closureLiveFlags,
@@ -33446,8 +33395,7 @@ function completeNativeClosureBlocks(
         expressions,
         workerMoveIndex,
         inout statements,
-        inout workerLiveFlags,
-        false
+        inout workerLiveFlags
       );
       if (
         workerIntroduced.length > 0
@@ -33577,8 +33525,7 @@ function completeNativeClosureBlocks(
         expressions,
         poolMoveIndex,
         inout statements,
-        inout poolLiveFlags,
-        false
+        inout poolLiveFlags
       );
       attachMoveLiveFlagsRange(
         inout expressions,
@@ -33700,8 +33647,7 @@ function completeNativeClosureBlocks(
       expressions,
       mutexMoveIndex,
       inout statements,
-      inout mutexLiveFlags,
-      false
+      inout mutexLiveFlags
     );
     attachMoveLiveFlagsRange(
       inout expressions,
@@ -34094,34 +34040,6 @@ function rewritePlacedFunctionAwaits(
   }
 }
 
-function statementContainsLoopControl(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (
-    arena.nodes[index].kind == StatementKind.breakStatement
-    || arena.nodes[index].kind == StatementKind.continueStatement
-  ) return true;
-  for (const child of arena.nodes[index].children) {
-    if (statementContainsLoopControl(arena, child)) return true;
-  }
-  return false;
-}
-
-function statementContainsFunctionExit(
-  in arena: StatementArena,
-  index: usize
-): boolean {
-  if (
-    arena.nodes[index].kind == StatementKind.returnStatement
-    || arena.nodes[index].kind == StatementKind.throwStatement
-  ) return true;
-  for (const child of arena.nodes[index].children) {
-    if (statementContainsFunctionExit(arena, child)) return true;
-  }
-  return false;
-}
-
 function statementTreeContainsTry(
   in arena: StatementArena,
   index: usize
@@ -34129,42 +34047,6 @@ function statementTreeContainsTry(
   if (statementExpressionContainsTry(arena, index)) return true;
   for (const child of arena.nodes[index].children) {
     if (statementTreeContainsTry(arena, child)) return true;
-  }
-  return false;
-}
-
-function statementTreeWritesName(
-  in program: Program,
-  in evidence: ModuleSemanticEvidence,
-  in arena: StatementArena,
-  index: usize,
-  in name: String
-): boolean {
-  if (
-    arena.nodes[index].kind == StatementKind.assignmentStatement
-  ) {
-    match (in arena.nodes[index].expression) {
-      some(target) => {
-        if (syntaxIsIdentifier(target, name)) return true;
-      }
-      none => {}
-    }
-  }
-  if (statementExpressionWritesName(
-    program,
-    evidence,
-    arena,
-    index,
-    name
-  )) return true;
-  for (const child of arena.nodes[index].children) {
-    if (statementTreeWritesName(
-      program,
-      evidence,
-      arena,
-      child,
-      name
-    )) return true;
   }
   return false;
 }
@@ -39325,8 +39207,7 @@ function validateMainFrameSourceStatement(
   in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration,
   in parameters: Array<LoweredParameter>,
-  sourceIndex: usize,
-  allowParameterTransfer: boolean
+  sourceIndex: usize
 ): void throws String {
   if (
     declaration.body.nodes[sourceIndex].kind
@@ -39369,8 +39250,7 @@ function validateMainFrameSourceStatement(
       throw `native lowering does not yet preserve writes to parameter ${parameter.name} across suspension in ${declaration.name}`;
     }
     if (
-      !allowParameterTransfer
-      && moduleTypeNeedsCleanup(
+      moduleTypeNeedsCleanup(
         program,
         importedTypes,
         parameters[parameterIndex].type
@@ -39397,11 +39277,9 @@ function validateMainFrameLoweredStatement(
   in parameters: Array<LoweredParameter>,
   in expressions: Array<LoweredExpression>,
   in statements: Array<LoweredStatement>,
-  in prefixRoots: Array<usize>,
   in priorSegments: Array<LoweredMainDelaySegment>,
   in currentRoots: Array<usize>,
-  loweredRoot: usize,
-  allowParameterTransfer: boolean
+  loweredRoot: usize
 ): void throws String {
   if (
     statements[loweredRoot].kind
@@ -39449,872 +39327,34 @@ function validateMainFrameLoweredStatement(
     };
     if (
       expressions[target].kind != LoweredExpressionKind.localValue
-      || (
-        !loweredRootsDeclareLocal(
-          statements,
-          prefixRoots,
-          expressions[target].value
-        )
-        && !loweredSegmentsDeclareLocal(
-          statements,
-          priorSegments,
-          currentRoots,
-          expressions[target].value
-        )
+      || !loweredSegmentsDeclareLocal(
+        statements,
+        priorSegments,
+        currentRoots,
+        expressions[target].value
       )
     ) {
       throw `native lowering only preserves direct local assignment across suspension in ${declaration.name}`;
     }
   }
-  if (!allowParameterTransfer) {
-    let parameterIndex: usize = 0;
-    while (parameterIndex < declaration.parameters.length) {
-      if (
-        moduleTypeNeedsCleanup(
-          program,
-          importedTypes,
-          parameters[parameterIndex].type
-        )
-        && loweredStatementDirectlyTransfersBinding(
-          expressions,
-          statements,
-          loweredRoot,
-          declaration.parameters[parameterIndex].name
-        )
-      ) {
-        throw `native lowering does not yet preserve ownership transfer of parameter ${declaration.parameters[parameterIndex].name} across suspension in ${declaration.name}`;
-      }
-      parameterIndex = parameterIndex + 1;
-    }
-  }
-}
-
-function lowerMainDelayBranch(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
-  in parameters: Array<LoweredParameter>,
-  sourceBlock: usize,
-  in prefixRoots: Array<usize>,
-  inout expressions: Array<LoweredExpression>,
-  inout statements: Array<LoweredStatement>,
-  inout block: usize,
-  inout outputSegments: Array<LoweredMainDelaySegment>,
-  inout outputRoots: Array<usize>
-): void throws String {
-  if (
-    declaration.body.nodes[sourceBlock].kind != StatementKind.blockStatement
-  ) {
-    throw `native lowering requires a braced branch when if contains suspension in ${declaration.name}`;
-  }
-  let delayCount: usize = 0;
-  let lastDelayPosition: usize = 0;
-  let position: usize = 0;
-  for (const sourceChild of declaration.body.nodes[sourceBlock].children) {
-    if (statementContainsSuspension(declaration.body, sourceChild)) {
-      const milliseconds = try mainDelayMillisecondsAtStatement(
-        program,
-        declaration.body,
-        declaration.name,
-        sourceChild
-      );
-      if (milliseconds.byteLength == 0) {
-        throw `native lowering lost a structured delay in ${declaration.name}`;
-      }
-      delayCount = delayCount + 1;
-      lastDelayPosition = position;
-    }
-    position = position + 1;
-  }
-
-  let loweredChildren = Array<usize>();
-  let segmentRoots = Array<usize>();
-  let segments = Array<LoweredMainDelaySegment>();
-  position = 0;
-  for (const sourceChild of declaration.body.nodes[sourceBlock].children) {
-    let milliseconds = "";
-    if (statementContainsSuspension(declaration.body, sourceChild)) {
-      milliseconds = try mainDelayMillisecondsAtStatement(
-        program,
-        declaration.body,
-        declaration.name,
-        sourceChild
-      );
-    }
-    if (milliseconds.byteLength > 0) {
-      const placeholder = appendMainDelayPlaceholder(inout statements);
-      loweredChildren.push(placeholder);
-      segments.push(LoweredMainDelaySegment({
-        roots: move segmentRoots,
-        milliseconds: move milliseconds,
-      }));
-      segmentRoots = Array<usize>();
-      position = position + 1;
-      continue;
-    }
-    if (delayCount > 0 && position < lastDelayPosition) {
-      try validateMainFrameSourceStatement(
+  let parameterIndex: usize = 0;
+  while (parameterIndex < declaration.parameters.length) {
+    if (
+      moduleTypeNeedsCleanup(
         program,
         importedTypes,
-        evidence,
-        declaration,
-        parameters,
-        sourceChild,
-        true
-      );
-    }
-    const loweredChild = try lowerStatement(
-      program,
-      importedTypes,
-      evidence,
-      declaration.body,
-      declaration.name,
-      sourceChild,
-      inout expressions,
-      inout statements
-    );
-    loweredChildren.push(loweredChild);
-    if (delayCount > 0 && position < lastDelayPosition) {
-      try validateMainFrameLoweredStatement(
-        program,
-        importedTypes,
-        declaration,
-        parameters,
+        parameters[parameterIndex].type
+      )
+      && loweredStatementDirectlyTransfersBinding(
         expressions,
         statements,
-        prefixRoots,
-        segments,
-        segmentRoots,
-        loweredChild,
-        true
-      );
-    }
-    segmentRoots.push(loweredChild);
-    position = position + 1;
-  }
-  block = statements.length;
-  statements.push(LoweredStatement({
-    kind: LoweredStatementKind.blockStatement,
-    mutableBinding: false,
-    name: "",
-    type: Option<LoweredType>.none,
-    expression: Option<usize>.none,
-    secondExpression: Option<usize>.none,
-    children: move loweredChildren,
-    cleanups: Array<LoweredCleanup>(),
-    liveFlag: "",
-    labels: Array<String>(),
-    matchConsumesSubject: false,
-    matchBindingNeedsCleanup: false,
-  }));
-  outputSegments = move segments;
-  outputRoots = move segmentRoots;
-}
-
-function lowerMainDelayIf(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
-  in parameters: Array<LoweredParameter>,
-  sourceIf: usize,
-  prefixRoots: Array<usize>,
-  inout expressions: Array<LoweredExpression>,
-  inout statements: Array<LoweredStatement>
-): LoweredMainDelayIf throws String {
-  if (
-    declaration.body.nodes[sourceIf].kind != StatementKind.ifStatement
-    || declaration.body.nodes[sourceIf].children.length == 0
-    || declaration.body.nodes[sourceIf].children.length > 2
-  ) throw `native lowering received a malformed suspending if in ${declaration.name}`;
-  if (statementExpressionContainsTry(declaration.body, sourceIf)) {
-    throw `native lowering does not yet preserve a throwing if condition across suspension in ${declaration.name}`;
-  }
-  let parameterIndex: usize = 0;
-  while (parameterIndex < declaration.parameters.length) {
-    if (
-      moduleTypeNeedsCleanup(
-        program,
-        importedTypes,
-        parameters[parameterIndex].type
-      )
-    ) {
-      match (in declaration.body.nodes[sourceIf].expression) {
-        some(conditionSyntax) => {
-          if (syntaxMovesName(
-            program,
-            importedTypes,
-            evidence,
-            conditionSyntax,
-            declaration.parameters[parameterIndex].name
-          )) {
-            throw `native lowering does not yet preserve ownership transfer of parameter ${declaration.parameters[parameterIndex].name} through a suspending if condition in ${declaration.name}`;
-          }
-        }
-        none => {}
-      }
-    }
-    parameterIndex = parameterIndex + 1;
-  }
-  let condition: usize = 0;
-  match (in declaration.body.nodes[sourceIf].expression) {
-    some(source) => match (in source.tree) {
-      some(tree) => {
-        const root = tree.root;
-        condition = try lowerExpression(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          root,
-          inout expressions
-        );
-      }
-      none => throw "native lowering cannot lower an opaque if condition";
-    }
-    none => throw "native lowering received an if without a condition";
-  }
-  const thenSource = declaration.body.nodes[sourceIf].children[0];
-  let thenBlock: usize = 0;
-  let thenSegments = Array<LoweredMainDelaySegment>();
-  let thenRoots = Array<usize>();
-  try lowerMainDelayBranch(
-    program,
-    importedTypes,
-    evidence,
-    declaration,
-    parameters,
-    thenSource,
-    prefixRoots,
-    inout expressions,
-    inout statements,
-    inout thenBlock,
-    inout thenSegments,
-    inout thenRoots
-  );
-  let elseBlock = Option<usize>.none;
-  let elseSegments = Array<LoweredMainDelaySegment>();
-  let elseRoots = Array<usize>();
-  if (declaration.body.nodes[sourceIf].children.length == 2) {
-    const elseSource = declaration.body.nodes[sourceIf].children[1];
-    let loweredElseBlock: usize = 0;
-    try lowerMainDelayBranch(
-      program,
-      importedTypes,
-      evidence,
-      declaration,
-      parameters,
-      elseSource,
-      prefixRoots,
-      inout expressions,
-      inout statements,
-      inout loweredElseBlock,
-      inout elseSegments,
-      inout elseRoots
-    );
-    elseBlock = Option.some(loweredElseBlock);
-  }
-  let children = Array<usize>();
-  children.push(thenBlock);
-  match (in elseBlock) {
-    some(block) => children.push(block);
-    none => {}
-  }
-  const loweredIf = statements.length;
-  statements.push(LoweredStatement({
-    kind: LoweredStatementKind.ifStatement,
-    mutableBinding: false,
-    name: "",
-    type: Option<LoweredType>.none,
-    expression: Option.some(condition),
-    secondExpression: Option<usize>.none,
-    children,
-    cleanups: Array<LoweredCleanup>(),
-    liveFlag: "",
-    labels: Array<String>(),
-    matchConsumesSubject: false,
-    matchBindingNeedsCleanup: false,
-  }));
-  return LoweredMainDelayIf({
-    statement: loweredIf,
-    prefixRoots: move prefixRoots,
-    condition,
-    thenBlock,
-    thenSegments,
-    thenRoots,
-    elseBlock,
-    elseSegments,
-    elseRoots,
-  });
-}
-
-function lowerMainDelayLoopBody(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
-  in parameters: Array<LoweredParameter>,
-  sourceBlock: usize,
-  in prefixRoots: Array<usize>,
-  inout expressions: Array<LoweredExpression>,
-  inout statements: Array<LoweredStatement>,
-  inout block: usize,
-  inout outputSegments: Array<LoweredMainDelaySegment>,
-  inout outputRoots: Array<usize>
-): void throws String {
-  if (
-    declaration.body.nodes[sourceBlock].kind != StatementKind.blockStatement
-  ) {
-    throw `native lowering requires a braced body when while contains suspension in ${declaration.name}`;
-  }
-  let delayCount: usize = 0;
-  let lastDelayPosition: usize = 0;
-  let controlEndsSegment = false;
-  let position: usize = 0;
-  for (const sourceChild of declaration.body.nodes[sourceBlock].children) {
-    if (statementContainsSuspension(declaration.body, sourceChild)) {
-      const milliseconds = try mainDelayMillisecondsAtStatement(
-        program,
-        declaration.body,
-        declaration.name,
-        sourceChild
-      );
-      if (milliseconds.byteLength == 0) {
-        throw `native lowering requires direct literal delays inside suspending while body in ${declaration.name}`;
-      }
-      delayCount = delayCount + 1;
-      lastDelayPosition = position;
-      controlEndsSegment = false;
-      position = position + 1;
-      continue;
-    }
-    if (controlEndsSegment) {
-      throw `native lowering requires break, continue, return, or throw to end its synchronous while segment in ${declaration.name}`;
-    }
-    if (statementContainsNestedLoopOrMatch(
-      declaration.body,
-      sourceChild
-    )) {
-      throw `native lowering does not yet preserve nested loop or match inside suspending while in ${declaration.name}`;
-    }
-    if (
-      statementContainsLoopControl(declaration.body, sourceChild)
-      || statementContainsFunctionExit(declaration.body, sourceChild)
-    ) controlEndsSegment = true;
-    position = position + 1;
-  }
-  if (delayCount == 0) {
-    throw `native lowering lost every delay inside the suspending while in ${declaration.name}`;
-  }
-
-  let loweredChildren = Array<usize>();
-  let segmentRoots = Array<usize>();
-  let segments = Array<LoweredMainDelaySegment>();
-  position = 0;
-  for (const sourceChild of declaration.body.nodes[sourceBlock].children) {
-    let milliseconds = "";
-    if (statementContainsSuspension(declaration.body, sourceChild)) {
-      milliseconds = try mainDelayMillisecondsAtStatement(
-        program,
-        declaration.body,
-        declaration.name,
-        sourceChild
-      );
-    }
-    if (milliseconds.byteLength > 0) {
-      const placeholder = appendMainDelayPlaceholder(inout statements);
-      loweredChildren.push(placeholder);
-      segments.push(LoweredMainDelaySegment({
-        roots: move segmentRoots,
-        milliseconds: move milliseconds,
-      }));
-      segmentRoots = Array<usize>();
-      position = position + 1;
-      continue;
-    }
-    const structuredControl = (
-      statementContainsLoopControl(declaration.body, sourceChild)
-      || statementContainsFunctionExit(declaration.body, sourceChild)
-      || declaration.body.nodes[sourceChild].kind
-        == StatementKind.ifStatement
-      || declaration.body.nodes[sourceChild].kind
-        == StatementKind.blockStatement
-    );
-    if (
-      delayCount > 0
-      && position < lastDelayPosition
-      && !structuredControl
-    ) {
-      try validateMainFrameSourceStatement(
-        program,
-        importedTypes,
-        evidence,
-        declaration,
-        parameters,
-        sourceChild,
-        false
-      );
-    }
-    const loweredChild = try lowerStatement(
-      program,
-      importedTypes,
-      evidence,
-      declaration.body,
-      declaration.name,
-      sourceChild,
-      inout expressions,
-      inout statements
-    );
-    loweredChildren.push(loweredChild);
-    if (
-      delayCount > 0
-      && position < lastDelayPosition
-      && !structuredControl
-    ) {
-      try validateMainFrameLoweredStatement(
-        program,
-        importedTypes,
-        declaration,
-        parameters,
-        expressions,
-        statements,
-        prefixRoots,
-        segments,
-        segmentRoots,
-        loweredChild,
-        false
-      );
-    }
-    segmentRoots.push(loweredChild);
-    position = position + 1;
-  }
-  block = statements.length;
-  statements.push(LoweredStatement({
-    kind: LoweredStatementKind.blockStatement,
-    mutableBinding: false,
-    name: "",
-    type: Option<LoweredType>.none,
-    expression: Option<usize>.none,
-    secondExpression: Option<usize>.none,
-    children: move loweredChildren,
-    cleanups: Array<LoweredCleanup>(),
-    liveFlag: "",
-    labels: Array<String>(),
-    matchConsumesSubject: false,
-    matchBindingNeedsCleanup: false,
-  }));
-  outputSegments = move segments;
-  outputRoots = move segmentRoots;
-}
-
-function lowerMainDelayLoop(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
-  in parameters: Array<LoweredParameter>,
-  sourceLoop: usize,
-  prefixRoots: Array<usize>,
-  inout expressions: Array<LoweredExpression>,
-  inout statements: Array<LoweredStatement>
-): LoweredMainDelayLoop throws String {
-  if (
-    declaration.body.nodes[sourceLoop].kind != StatementKind.whileStatement
-    || declaration.body.nodes[sourceLoop].children.length != 1
-  ) throw `native lowering received a malformed suspending while in ${declaration.name}`;
-  if (statementExpressionContainsTry(declaration.body, sourceLoop)) {
-    throw `native lowering does not yet preserve a throwing while condition across suspension in ${declaration.name}`;
-  }
-  let parameterIndex: usize = 0;
-  while (parameterIndex < declaration.parameters.length) {
-    const parameter = view declaration.parameters[parameterIndex];
-    if (statementTreeWritesName(
-      program,
-      evidence,
-      declaration.body,
-      sourceLoop,
-      parameter.name
-    )) {
-      throw `native lowering does not yet preserve writes to parameter ${parameter.name} through a suspending while in ${declaration.name}`;
-    }
-    if (
-      moduleTypeNeedsCleanup(
-        program,
-        importedTypes,
-        parameters[parameterIndex].type
-      )
-      && statementMovesName(
-        program,
-        importedTypes,
-        evidence,
-        declaration.body,
-        declaration.body.nodes[sourceLoop],
-        parameter.name
-      )
-    ) {
-      throw `native lowering does not yet preserve ownership transfer of parameter ${parameter.name} through a suspending while in ${declaration.name}`;
-    }
-    parameterIndex = parameterIndex + 1;
-  }
-  let condition: usize = 0;
-  match (in declaration.body.nodes[sourceLoop].expression) {
-    some(source) => match (in source.tree) {
-      some(tree) => {
-        const root = tree.root;
-        condition = try lowerExpression(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          root,
-          inout expressions
-        );
-      }
-      none => throw "native lowering cannot lower an opaque while condition";
-    }
-    none => throw "native lowering received a while without a condition";
-  }
-  const sourceBlock = declaration.body.nodes[sourceLoop].children[0];
-  let block: usize = 0;
-  let segments = Array<LoweredMainDelaySegment>();
-  let roots = Array<usize>();
-  try lowerMainDelayLoopBody(
-    program,
-    importedTypes,
-    evidence,
-    declaration,
-    parameters,
-    sourceBlock,
-    prefixRoots,
-    inout expressions,
-    inout statements,
-    inout block,
-    inout segments,
-    inout roots
-  );
-  let children = Array<usize>();
-  children.push(block);
-  const statement = statements.length;
-  statements.push(LoweredStatement({
-    kind: LoweredStatementKind.whileStatement,
-    mutableBinding: false,
-    name: "",
-    type: Option<LoweredType>.none,
-    expression: Option.some(condition),
-    secondExpression: Option<usize>.none,
-    children,
-    cleanups: Array<LoweredCleanup>(),
-    liveFlag: "",
-    labels: Array<String>(),
-    matchConsumesSubject: false,
-    matchBindingNeedsCleanup: false,
-  }));
-  return LoweredMainDelayLoop({
-    statement,
-    prefixRoots: move prefixRoots,
-    condition,
-    block,
-    segments,
-    roots,
-  });
-}
-
-function lowerMainDelayMatchTree(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
-  in parameters: Array<LoweredParameter>,
-  prefixRoots: Array<usize>,
-  in tree: ExpressionTree,
-  inout expressions: Array<LoweredExpression>,
-  inout statements: Array<LoweredStatement>
-): LoweredMainDelayMatch throws String {
-  const root = tree.root;
-  if (
-    tree.nodes[root].kind != ExpressionKind.matchExpression
-    || tree.nodes[root].children.length < 2
-  ) throw `native lowering received a malformed suspending match in ${declaration.name}`;
-  const enumDeclaration = try matchEnumDeclaration(
-    program,
-    importedTypes,
-    evidence,
-    declaration.body,
-    declaration.name,
-    tree,
-    root
-  );
-  const subjectType = LoweredType({
-    kind: LoweredTypeKind.enumType,
-    name: enumDeclaration.name.copyBytes(
-      0,
-      enumDeclaration.name.byteLength
-    ),
-  });
-  const subjectNeedsCleanup = moduleTypeNeedsCleanup(
-    program,
-    importedTypes,
-    subjectType
-  );
-  const consuming = tree.nodes[root].value != "in"
-    && !evidence.borrowedMatchOffsets.has(tree.nodes[root].offset);
-  const subjectInput = tree.nodes[root].children[0];
-  if (subjectNeedsCleanup && !consuming) {
-    throw `native lowering requires a consuming match for cleanup-bearing suspended subject in ${declaration.name}; omit in so the invocation frame can own the selected payload`;
-  }
-  let parameterIndex: usize = 0;
-  while (parameterIndex < declaration.parameters.length) {
-    let subjectTransfersParameter = false;
-    if (subjectNeedsCleanup && consuming) {
-      if (
-        tree.nodes[subjectInput].kind
-          == ExpressionKind.identifierExpression
-        && tree.nodes[subjectInput].value
-          == declaration.parameters[parameterIndex].name
-      ) subjectTransfersParameter = true;
-      else subjectTransfersParameter = treeMovesName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        subjectInput,
-        declaration.parameters[parameterIndex].name
-      );
-    }
-    if (
-      moduleTypeNeedsCleanup(
-        program,
-        importedTypes,
-        parameters[parameterIndex].type
-      )
-      && treeMovesName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        root,
+        loweredRoot,
         declaration.parameters[parameterIndex].name
       )
-      && !subjectTransfersParameter
     ) {
-      throw `native lowering does not yet preserve ownership transfer of parameter ${declaration.parameters[parameterIndex].name} through a suspending match subject in ${declaration.name}`;
+      throw `native lowering does not yet preserve ownership transfer of parameter ${declaration.parameters[parameterIndex].name} across suspension in ${declaration.name}`;
     }
     parameterIndex = parameterIndex + 1;
-  }
-  const source = try lowerExpression(
-    program,
-    importedTypes,
-    evidence,
-    tree,
-    subjectInput,
-    inout expressions
-  );
-  const subject = matchedValue(
-    program, importedTypes, evidence, tree.nodes[root].offset, subjectType, source, inout expressions
-  );
-  let loweredArms = Array<usize>();
-  let plans = Array<LoweredMainDelayMatchArm>();
-  let delayCount: usize = 0;
-  let armPosition: usize = 1;
-  while (armPosition < tree.nodes[root].children.length) {
-    const sourceArm = tree.nodes[root].children[armPosition];
-    if (
-      tree.nodes[sourceArm].kind != ExpressionKind.matchArmExpression
-      || tree.nodes[sourceArm].statements.length != 1
-    ) {
-      throw `native lowering requires one braced body for every arm of a suspending match in ${declaration.name}`;
-    }
-    let payloadType = Option<LoweredType>.none;
-    for (const variant of enumDeclaration.variants) {
-      if (variant.name != tree.nodes[sourceArm].value) continue;
-      match (in variant.payload) {
-        some(type) => payloadType = Option.some(LoweredType({
-          kind: type.kind,
-          name: type.name.copyBytes(0, type.name.byteLength),
-        }));
-        none => {}
-      }
-    }
-    let sourcePayloadBinding = "";
-    let emittedPayloadBinding = "";
-    let payloadLiveFlag = "";
-    let labels = Array<String>();
-    match (in payloadType) {
-      some(type) => {
-        if (
-          tree.nodes[sourceArm].children.length != 1
-          || tree.nodes[tree.nodes[sourceArm].children[0]].kind
-            != ExpressionKind.matchBindingExpression
-        ) {
-          throw `native lowering requires one direct payload binding in every payload-bearing arm of a suspending match in ${declaration.name}`;
-        }
-        const binding = tree.nodes[sourceArm].children[0];
-        sourcePayloadBinding = tree.nodes[binding].value.copyBytes(
-          0,
-          tree.nodes[binding].value.byteLength
-        );
-        emittedPayloadBinding =
-          `_z_stage1_match_payload_${expressions.length}_${armPosition}`;
-        labels.push(emittedPayloadBinding.copyBytes(
-          0,
-          emittedPayloadBinding.byteLength
-        ));
-        if (
-          consuming
-          && moduleTypeNeedsCleanup(program, importedTypes, type)
-        ) payloadLiveFlag = ownerLiveFlag(emittedPayloadBinding);
-      }
-      none => {
-        if (tree.nodes[sourceArm].children.length > 0) {
-          throw `native lowering received a payload binding for payload-free arm ${tree.nodes[sourceArm].value} in ${declaration.name}`;
-        }
-      }
-    }
-    const sourceBlock = tree.nodes[sourceArm].statements[0];
-    const armExpressionStart = expressions.length;
-    const armStatementStart = statements.length;
-    let block: usize = 0;
-    let segments = Array<LoweredMainDelaySegment>();
-    let roots = Array<usize>();
-    try lowerMainDelayBranch(
-      program,
-      importedTypes,
-      evidence,
-      declaration,
-      parameters,
-      sourceBlock,
-      prefixRoots,
-      inout expressions,
-      inout statements,
-      inout block,
-      inout segments,
-      inout roots
-    );
-    let pointerPayload = stringStartsWith(
-      enumDeclaration.name,
-      "__z_NicheViewOption_"
-    );
-    let loadedPayload = false;
-    match (in payloadType) {
-      some(type) => {
-        loadedPayload = viewPayloadLoadsAsValue(type);
-        if (loadedPayload) pointerPayload = false;
-        else if (type.kind == LoweredTypeKind.classType) pointerPayload = true;
-      }
-      none => {}
-    }
-    rewriteLoweredMatchPayloadBinding(
-      inout expressions,
-      statements,
-      armExpressionStart,
-      armStatementStart,
-      sourcePayloadBinding,
-      emittedPayloadBinding,
-      pointerPayload,
-      loadedPayload
-    );
-    delayCount = delayCount + segments.length;
-    let armChildren = Array<usize>();
-    armChildren.push(block);
-    const payloadNeedsCleanup = payloadLiveFlag.byteLength > 0;
-    const arm = statements.length;
-    statements.push(LoweredStatement({
-      kind: LoweredStatementKind.matchArmStatement,
-      mutableBinding: false,
-      name: tree.nodes[sourceArm].value.copyBytes(
-        0,
-        tree.nodes[sourceArm].value.byteLength
-      ),
-      type: payloadType,
-      expression: Option<usize>.none,
-      secondExpression: Option<usize>.none,
-      children: move armChildren,
-      cleanups: Array<LoweredCleanup>(),
-      liveFlag: move payloadLiveFlag,
-      labels,
-      matchConsumesSubject: false,
-      matchBindingNeedsCleanup: payloadNeedsCleanup,
-    }));
-    loweredArms.push(arm);
-    plans.push(LoweredMainDelayMatchArm({
-      arm,
-      block,
-      segments,
-      roots,
-    }));
-    armPosition = armPosition + 1;
-  }
-  if (delayCount == 0) {
-    throw `native lowering lost every delay inside the suspending match in ${declaration.name}`;
-  }
-  let matchLabels = Array<String>();
-  if (enumDeclaration.payloadBearing) matchLabels.push("tagged");
-  if (
-    tree.nodes[subjectInput].kind != ExpressionKind.identifierExpression
-    || subject != source
-  ) matchLabels.push("computed-subject");
-  const statement = statements.length;
-  statements.push(LoweredStatement({
-    kind: LoweredStatementKind.matchStatement,
-    mutableBinding: false,
-    name: enumDeclaration.name.copyBytes(
-      0,
-      enumDeclaration.name.byteLength
-    ),
-    type: Option.some(LoweredType({
-      kind: subjectType.kind,
-      name: subjectType.name.copyBytes(0, subjectType.name.byteLength),
-    })),
-    expression: Option.some(subject),
-    secondExpression: Option<usize>.none,
-    children: loweredArms,
-    cleanups: Array<LoweredCleanup>(),
-    liveFlag: "",
-    labels: move matchLabels,
-    matchConsumesSubject: consuming,
-    matchBindingNeedsCleanup: false,
-    matchSourceRoot: root,
-  }));
-  return LoweredMainDelayMatch({
-    statement,
-    prefixRoots: move prefixRoots,
-    subject,
-    subjectType,
-    arms: move plans,
-  });
-}
-
-function lowerMainDelayMatch(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
-  in parameters: Array<LoweredParameter>,
-  sourceMatch: usize,
-  prefixRoots: Array<usize>,
-  inout expressions: Array<LoweredExpression>,
-  inout statements: Array<LoweredStatement>
-): LoweredMainDelayMatch throws String {
-  if (declaration.body.nodes[sourceMatch].kind != StatementKind.matchStatement) {
-    throw `native lowering received a malformed suspending match in ${declaration.name}`;
-  }
-  match (in declaration.body.nodes[sourceMatch].expression) {
-    some(syntax) => match (in syntax.tree) {
-      some(tree) => return try lowerMainDelayMatchTree(
-        program,
-        importedTypes,
-        evidence,
-        declaration,
-        parameters,
-        move prefixRoots,
-        tree,
-        inout expressions,
-        inout statements
-      );
-      none => throw "native lowering cannot lower an opaque match";
-    }
-    none => throw "native lowering received a match without a subject";
   }
 }
 
@@ -40428,15 +39468,6 @@ function lowerFunction(
   if (checkInterrupted()) throw "interrupted";
   let delayCount: usize = 0;
   let lastDelayPosition: usize = 0;
-  let hasMainDelayIf = false;
-  let mainDelayIfSource: usize = 0;
-  let mainDelayIfPosition: usize = 0;
-  let hasMainDelayMatch = false;
-  let mainDelayMatchSource: usize = 0;
-  let mainDelayMatchPosition: usize = 0;
-  let hasMainDelayLoop = false;
-  let mainDelayLoopSource: usize = 0;
-  let mainDelayLoopPosition: usize = 0;
   let asyncSuspension = "";
   const yieldFrame = receiverName.byteLength == 0
     && functionUsesYieldFrame(program, declaration);
@@ -40603,92 +39634,6 @@ function lowerFunction(
         position = position + 1;
         continue;
       }
-      if (
-        statementContainsSuspension(declaration.body, root)
-        && declaration.body.nodes[root].kind == StatementKind.whileStatement
-      ) {
-        if (
-          hasMainDelayIf
-          || hasMainDelayMatch
-          || hasMainDelayLoop
-          || delayCount > 0
-        ) {
-          throw `native lowering supports one top-level suspending if, match, while, or one linear delay sequence in ${declaration.name}`;
-        }
-        hasMainDelayLoop = true;
-        mainDelayLoopSource = root;
-        mainDelayLoopPosition = position;
-        position = position + 1;
-        continue;
-      }
-      if (
-        statementContainsSuspension(declaration.body, root)
-        && declaration.body.nodes[root].kind == StatementKind.ifStatement
-      ) {
-        if (
-          hasMainDelayIf
-          || hasMainDelayMatch
-          || hasMainDelayLoop
-          || delayCount > 0
-        ) {
-          throw `native lowering supports one top-level suspending if, match, while, or one linear delay sequence in ${declaration.name}`;
-        }
-        hasMainDelayIf = true;
-        mainDelayIfSource = root;
-        mainDelayIfPosition = position;
-        let branchDelayCount: usize = 0;
-        for (const sourceBranch of declaration.body.nodes[root].children) {
-          if (
-            declaration.body.nodes[sourceBranch].kind
-              != StatementKind.blockStatement
-          ) {
-            throw `native lowering requires braced branches when if contains suspension in ${declaration.name}`;
-          }
-          for (const sourceChild of declaration.body.nodes[sourceBranch].children) {
-            if (!statementContainsSuspension(declaration.body, sourceChild)) {
-              continue;
-            }
-            const branchDelay = try mainDelayMillisecondsAtStatement(
-              program,
-              declaration.body,
-              semanticOwnerName,
-              sourceChild
-            );
-            if (branchDelay.byteLength > 0) {
-              branchDelayCount = branchDelayCount + 1;
-            }
-          }
-        }
-        if (branchDelayCount == 0) {
-          throw `native lowering lost every delay inside the suspending if in ${declaration.name}`;
-        }
-        position = position + 1;
-        continue;
-      }
-      if (
-        statementContainsSuspension(declaration.body, root)
-        && declaration.body.nodes[root].kind == StatementKind.matchStatement
-      ) {
-        if (
-          hasMainDelayIf
-          || hasMainDelayMatch
-          || hasMainDelayLoop
-          || delayCount > 0
-        ) {
-          throw `native lowering supports one top-level suspending if, match, while, or one linear delay sequence in ${declaration.name}`;
-        }
-        hasMainDelayMatch = true;
-        mainDelayMatchSource = root;
-        mainDelayMatchPosition = position;
-        position = position + 1;
-        continue;
-      }
-      if (
-        (hasMainDelayIf || hasMainDelayMatch || hasMainDelayLoop)
-        && statementContainsSuspension(declaration.body, root)
-      ) {
-        throw `native lowering supports one top-level suspending if, match, while, or one linear delay sequence in ${declaration.name}`;
-      }
       const delay = try mainDelayMillisecondsAtStatement(
         program,
         declaration.body,
@@ -40696,9 +39641,6 @@ function lowerFunction(
         root
       );
       if (delay.byteLength > 0) {
-        if (hasMainDelayIf || hasMainDelayMatch || hasMainDelayLoop) {
-          throw `native lowering supports one top-level suspending if, match, while, or one linear delay sequence in ${declaration.name}`;
-        }
         delayCount = delayCount + 1;
         lastDelayPosition = position;
       }
@@ -40790,73 +39732,12 @@ function lowerFunction(
   let planningRoots = Array<usize>();
   let segmentRoots = Array<usize>();
   let mainDelaySegments = Array<LoweredMainDelaySegment>();
-  let mainDelayIfs = Array<LoweredMainDelayIf>();
-  let mainDelayMatches = Array<LoweredMainDelayMatch>();
-  let mainDelayLoops = Array<LoweredMainDelayLoop>();
-  const linearPrefixRoots = Array<usize>();
   let rootPosition: usize = 0;
   for (const root of declaration.body.roots) {
     if (
       asyncSuspension == "scheduler-yield"
       && rootPosition == 0
     ) {
-      rootPosition = rootPosition + 1;
-      continue;
-    }
-    if (hasMainDelayIf && rootPosition == mainDelayIfPosition) {
-      sourceRoots.push(root);
-      const mainDelayIf = try lowerMainDelayIf(
-        program,
-        importedTypes,
-        evidence,
-        declaration,
-        parameters,
-        mainDelayIfSource,
-        move segmentRoots,
-        inout expressions,
-        inout statements
-      );
-      planningRoots.push(mainDelayIf.statement);
-      mainDelayIfs.push(move mainDelayIf);
-      segmentRoots = Array<usize>();
-      rootPosition = rootPosition + 1;
-      continue;
-    }
-    if (hasMainDelayMatch && rootPosition == mainDelayMatchPosition) {
-      sourceRoots.push(root);
-      const mainDelayMatch = try lowerMainDelayMatch(
-        program,
-        importedTypes,
-        evidence,
-        declaration,
-        parameters,
-        mainDelayMatchSource,
-        move segmentRoots,
-        inout expressions,
-        inout statements
-      );
-      planningRoots.push(mainDelayMatch.statement);
-      mainDelayMatches.push(move mainDelayMatch);
-      segmentRoots = Array<usize>();
-      rootPosition = rootPosition + 1;
-      continue;
-    }
-    if (hasMainDelayLoop && rootPosition == mainDelayLoopPosition) {
-      sourceRoots.push(root);
-      const mainDelayLoop = try lowerMainDelayLoop(
-        program,
-        importedTypes,
-        evidence,
-        declaration,
-        parameters,
-        mainDelayLoopSource,
-        move segmentRoots,
-        inout expressions,
-        inout statements
-      );
-      planningRoots.push(mainDelayLoop.statement);
-      mainDelayLoops.push(move mainDelayLoop);
-      segmentRoots = Array<usize>();
       rootPosition = rootPosition + 1;
       continue;
     }
@@ -40880,15 +39761,7 @@ function lowerFunction(
       rootPosition = rootPosition + 1;
       continue;
     }
-    const beforeSuspension = (
-      delayCount > 0 && rootPosition < lastDelayPosition
-    ) || (
-      hasMainDelayIf && rootPosition < mainDelayIfPosition
-    ) || (
-      hasMainDelayMatch && rootPosition < mainDelayMatchPosition
-    ) || (
-      hasMainDelayLoop && rootPosition < mainDelayLoopPosition
-    );
+    const beforeSuspension = delayCount > 0 && rootPosition < lastDelayPosition;
     if (beforeSuspension) {
       try validateMainFrameSourceStatement(
         program,
@@ -40896,8 +39769,7 @@ function lowerFunction(
         evidence,
         declaration,
         parameters,
-        root,
-        false
+        root
       );
     }
     sourceRoots.push(root);
@@ -40924,11 +39796,9 @@ function lowerFunction(
         parameters,
         expressions,
         statements,
-        linearPrefixRoots,
         mainDelaySegments,
         segmentRoots,
-        loweredRoot,
-        false
+        loweredRoot
       );
     }
     planningRoots.push(loweredRoot);
@@ -40976,8 +39846,6 @@ function lowerFunction(
         frameOwners
         || (moved && (
           declaration.asynchronous
-          || hasMainDelayMatch
-          || hasMainDelayLoop
           || cleanupIndexNeedsGuard(functionMoveIndex, parameterName)
         ))
       ) {
@@ -41068,8 +39936,7 @@ function lowerFunction(
     expressions,
     functionMoveIndex,
     inout statements,
-    inout liveFlags,
-    hasMainDelayMatch || hasMainDelayLoop
+    inout liveFlags
   );
   for (const segment of mainDelaySegments) {
     ensureMainFrameLocalLiveFlags(
@@ -41079,85 +39946,6 @@ function lowerFunction(
       inout statements,
       inout liveFlags
     );
-  }
-  for (const plan of mainDelayIfs) {
-    ensureMainFrameLocalLiveFlags(
-      program,
-      importedTypes,
-      plan.prefixRoots,
-      inout statements,
-      inout liveFlags
-    );
-    for (const segment of plan.thenSegments) {
-      ensureMainFrameLocalLiveFlags(
-        program,
-        importedTypes,
-        segment.roots,
-        inout statements,
-        inout liveFlags
-      );
-    }
-    for (const segment of plan.elseSegments) {
-      ensureMainFrameLocalLiveFlags(
-        program,
-        importedTypes,
-        segment.roots,
-        inout statements,
-        inout liveFlags
-      );
-    }
-  }
-  for (const plan of mainDelayMatches) {
-    ensureMainFrameLocalLiveFlags(
-      program,
-      importedTypes,
-      plan.prefixRoots,
-      inout statements,
-      inout liveFlags
-    );
-    for (const arm of plan.arms) {
-      const armStatement = view statements[arm.arm];
-      if (armStatement.liveFlag.byteLength > 0) {
-        liveFlags.push(LoweredLiveFlag({
-          owner: armStatement.labels[0].copyBytes(
-            0,
-            armStatement.labels[0].byteLength
-          ),
-          name: armStatement.liveFlag.copyBytes(
-            0,
-            armStatement.liveFlag.byteLength
-          ),
-          parameter: false,
-        }));
-      }
-      for (const segment of arm.segments) {
-        ensureMainFrameLocalLiveFlags(
-          program,
-          importedTypes,
-          segment.roots,
-          inout statements,
-          inout liveFlags
-        );
-      }
-    }
-  }
-  for (const plan of mainDelayLoops) {
-    ensureMainFrameLocalLiveFlags(
-      program,
-      importedTypes,
-      plan.prefixRoots,
-      inout statements,
-      inout liveFlags
-    );
-    for (const segment of plan.segments) {
-      ensureMainFrameLocalLiveFlags(
-        program,
-        importedTypes,
-        segment.roots,
-        inout statements,
-        inout liveFlags
-      );
-    }
   }
   let fallthroughCleanups = Array<LoweredCleanup>();
   appendCleanupCopies(inout fallthroughCleanups, ownedParameters);
@@ -41294,9 +40082,6 @@ function lowerFunction(
     asyncSuspension: move asyncSuspension,
     throwsError,
     mainDelaySegments,
-    mainDelayIfs,
-    mainDelayMatches,
-    mainDelayLoops,
     receiverType: move loweredReceiverType,
     receiverMode: lowerReceiverMode(receiverSourceMode),
     parameters,
@@ -41360,8 +40145,7 @@ function lowerDeinitializer(
     expressions,
     deinitializerMoveIndex,
     inout statements,
-    inout liveFlags,
-    false
+    inout liveFlags
   );
   let fallthroughCleanups = Array<LoweredCleanup>();
   appendCleanupCopies(inout fallthroughCleanups, introduced);
@@ -41376,9 +40160,6 @@ function lowerDeinitializer(
     asynchronous: false,
     asyncSuspension: "",
     mainDelaySegments: Array<LoweredMainDelaySegment>(),
-    mainDelayIfs: Array<LoweredMainDelayIf>(),
-    mainDelayMatches: Array<LoweredMainDelayMatch>(),
-    mainDelayLoops: Array<LoweredMainDelayLoop>(),
     receiverType: Option.some(try lowerModuleTypeName(program, importedTypes, ownerName)),
     receiverMode: LoweredParameterMode.inputOutput,
     parameters: Array<LoweredParameter>(),
@@ -41497,8 +40278,7 @@ function lowerConstructor(
     expressions,
     moveIndex,
     inout statements,
-    inout liveFlags,
-    false
+    inout liveFlags
   );
   // Constructor fields start uninitialized, even though ARC allocation zeros
   // their bytes. Guard the first store, then let later writes destroy the
@@ -41603,9 +40383,6 @@ function lowerConstructor(
     asynchronous: false,
     asyncSuspension: "",
     mainDelaySegments: Array<LoweredMainDelaySegment>(),
-    mainDelayIfs: Array<LoweredMainDelayIf>(),
-    mainDelayMatches: Array<LoweredMainDelayMatch>(),
-    mainDelayLoops: Array<LoweredMainDelayLoop>(),
     receiverType: Option.some(LoweredType({
       kind: LoweredTypeKind.classType,
       name: emittedOwnerName.copyBytes(0, emittedOwnerName.byteLength),
@@ -41726,9 +40503,6 @@ function lowerDefaultValueHelper(
           asynchronous: false,
           asyncSuspension: "",
           mainDelaySegments: Array<LoweredMainDelaySegment>(),
-          mainDelayIfs: Array<LoweredMainDelayIf>(),
-          mainDelayMatches: Array<LoweredMainDelayMatch>(),
-          mainDelayLoops: Array<LoweredMainDelayLoop>(),
           receiverType: Option<LoweredType>.none,
           receiverMode: LoweredParameterMode.value,
           parameters: Array<LoweredParameter>(),

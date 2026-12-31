@@ -15,4 +15,9 @@ option 1
 method 11 11
 this 11 5 611
 named 11 14
+ready
+job
+not ready
+job
+joined 1 1
 released box

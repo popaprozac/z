@@ -727,8 +727,8 @@ queue when a `TaskScope` closure directly awaits a linear delay-suspending
 method. The method owns its receiver and frame locals while parked; ordinary
 scope close drives the timer to completion, while `TaskControl.requestCancel()`
 removes the parked timer, requeues the child, and runs live-flag cleanup exactly
-once before join. Branching and looping delay-method frames remain explicit
-future composition work.
+once before join. A method whose delays sit inside a branch or a loop runs as a
+general frame on the same queue.
 Synchronous Z calls, receiver methods,
 capability-aware arguments, and typed console output lower between suspension
 states without yielding. Concise synchronous `match` expressions over

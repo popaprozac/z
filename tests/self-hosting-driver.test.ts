@@ -2144,6 +2144,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       + "    if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
       + "  });\n}",
       '8:38: error[Z0700]: an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+    // A delay in a loop, and one after a branch.
+    ["@thread(main)\nasync function tick(): void {\n"
+      + "  for (const step of [1, 2]) { const note = step; await delay(1); console.log(`${note}`); }\n"
+      + "  const note = 3;\n  console.log(`${note}`);\n}",
+      '7:7: error[Z0700]: suspending async function "tick" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
+    ["@thread(main)\nasync function pause(flag: boolean): void {\n"
+      + "  if (flag) { const note = 1; console.log(`${note}`); } else { const note = 2; console.log(`${note}`); }\n"
+      + "  await delay(1);\n}",
+      '7:7: error[Z0700]: suspending async function "pause" is not executable in the native compiler yet; a frame stores one binding per name, and "note" is declared twice'],
   ]) {
     writeFileSync(unframed, [
       "import console from \"std/console\";",
