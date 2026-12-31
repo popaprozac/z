@@ -3998,36 +3998,6 @@ function closeGenericMethodDemandGraph(
   }
 }
 
-function localFunctionTypeIdentity(
-  in program: Program,
-  in signature: ModuleFunctionSignature
-): String throws String {
-  let canonical = TextBuffer();
-  if (signature.asynchronous) canonical.append("async ");
-  let parameter: usize = 0;
-  while (parameter < signature.parameterTypes.length) {
-    canonical.append(signature.parameterModes[parameter]);
-    canonical.append(":");
-    const type = try lowerTypeName(
-      program,
-      signature.parameterTypes[parameter]
-    );
-    canonical.append(loweredTypeIdentity(type));
-    canonical.append(";");
-    parameter = parameter + 1;
-  }
-  canonical.append("=>");
-  const returnType = try lowerTypeName(program, signature.returnType);
-  canonical.append(loweredTypeIdentity(returnType));
-  canonical.append(" throws ");
-  if (signature.errorType.byteLength > 0) {
-    const errorType = try lowerTypeName(program, signature.errorType);
-    canonical.append(loweredTypeIdentity(errorType));
-  }
-  const identity = canonical.finish();
-  return encodedFunctionTypeIdentity(identity);
-}
-
 function moduleFunctionTypeIdentity(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -4563,411 +4533,10 @@ function sourceTypeIsOption(in name: String): boolean {
   }
 }
 
-function lowerTypeName(
-  in program: Program,
-  in name: String
-): LoweredType throws String {
-  const vector = vectorIdentity(name);
-  if (vector.byteLength > 0) return LoweredType({ kind: LoweredTypeKind.vectorType, name: vector });
-  match (decodedObjCProtocolIdentity(name)) {
-    some(spelling) => return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: spelling });
-    none => {}
-  }
-  if (name == nativeObjCObjectTypeName || isObjCObjectType(program, name)) return LoweredType({
-    kind: LoweredTypeKind.foreignObjCType, name: "id",
-  });
-  match (localTypeAliasTarget(program, name)) {
-    some(target) => return try lowerTypeName(program, target);
-    none => {}
-  }
-  match (nativeFunctionSignature(name)) {
-    some(signature) => {
-      const identity = try localFunctionTypeIdentity(program, signature);
-      return LoweredType({
-        kind: LoweredTypeKind.functionType,
-        name: identity,
-      });
-    }
-    none => {}
-  }
-  if (stringStartsWith(name, "Function_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.functionType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (stringStartsWith(name, "__z_Channel_")) {
-    const kind = channelIdentityKind(name);
-    return LoweredType({ kind: kind == "Closed" || kind == "Endpoints" || kind == "OneshotEndpoints"
-      ? LoweredTypeKind.structType : LoweredTypeKind.channelEndpointType, name: copy name });
-  }
-  if (stringStartsWith(name, "Mutex_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.mutexType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (stringStartsWith(name, "__z_GeneratorStep_")) {
-    return LoweredType({ kind: LoweredTypeKind.enumType, name: copy name });
-  }
-  if (stringStartsWith(name, "__z_Generator_") || stringStartsWith(name, "__z_AsyncGenerator_")) {
-    return LoweredType({ kind: LoweredTypeKind.generatorType, name: copy name });
-  }
-  if (stringStartsWith(name, "Task_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.taskType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (importedAsyncHandleBinding(program, name, "TaskScope")) {
-    return LoweredType({
-      kind: LoweredTypeKind.taskScopeType,
-      name: "TaskScope",
-    });
-  }
-  if (importedAsyncHandleBinding(program, name, "TaskControl")) {
-    return LoweredType({
-      kind: LoweredTypeKind.taskControlType,
-      name: "TaskControl",
-    });
-  }
-  if (stringStartsWith(name, "OnceLifetime_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.onceLifetimeType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (stringStartsWith(name, "Once_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.onceType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (name == "__z_std_text_Utf8Error") {
-    return LoweredType({ kind: LoweredTypeKind.structType, name: copy name });
-  }
-  if (name == "OnceState") {
-    return LoweredType({
-      kind: LoweredTypeKind.enumType,
-      name: "OnceState",
-    });
-  }
-  if (name == "objc.Registration" || name == "ZObjCRegistration") {
-    return LoweredType({
-      kind: LoweredTypeKind.foreignObjCType,
-      name: "ZObjCRegistration",
-    });
-  }
-  if (name == "objc.Binding" || name == "ZObjCBinding") {
-    return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: "ZObjCBinding" });
-  }
-  if (
-    name == "objc.Connection"
-    || name == "__z_std_objc_Connection"
-    || name == "ZObjCConnection"
-  ) {
-    return LoweredType({
-      kind: LoweredTypeKind.foreignObjCType,
-      name: "ZObjCConnection",
-    });
-  }
-  if (name == "void") return LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
-  if (name == "boolean") {
-    return LoweredType({ kind: LoweredTypeKind.booleanType, name: "" });
-  }
-  if (name == "i8") return LoweredType({ kind: LoweredTypeKind.i8Type, name: "" });
-  if (name == "i16") return LoweredType({ kind: LoweredTypeKind.i16Type, name: "" });
-  if (name == "i32") return LoweredType({ kind: LoweredTypeKind.i32Type, name: "" });
-  if (name == "i64") return LoweredType({ kind: LoweredTypeKind.i64Type, name: "" });
-  if (name == "u8") return LoweredType({ kind: LoweredTypeKind.u8Type, name: "" });
-  if (name == "u16") return LoweredType({ kind: LoweredTypeKind.u16Type, name: "" });
-  if (name == "u32") return LoweredType({ kind: LoweredTypeKind.u32Type, name: "" });
-  if (name == "u64") return LoweredType({ kind: LoweredTypeKind.u64Type, name: "" });
-  if (name == "isize") {
-    return LoweredType({ kind: LoweredTypeKind.isizeType, name: "" });
-  }
-  if (name == "usize") {
-    return LoweredType({ kind: LoweredTypeKind.usizeType, name: "" });
-  }
-  if (name == "f32") return LoweredType({ kind: LoweredTypeKind.f32Type, name: "" });
-  if (name == "f64") return LoweredType({ kind: LoweredTypeKind.f64Type, name: "" });
-  if (name == "__z_std_fs_Lock" || name == "fs.Lock") {
-    return LoweredType({
-      kind: LoweredTypeKind.fsLockType,
-      name: "FsLock",
-    });
-  }
-  if (importedArenaBinding(program, name)) {
-    return LoweredType({
-      kind: LoweredTypeKind.arenaType,
-      name: "Arena",
-    });
-  }
-  if (name == "Hasher") {
-    return LoweredType({
-      kind: LoweredTypeKind.hasherType,
-      name: "Hasher",
-    });
-  }
-  if (name == "String" || name == "TextBuffer") {
-    return LoweredType({
-      kind: LoweredTypeKind.stringType,
-      name: "String",
-    });
-  }
-  if (name == "embed.StaticBytes" || name == "StaticBytes") {
-    return LoweredType({
-      kind: LoweredTypeKind.staticBytesType,
-      name: "StaticBytes",
-    });
-  }
-  if (name == "cstring") {
-    return LoweredType({
-      kind: LoweredTypeKind.cstringType,
-      name: "cstring",
-    });
-  }
-  if (name == "null") {
-    // A `.zd` null-only parameter is source-visible so callers must spell the
-    // sentinel explicitly, but it has no independent runtime value type.
-    // Lower it as the universal C pointer carrier; the expression itself emits
-    // NULL and the imported ABI signature remains authoritative.
-    return LoweredType({
-      kind: LoweredTypeKind.foreignHandleType,
-      name: "void *",
-    });
-  }
-  if (name == "WeakExpired") {
-    return LoweredType({
-      kind: LoweredTypeKind.structType,
-      name: "WeakExpired",
-    });
-  }
-  match (fixedArrayShape(name)) {
-    some(shape) => {
-      const elementType = try lowerTypeName(program, shape.elementType);
-      return LoweredType({
-        kind: LoweredTypeKind.fixedArrayType,
-        name: intrinsicFixedArrayName(elementType, shape.length),
-      });
-    }
-    none => {}
-  }
-  match (intrinsicFixedArrayElementIdentity(name)) {
-    some(_) => return LoweredType({
-      kind: LoweredTypeKind.fixedArrayType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-    none => {}
-  }
-  if (stringStartsWith(name, "__z_Array_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.arrayType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (stringStartsWith(name, "__z_Map_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.mapType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (stringStartsWith(name, "__z_Set_")) {
-    return LoweredType({
-      kind: LoweredTypeKind.setType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  if (stringStartsWith(name, "view ")) {
-    const targetName = name.copyBytes(5, name.byteLength);
-    return try lowerTypeName(program, targetName);
-  }
-  match (intrinsicOptionPayloadName(name)) {
-    some(_) => return LoweredType({
-      kind: LoweredTypeKind.enumType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-    none => {}
-  }
-  match (intrinsicViewOptionPayloadName(name)) {
-    some(_) => return LoweredType({
-      kind: LoweredTypeKind.enumType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-    none => {}
-  }
-  match (genericTypeShape(name)) {
-    some(generic) => {
-      if (generic.base == "Option" && generic.arguments.length == 1) {
-        const payload = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.enumType,
-          name: stringStartsWith(generic.arguments[0], "view ")
-            ? intrinsicViewOptionName(payload)
-            : intrinsicOptionName(payload),
-        });
-      }
-      if ((generic.base == "Generator" || generic.base == "AsyncGenerator")
-        && generic.arguments.length >= 1 && generic.arguments.length <= 3) {
-        const stepName = generatorStepTypeName(generic.arguments);
-        const step = try lowerTypeName(program, stepName);
-        return LoweredType({
-          kind: LoweredTypeKind.generatorType,
-          name: generic.base == "Generator" ? intrinsicGeneratorName(step) : intrinsicAsyncGeneratorName(step),
-        });
-      }
-      if (generic.base == "GeneratorStep" && generic.arguments.length == 2) {
-        const yielded = try lowerTypeName(program, generic.arguments[0]);
-        const completion = try lowerTypeName(program, generic.arguments[1]);
-        return LoweredType({ kind: LoweredTypeKind.enumType, name: intrinsicGeneratorStepName(yielded, completion) });
-      }
-      if (generic.base == "Weak" && generic.arguments.length == 1) {
-        const targetType = try lowerTypeName(program, generic.arguments[0]);
-        if (!loweredTypeIsWeakTarget(targetType)) {
-          throw `native Weak<T> lowering expected a class, found ${generic.arguments[0]}`;
-        }
-        return LoweredType({
-          kind: LoweredTypeKind.weakType,
-          name: intrinsicWeakName(targetType),
-        });
-      }
-      if (generic.base == "Array" && generic.arguments.length == 1) {
-        const elementType = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.arrayType,
-          name: intrinsicArrayName(elementType),
-        });
-      }
-      if (generic.base == "Slice" && generic.arguments.length == 1) {
-        const elementType = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.sliceType,
-          name: intrinsicSliceName(elementType),
-        });
-      }
-      if (generic.base == "Map" && generic.arguments.length == 2) {
-        const keyType = try lowerTypeName(program, generic.arguments[0]);
-        const valueType = try lowerTypeName(program, generic.arguments[1]);
-        return LoweredType({
-          kind: LoweredTypeKind.mapType,
-          name: intrinsicMapName(keyType, valueType),
-        });
-      }
-      if (generic.base == "Map.Entry" && generic.arguments.length == 2) {
-        const keyType = try lowerTypeName(program, generic.arguments[0]);
-        const valueType = try lowerTypeName(program, generic.arguments[1]);
-        const mapName = intrinsicMapName(keyType, valueType);
-        return LoweredType({
-          kind: LoweredTypeKind.structType,
-          name: `${mapName}_Entry`,
-        });
-      }
-      if (generic.base == "Set" && generic.arguments.length == 1) {
-        const elementType = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.setType,
-          name: intrinsicSetName(elementType),
-        });
-      }
-      if (generic.base == "Once" && generic.arguments.length == 1) {
-        const valueType = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.onceType,
-          name: intrinsicOnceName(valueType),
-        });
-      }
-      if (
-        generic.base == "OnceLifetime"
-        && generic.arguments.length == 1
-      ) {
-        const valueType = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.onceLifetimeType,
-          name: intrinsicOnceLifetimeName(valueType),
-        });
-      }
-      const channelKind = channelTypeKind(program, generic.base);
-      if (channelKind.byteLength > 0 && generic.arguments.length == 1) {
-        const payload = try lowerTypeName(program, generic.arguments[0]);
-        return intrinsicChannelType(channelKind, payload);
-      }
-      if (generic.base == "Mutex" && generic.arguments.length == 1) {
-        const valueType = try lowerTypeName(program, generic.arguments[0]);
-        return LoweredType({
-          kind: LoweredTypeKind.mutexType,
-          name: intrinsicMutexName(valueType),
-        });
-      }
-      if (
-        generic.base == "Task"
-        && (generic.arguments.length == 1 || generic.arguments.length == 2)
-      ) {
-        const successType = try lowerTypeName(program, generic.arguments[0]);
-        let resultType = LoweredType({
-          kind: successType.kind,
-          name: successType.name.copyBytes(0, successType.name.byteLength),
-        });
-        if (generic.arguments.length == 2) {
-          const errorType = try lowerTypeName(program, generic.arguments[1]);
-          resultType = LoweredType({
-            kind: LoweredTypeKind.enumType,
-            name: intrinsicResultName(successType, errorType),
-          });
-        }
-        return LoweredType({
-          kind: LoweredTypeKind.taskType,
-          name: intrinsicTaskName(resultType),
-        });
-      }
-      if (generic.base == "Result" && generic.arguments.length == 2) {
-        const successType = try lowerTypeName(program, generic.arguments[0]);
-        const errorType = try lowerTypeName(program, generic.arguments[1]);
-        return LoweredType({
-          kind: LoweredTypeKind.enumType,
-          name: intrinsicResultName(successType, errorType),
-        });
-      }
-    }
-    none => {}
-  }
-  match (structIndex(program, name)) {
-    some(_) => return LoweredType({
-      kind: LoweredTypeKind.structType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-    none => {}
-  }
-  match (classIndex(program, name)) {
-    some(_) => return LoweredType({
-      kind: LoweredTypeKind.classType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-    none => {}
-  }
-  match (enumIndex(program, name)) {
-    some(_) => return LoweredType({
-      kind: LoweredTypeKind.enumType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-    none => {}
-  }
-  for (const traitDeclaration of program.traits) {
-    if (traitDeclaration.name == name) return LoweredType({
-      kind: LoweredTypeKind.traitType,
-      name: name.copyBytes(0, name.byteLength),
-    });
-  }
-  throw `native local lowering could not resolve type ${name}`;
-}
-
 function isObjCObjectType(in program: Program, in name: String): boolean {
   if (name.byteLength <= 7 || name.copyBytes(name.byteLength - 7, name.byteLength) != ".Object") return false;
   const namespace = name.copyBytes(0, name.byteLength - 7);
   return isImportedStandardNamespace(program, "std/objc", namespace);
-}
-
-function lowerType(in program: Program, in type: TypeReference): LoweredType throws String {
-  return try lowerTypeName(program, type.name);
 }
 
 function compilerHiddenTypeSourceName(in name: String): String {
@@ -5474,10 +5043,121 @@ function lowerModuleTypeName(
   // changes ownership semantics. Conversely, checking local declarations
   // before exact imported names loses private ABI identities in linked
   // modules whose source names collide.
-  const local = attempt lowerTypeName(program, name);
-  match (local) {
-    success(type) => return type;
-    failure(_) => {}
+  match (decodedObjCProtocolIdentity(name)) {
+    some(spelling) => return LoweredType({ kind: LoweredTypeKind.foreignObjCType, name: spelling });
+    none => {}
+  }
+  if (name == "void") return LoweredType({ kind: LoweredTypeKind.voidType, name: "" });
+  if (name == "boolean") {
+    return LoweredType({ kind: LoweredTypeKind.booleanType, name: "" });
+  }
+  if (name == "i8") return LoweredType({ kind: LoweredTypeKind.i8Type, name: "" });
+  if (name == "i16") return LoweredType({ kind: LoweredTypeKind.i16Type, name: "" });
+  if (name == "i32") return LoweredType({ kind: LoweredTypeKind.i32Type, name: "" });
+  if (name == "i64") return LoweredType({ kind: LoweredTypeKind.i64Type, name: "" });
+  if (name == "u8") return LoweredType({ kind: LoweredTypeKind.u8Type, name: "" });
+  if (name == "u16") return LoweredType({ kind: LoweredTypeKind.u16Type, name: "" });
+  if (name == "u32") return LoweredType({ kind: LoweredTypeKind.u32Type, name: "" });
+  if (name == "u64") return LoweredType({ kind: LoweredTypeKind.u64Type, name: "" });
+  if (name == "isize") {
+    return LoweredType({ kind: LoweredTypeKind.isizeType, name: "" });
+  }
+  if (name == "usize") {
+    return LoweredType({ kind: LoweredTypeKind.usizeType, name: "" });
+  }
+  if (name == "f32") return LoweredType({ kind: LoweredTypeKind.f32Type, name: "" });
+  if (name == "f64") return LoweredType({ kind: LoweredTypeKind.f64Type, name: "" });
+  if (name == "__z_std_fs_Lock" || name == "fs.Lock") {
+    return LoweredType({
+      kind: LoweredTypeKind.fsLockType,
+      name: "FsLock",
+    });
+  }
+  if (importedArenaBinding(program, name)) {
+    return LoweredType({
+      kind: LoweredTypeKind.arenaType,
+      name: "Arena",
+    });
+  }
+  if (name == "Hasher") {
+    return LoweredType({
+      kind: LoweredTypeKind.hasherType,
+      name: "Hasher",
+    });
+  }
+  if (name == "String" || name == "TextBuffer") {
+    return LoweredType({
+      kind: LoweredTypeKind.stringType,
+      name: "String",
+    });
+  }
+  if (name == "cstring") {
+    return LoweredType({
+      kind: LoweredTypeKind.cstringType,
+      name: "cstring",
+    });
+  }
+  if (name == "null") {
+    // A `.zd` null-only parameter is source-visible so callers must spell the
+    // sentinel explicitly, but it has no independent runtime value type.
+    // Lower it as the universal C pointer carrier; the expression itself emits
+    // NULL and the imported ABI signature remains authoritative.
+    return LoweredType({
+      kind: LoweredTypeKind.foreignHandleType,
+      name: "void *",
+    });
+  }
+  if (stringStartsWith(name, "__z_Array_")) {
+    return LoweredType({
+      kind: LoweredTypeKind.arrayType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+  }
+  if (stringStartsWith(name, "__z_Map_")) {
+    return LoweredType({
+      kind: LoweredTypeKind.mapType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+  }
+  if (stringStartsWith(name, "__z_Set_")) {
+    return LoweredType({
+      kind: LoweredTypeKind.setType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+  }
+  match (intrinsicOptionPayloadName(name)) {
+    some(_) => return LoweredType({
+      kind: LoweredTypeKind.enumType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+    none => {}
+  }
+  match (structIndex(program, name)) {
+    some(_) => return LoweredType({
+      kind: LoweredTypeKind.structType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+    none => {}
+  }
+  match (classIndex(program, name)) {
+    some(_) => return LoweredType({
+      kind: LoweredTypeKind.classType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+    none => {}
+  }
+  match (enumIndex(program, name)) {
+    some(_) => return LoweredType({
+      kind: LoweredTypeKind.enumType,
+      name: name.copyBytes(0, name.byteLength),
+    });
+    none => {}
+  }
+  for (const traitDeclaration of program.traits) {
+    if (traitDeclaration.name == name) return LoweredType({
+      kind: LoweredTypeKind.traitType,
+      name: name.copyBytes(0, name.byteLength),
+    });
   }
   importedIndex = importedTypes.length;
   while (importedIndex > 0) {
@@ -5601,179 +5281,6 @@ function lowerBindingType(
     none => {}
   }
   throw `native lowering could not find the inferred type for local ${arena.nodes[index].name}`;
-}
-
-function enumNeedsCleanup(
-  in program: Program,
-  index: usize,
-  depth: usize
-): boolean {
-  if (depth > program.aggregates.length + program.enums.length) return false;
-  for (const variant of program.enums[index].variants) {
-    match (in variant.payload) {
-      some(payload) => {
-        const loweredPayload = attempt lowerType(program, payload);
-        match (loweredPayload) {
-          success(type) => {
-            if (
-              type.kind == LoweredTypeKind.arrayType
-              || type.kind == LoweredTypeKind.stringType
-              || type.kind == LoweredTypeKind.fsLockType
-            ) return true;
-          }
-          failure(_) => {}
-        }
-        match (structIndex(program, payload.name)) {
-          some(aggregateIndex) => {
-            if (aggregateNeedsCleanup(program, aggregateIndex, depth + 1)) {
-              return true;
-            }
-          }
-          none => {}
-        }
-        match (enumIndex(program, payload.name)) {
-          some(enumPosition) => {
-            if (enumNeedsCleanup(program, enumPosition, depth + 1)) return true;
-          }
-          none => {}
-        }
-      }
-      none => {}
-    }
-  }
-  return false;
-}
-
-function aggregateNeedsCleanup(
-  in program: Program,
-  index: usize,
-  depth: usize
-): boolean {
-  if (
-    program.aggregates[index].kind == DeclarationKind.classDeclaration
-  ) return true;
-  if (depth > program.aggregates.length + program.enums.length) return false;
-  match (in program.aggregates[index].deinitializer) {
-    some(_) => return true;
-    none => {}
-  }
-  for (const field of program.aggregates[index].fields) {
-    const loweredField = attempt lowerType(program, field.type);
-    match (loweredField) {
-      success(type) => {
-        if (
-          type.kind == LoweredTypeKind.arrayType
-          || type.kind == LoweredTypeKind.stringType
-          || type.kind == LoweredTypeKind.fsLockType
-        ) return true;
-      }
-      failure(_) => {}
-    }
-    match (structIndex(program, field.type.name)) {
-      some(fieldIndex) => {
-        if (aggregateNeedsCleanup(program, fieldIndex, depth + 1)) return true;
-      }
-      none => {}
-    }
-    match (enumIndex(program, field.type.name)) {
-      some(fieldIndex) => {
-        if (enumNeedsCleanup(program, fieldIndex, depth + 1)) return true;
-      }
-      none => {}
-    }
-  }
-  return false;
-}
-
-function typeNeedsCleanup(in program: Program, in type: LoweredType): boolean {
-  if (stringStartsWith(type.name, "__z_Channel_")) return true;
-  if (
-    type.kind == LoweredTypeKind.arrayType
-    || type.kind == LoweredTypeKind.mapType
-    || type.kind == LoweredTypeKind.setType
-    || type.kind == LoweredTypeKind.stringType
-    || type.kind == LoweredTypeKind.fsLockType
-    || type.kind == LoweredTypeKind.classType
-    || type.kind == LoweredTypeKind.weakType
-    || type.kind == LoweredTypeKind.onceLifetimeType
-    || type.kind == LoweredTypeKind.mutexType
-    || type.kind == LoweredTypeKind.taskType
-    || type.kind == LoweredTypeKind.taskScopeType
-    || type.kind == LoweredTypeKind.taskControlType
-    || type.kind == LoweredTypeKind.arenaType
-    || type.kind == LoweredTypeKind.functionType
-    || type.kind == LoweredTypeKind.generatorType
-    || type.kind == LoweredTypeKind.traitType
-  ) return true;
-  if (type.kind == LoweredTypeKind.fixedArrayType) {
-    match (intrinsicFixedArrayElementIdentity(type.name)) {
-      some(elementName) => {
-        const element = attempt lowerTypeName(program, elementName);
-        return match (element) {
-          success(lowered) => typeNeedsCleanup(program, lowered);
-          failure(_) => false;
-        };
-      }
-      none => return false;
-    }
-  }
-  if (type.kind == LoweredTypeKind.structType) {
-    match (structIndex(program, type.name)) {
-      some(index) => return aggregateNeedsCleanup(program, index, 0);
-      none => return false;
-    }
-  }
-  if (type.kind == LoweredTypeKind.enumType) {
-    match (enumIndex(program, type.name)) {
-      some(index) => return enumNeedsCleanup(program, index, 0);
-      none => {}
-    }
-    match (intrinsicOptionPayloadName(type.name)) {
-      some(payloadName) => {
-        const payload = attempt lowerTypeName(program, payloadName);
-        return match (payload) {
-          success(lowered) => typeNeedsCleanup(program, lowered);
-          failure(_) => false;
-        };
-      }
-      none => {}
-    }
-    match (moduleGeneratorStepPayloads(program, Array<LoweredImportedType>(), type.name)) {
-      some(payloads) => {
-        for (const payload of payloads) {
-          if (typeNeedsCleanup(program, payload)) return true;
-        }
-        return false;
-      }
-      none => {}
-    }
-    for (const declaration of program.functions) {
-      match (in declaration.errorType) {
-        some(error) => {
-          const successType = attempt lowerType(program, declaration.returnType);
-          const errorType = attempt lowerType(program, error);
-          match (successType) {
-            success(successValue) => {
-              match (errorType) {
-                success(errorValue) => {
-                  if (
-                    intrinsicResultName(successValue, errorValue) == type.name
-                  ) {
-                    return typeNeedsCleanup(program, successValue)
-                      || typeNeedsCleanup(program, errorValue);
-                  }
-                }
-                failure(_) => {}
-              }
-            }
-            failure(_) => {}
-          }
-        }
-        none => {}
-      }
-    }
-  }
-  return false;
 }
 
 function moduleEnumNeedsCleanup(
@@ -6001,7 +5508,33 @@ function moduleTypeNeedsCleanupDepth(
       )
     ) return importedTypes[importedIndex].needsDeinit;
   }
-  return typeNeedsCleanup(program, type);
+  // A Result that only a function's signature names.
+  if (type.kind == LoweredTypeKind.enumType && stringStartsWith(type.name, "__z_Result_")) {
+    for (const declaration of program.functions) {
+      match (in declaration.errorType) {
+        some(error) => {
+          const successType = attempt lowerModuleType(program, importedTypes, declaration.returnType);
+          const errorType = attempt lowerModuleType(program, importedTypes, error);
+          match (successType) {
+            success(successValue) => {
+              match (errorType) {
+                success(errorValue) => {
+                  if (intrinsicResultName(successValue, errorValue) == type.name) {
+                    return moduleEnumPayloadNeedsCleanup(program, importedTypes, successValue)
+                      || moduleEnumPayloadNeedsCleanup(program, importedTypes, errorValue);
+                  }
+                }
+                failure(_) => {}
+              }
+            }
+            failure(_) => {}
+          }
+        }
+        none => {}
+      }
+    }
+  }
+  return false;
 }
 
 function moduleTypeNeedsCleanup(
