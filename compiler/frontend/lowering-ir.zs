@@ -144,7 +144,7 @@ import { validateSpecializedExpressions } from "./semantic-specialization-expres
 import { checkGenericAggregateInstance, checkGenericInstance, checkNativeObjCSubclassInstance } from "./module-resolver.zs";
 import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
-import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, hopCapturesReceiver, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
+import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -29719,9 +29719,9 @@ function directThrowingCallResult(
     const task = tree.nodes[index].children[0];
     // A throwing hopped block: its lifted function declares the result.
     if (isMainHopNode(tree.nodes[task])) {
-      const hopName = mainHopName(tree.nodes[task].offset);
+      const hopOffset = tree.nodes[task].offset;
       for (const declaration of program.functions) {
-        if (declaration.name != hopName) continue;
+        if (declaration.liftedFromOffset != hopOffset) continue;
         match (in declaration.errorType) {
           some(errorType) => return try intrinsicResultDeclaration(program, importedTypes,
             `Result<${declaration.returnType.name}, ${errorType.name}>`);
@@ -32862,6 +32862,13 @@ function liftedMainHopCallDeclaration(
   }
   let parameters = try mainHopParameters(program, evidence, owner, tree, hop);
   let called = copy tree;
+  let named: usize = 0;
+  while (named < called.nodes.length) {
+    if (called.nodes[named].kind == ExpressionKind.identifierExpression && called.nodes[named].value == "this") {
+      called.nodes[named].value = hopReceiverName();
+    }
+    named = named + 1;
+  }
   if (awaitedHop) {
     if (modes.length + 1 != tree.nodes[call].children.length || types.length != modes.length) {
       throw "native awaited hop lost its callee's parameters";
@@ -32970,6 +32977,12 @@ function isAwaitedHop(in evidence: ModuleSemanticEvidence, offset: usize): boole
   return false;
 }
 
+// The lifted parameter a hop's captured `this` arrives in: the lifted function
+// has no receiver of its own.
+function hopReceiverName(): String {
+  return "__z_hop_receiver";
+}
+
 // The lifted parameter an awaited hop's argument at `index` arrives in.
 function hopArgumentName(index: usize): String {
   return `__z_hop_argument_${index}`;
@@ -33050,11 +33063,17 @@ function mainHopParameters(
     if (entry.offset != offset) continue;
     found = true;
     for (const name of entry.names) {
-      if (name == "this") throw "native placed blocks cannot capture `this` yet";
       const typeName = match (namedValueTypeName(program, evidence, owner.name, name, offset)) {
         some(value) => value;
         none => throw `native placed block cannot resolve capture ${name}`;
       };
+      if (name == "this") {
+        for (const aggregate of program.aggregates) {
+          if (aggregate.name == typeName && aggregate.kind != DeclarationKind.classDeclaration) {
+            throw "native placed calls cannot take a struct's `this` yet";
+          }
+        }
+      }
       // A borrowed capture is the caller's storage, which outlives the block:
       // the caller awaits it, or holds the loan until the task is joined.
       const capability = mainHopCapability(tree, hop, name);
@@ -33062,7 +33081,7 @@ function mainHopParameters(
       if (capability == "in") mode = ParameterMode.input;
       if (capability == "inout") mode = ParameterMode.inputOutput;
       parameters.push(Parameter({
-        name: copy name,
+        name: name == "this" ? hopReceiverName() : copy name,
         mode,
         type: TypeReference({ name: typeName, references: Array<TypeNameReference>(), offset, line, column }),
         offset, line, column,
@@ -33179,16 +33198,16 @@ function lowerMainHop(
   kind: LoweredExpressionKind,
   inout output: Array<LoweredExpression>
 ): usize throws String {
-  const name = mainHopName(tree.nodes[hop].offset);
   let declarationIndex = program.functions.length;
   let index: usize = 0;
   while (index < program.functions.length) {
-    if (program.functions[index].name == name) declarationIndex = index;
+    if (program.functions[index].liftedFromOffset == tree.nodes[hop].offset) declarationIndex = index;
     index = index + 1;
   }
   if (declarationIndex == program.functions.length) {
     throw "native placed block lost its lifted main-executor function";
   }
+  const name = copy program.functions[declarationIndex].name;
   const parameters = copy program.functions[declarationIndex].parameters;
   const resolution = mainHopCallResolution(program.functions[declarationIndex]);
   const identity = try moduleCallFunctionTypeIdentity(program, importedTypes, resolution);
@@ -33217,6 +33236,15 @@ function lowerMainHop(
       continue;
     }
     const type = try lowerModuleTypeName(program, importedTypes, parameter.type.name);
+    if (parameter.name == hopReceiverName()) {
+      // The method awaits or joins the hop, whose frame holds its own reference.
+      const receiver = pushExpression(inout output, LoweredExpressionKind.receiverValue, "this",
+        Array<usize>(), Array<String>());
+      children.push(pushExpression(inout output, LoweredExpressionKind.retainValue, type.name,
+        Array<usize>(receiver), Array<String>()));
+      labels.push("value");
+      continue;
+    }
     let value = pushExpression(inout output, LoweredExpressionKind.localValue, parameter.name,
       Array<usize>(), Array<String>());
     if (parameter.mode != ParameterMode.value) {
@@ -48290,6 +48318,64 @@ function lowerFreeFunction(
     "", LoweredTypeKind.voidType, ReceiverMode.none);
 }
 
+// A generic instance's function or method. Its placed work hops to the main
+// executor as any other's does. Its hops carry the instance's own types, so
+// each instance lifts and lowers its own.
+function lowerInstanceFunction(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in declaration: FunctionDeclaration,
+  in semanticOwnerName: String,
+  in sourcePath: String,
+  in receiverName: String,
+  receiverKind: LoweredTypeKind,
+  receiverSourceMode: ReceiverMode,
+  in instanceName: String,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
+): LoweredFunction throws String {
+  const threadNames = mainPlacementThreadNames(program);
+  let hopped = copy declaration;
+  if (!declaration.asynchronous || !normalizeMainHops(inout hopped.body, threadNames)) {
+    return try lowerFunction(program, importedTypes, evidence, declaration, semanticOwnerName, sourcePath,
+      receiverName, receiverKind, receiverSourceMode);
+  }
+  let extended = copy program;
+  // The hops of the function itself, then those written in a hop's callee.
+  let owner = copy hopped;
+  owner.name = copy semanticOwnerName;
+  let hops = Array<FunctionDeclaration>(owner);
+  let hopIndex: usize = 0;
+  while (hopIndex < hops.length) {
+    const nested = copy hops[hopIndex];
+    try collectMainHops(program, importedTypes, evidence, nested, threadNames, inout hops);
+    hopIndex = hopIndex + 1;
+  }
+  hopIndex = 1;
+  while (hopIndex < hops.length) {
+    hops[hopIndex].name = `${emittedModuleFunctionName(moduleIndex, hops[hopIndex].name)}_${instanceName}`;
+    const resolution = mainHopCallResolution(hops[hopIndex]);
+    try collectProgramAsyncCallFunctionType(program, importedTypes, resolution, inout functionTypes);
+    extended.functions.push(copy hops[hopIndex]);
+    hopIndex = hopIndex + 1;
+  }
+  hopIndex = 1;
+  while (hopIndex < hops.length) {
+    const hop = view hops[hopIndex];
+    let loweredHop = try lowerFunction(extended, importedTypes, evidence, hop, hop.name, sourcePath,
+      "", LoweredTypeKind.voidType, ReceiverMode.none);
+    rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout loweredHop);
+    functions.push(move loweredHop);
+    hopIndex = hopIndex + 1;
+  }
+  return try lowerFunction(extended, importedTypes, evidence, hopped, semanticOwnerName, sourcePath,
+    receiverName, receiverKind, receiverSourceMode);
+}
+
 function lowerInstanceMethod(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -48302,7 +48388,13 @@ function lowerInstanceMethod(
   in sourcePath: String,
   in receiverName: String,
   receiverKind: LoweredTypeKind,
-  receiverSourceMode: ReceiverMode
+  receiverSourceMode: ReceiverMode,
+  in instanceName: String,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
 ): LoweredFunction throws String {
   if (
     useIndex < structInstances.length
@@ -48310,11 +48402,13 @@ function lowerInstanceMethod(
     && methodIndex < structInstances[useIndex].methods.length
   ) {
     const instance = view structInstances[useIndex].methods[methodIndex];
-    return try lowerFunction(program, importedTypes, instance, declaration, semanticOwnerName, sourcePath,
-      receiverName, receiverKind, receiverSourceMode);
+    return try lowerInstanceFunction(program, importedTypes, instance, declaration, semanticOwnerName, sourcePath,
+      receiverName, receiverKind, receiverSourceMode, instanceName, nativeCExportNames, moduleIndex, entryIndex,
+      inout functionTypes, inout functions);
   }
-  return try lowerFunction(program, importedTypes, moduleEvidence, declaration, semanticOwnerName, sourcePath,
-    receiverName, receiverKind, receiverSourceMode);
+  return try lowerInstanceFunction(program, importedTypes, moduleEvidence, declaration, semanticOwnerName, sourcePath,
+    receiverName, receiverKind, receiverSourceMode, instanceName, nativeCExportNames, moduleIndex, entryIndex,
+    inout functionTypes, inout functions);
 }
 
 // A module's own type that another module also names is emitted under a
@@ -48572,6 +48666,11 @@ function appendLoweredProgram(
   let hopped = Array<FunctionDeclaration>();
   let functionIndex: usize = 0;
   while (functionIndex < program.functions.length) {
+    // A generic function's instances hop on their own (lowerInstanceFunction).
+    if (program.functions[functionIndex].typeParameters.length > 0) {
+      functionIndex = functionIndex + 1;
+      continue;
+    }
     if (program.functions[functionIndex].asynchronous && program.functions[functionIndex].name != "main"
       && program.functions[functionIndex].executorAffinity.byteLength == 0) {
       let candidate = copy program.functions[functionIndex];
@@ -48613,7 +48712,7 @@ function appendLoweredProgram(
           placed = normalizeMainPlacements(inout candidate.body, threadNames, asyncCallOffsets);
         }
         const methodHops = normalizeMainHops(inout candidate.body, threadNames);
-        if ((placed || methodHops) && !hopCapturesReceiver(candidate.body, evidence.closureCaptures)) {
+        if (placed || methodHops) {
           hoppedAggregates.push(aggregateIndex);
           hoppedMethodIndices.push(methodIndex);
           hoppedMethods.push(move candidate);
@@ -49434,6 +49533,7 @@ function appendLoweredProgramBody(
         : aggregate.kind == DeclarationKind.classDeclaration
           ? LoweredTypeKind.classType
           : LoweredTypeKind.structType;
+      const instanceName = userMethodTarget(use.emittedName, method.name, "");
       const loweredMethodOutcome = attempt lowerInstanceMethod(
         program,
         methodImportedTypes,
@@ -49446,7 +49546,13 @@ function appendLoweredProgramBody(
         sourcePath,
         methodReceiverName,
         methodReceiverKind,
-        methodReceiverMode
+        methodReceiverMode,
+        instanceName,
+        nativeCExportNames,
+        moduleIndex,
+        entryIndex,
+        inout functionTypes,
+        inout functions
       );
       let loweredMethod = match (loweredMethodOutcome) {
         success(lowered) => lowered;
@@ -50047,7 +50153,8 @@ function appendDeferredGenericMethod(
       : aggregate.kind == DeclarationKind.classDeclaration
         ? LoweredTypeKind.classType
         : LoweredTypeKind.structType;
-    const loweredMethodOutcome = attempt lowerFunction(
+    const instanceName = userMethodTarget(ownerEmittedName, method.name, suffix);
+    const loweredMethodOutcome = attempt lowerInstanceFunction(
       program,
       methodImportedTypes,
       evidence,
@@ -50056,7 +50163,13 @@ function appendDeferredGenericMethod(
       sourcePath,
       methodReceiverName,
       methodReceiverKind,
-      methodReceiverMode
+      methodReceiverMode,
+      instanceName,
+      nativeCExportNames,
+      moduleIndex,
+      entryIndex,
+      inout functionTypes,
+      inout functions
     );
     let loweredMethod = match (loweredMethodOutcome) {
       success(lowered) => lowered;
@@ -50143,7 +50256,8 @@ function appendDeferredGenericFunction(
     specializedTypes,
     use.typeArguments
   );
-  const loweredFunctionOutcome = attempt lowerFunction(
+  const instanceName = `${declaration.name}${suffix}`;
+  const loweredFunctionOutcome = attempt lowerInstanceFunction(
     program,
     specializedTypes,
     evidence,
@@ -50152,7 +50266,13 @@ function appendDeferredGenericFunction(
     sourcePath,
     "",
     LoweredTypeKind.voidType,
-    ReceiverMode.none
+    ReceiverMode.none,
+    instanceName,
+    nativeCExportNames,
+    moduleIndex,
+    entryIndex,
+    inout functionTypes,
+    inout functions
   );
   let loweredFunction = match (loweredFunctionOutcome) {
     success(lowered) => lowered;

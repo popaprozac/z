@@ -3938,7 +3938,7 @@ test("propagates cancellation through an executor-placed async method tail", () 
   assert.equal(emission.status, 0, emission.stderr);
   assert.match(
     emission.stdout,
-    /frame->child = .*_start_invocation\(task->executor, self\)/,
+    /frame->child = z_stage1_async_hop_start\(task->executor, .*z_stage1_async_main_executor\(\), Z_PublishService_retain\(self\)\)\);/,
   );
   assert.match(
     emission.stdout,

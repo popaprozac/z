@@ -416,8 +416,7 @@ export function isMainHopNode(in node: ExpressionNode): boolean {
   return node.kind == ExpressionKind.executorPlacementExpression && node.value == "hop";
 }
 
-// Whether a hop among the function's own statements captures `this`. A hop
-// runs as a free function, so a method with one keeps its earlier tiers.
+// Whether a hop among the function's own statements captures `this`.
 export function hopCapturesReceiver(in body: StatementArena, in captures: Array<ModuleClosureCaptures>): boolean {
   let receivers = Array<usize>();
   for (const entry of captures) {
@@ -716,6 +715,87 @@ export function nestedClosureMainTask(in arena: StatementArena, in threadNames: 
     if (found < arena.nodes.length) return found;
   }
   return arena.nodes.length;
+}
+
+// A `@thread(main)` call or read that a `thread.spawn` closure awaits or
+// starts, outside any closure in it.
+export struct WorkerHop {
+  closureOffset: usize;
+  callOffset: usize;
+  spawned: boolean;
+  line: usize;
+  column: usize;
+}
+
+export function workerHops(in body: StatementArena, in threadNames: Array<String>): Array<WorkerHop> {
+  let hops = Array<WorkerHop>();
+  for (const statement of body.nodes) {
+    collectWorkerHops(body, statement.expression, threadNames, inout hops);
+    collectWorkerHops(body, statement.secondExpression, threadNames, inout hops);
+  }
+  return hops;
+}
+
+function collectWorkerHops(
+  in body: StatementArena, in value: Option<ExpressionSyntax>, in threadNames: Array<String>, inout hops: Array<WorkerHop>
+): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2
+            && tree.nodes[tree.nodes[index].children[1]].kind == ExpressionKind.closureExpression) {
+            const closure = view tree.nodes[tree.nodes[index].children[1]];
+            for (const child of closure.children) {
+              collectHopsUnder(tree, child, closure.offset, threadNames, inout hops);
+            }
+            let pending = copy closure.statements;
+            let cursor: usize = 0;
+            while (cursor < pending.length) {
+              const owned = view body.nodes[pending[cursor]];
+              cursor = cursor + 1;
+              collectStatementHops(owned.expression, closure.offset, threadNames, inout hops);
+              collectStatementHops(owned.secondExpression, closure.offset, threadNames, inout hops);
+              for (const child of owned.children) {
+                pending.push(child);
+              }
+            }
+          }
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+function collectStatementHops(
+  in value: Option<ExpressionSyntax>, closureOffset: usize, in threadNames: Array<String>, inout hops: Array<WorkerHop>
+): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => collectHopsUnder(tree, tree.root, closureOffset, threadNames, inout hops);
+      none => {}
+    }
+    none => {}
+  }
+}
+
+function collectHopsUnder(
+  in tree: ExpressionTree, index: usize, closureOffset: usize, in threadNames: Array<String>, inout hops: Array<WorkerHop>
+): void {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return;
+  const call = mainPlacementCall(tree, index, threadNames);
+  if (call < tree.nodes.length) {
+    hops.push(WorkerHop({ closureOffset, callOffset: tree.nodes[call].offset, spawned: node.value == "spawn",
+      line: node.line, column: node.column }));
+  }
+  for (const child of node.children) {
+    collectHopsUnder(tree, child, closureOffset, threadNames, inout hops);
+  }
 }
 
 // A module that both spawns threads and places work on an executor: on

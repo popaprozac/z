@@ -18,7 +18,7 @@ import { checkInterrupted } from "./check-interrupt.zs";
 import { ParsedModule } from "./module-symbols.zs";
 import { isNativeThreadBinding } from "./native-thread-shape.zs";
 import { functionUsesReturnedMatchTailAwait } from "./native-tail-match-shape.zs";
-import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
+import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, mainAffineUsesGeneralFrame } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4878,6 +4878,12 @@ function expressionSuspendsOutsideMainDelays(
   return false;
 }
 
+function generatorMethodBoundary(in path: String, in declaration: FunctionDeclaration): ModuleResolveError {
+  return loweringBoundary(path, "Z0700",
+    `generator method "${declaration.name}" is not executable in the native compiler yet; write a generator function that takes the value as a parameter`,
+    declaration.line, declaration.column, 1);
+}
+
 function validateNativeFunction(
   in path: String,
   moduleIndex: usize,
@@ -4887,6 +4893,9 @@ function validateNativeFunction(
   in owner: String,
   in ownerTypeParameters: Array<String>
 ): void throws ModuleResolveError {
+  if (owner.byteLength > 0 && !declaration.staticMethod && nativeAsyncGeneratorBody(declaration)) {
+    throw generatorMethodBoundary(path, declaration);
+  }
   // A method awaited through a trait value runs in its general frame, which
   // the vtable starts.
   let traitDispatched = false;
@@ -5209,11 +5218,7 @@ function validateNativeFunction(
       if (statementContainsYield(declaration.body, root)) yields = true;
     }
     if (yields) {
-      if (owner.byteLength > 0) {
-        throw loweringBoundary(path, "Z0700",
-          `generator method "${declaration.name}" is not executable in the native compiler yet; write a generator function that takes the value as a parameter`,
-          declaration.line, declaration.column, 1);
-      }
+      if (owner.byteLength > 0) throw generatorMethodBoundary(path, declaration);
       try validateGeneratorFrameShape(path, declaration);
       try refuseStoredBorrowingClosures(path, moduleIndex, graph, declaration.body, declaration.body.roots);
       try validateWaitingArms(path, moduleIndex, graph, declaration.body);
@@ -5326,11 +5331,21 @@ function validateNativeAggregate(
       false
     );
   }
-  // A generic type's methods lower per instance and keep the earlier limit:
-  // lowering neither lifts their workers nor hops their placed work.
   const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
+  // Workers of a generic type's constructors and deinit are not lifted either.
+  if (parsedModule < modules.length && typeParameters.length > 0) {
+    const threadNames = mainPlacementThreadNames(modules[parsedModule].program);
+    for (const initializer of aggregate.constructors) {
+      try requireWorkerHopsLowered(path, graph, moduleIndex, initializer.body, threadNames, true, false);
+    }
+    match (in aggregate.deinitializer) {
+      some(deinitializer) => try requireWorkerHopsLowered(path, graph, moduleIndex, deinitializer.body, threadNames,
+        true, false);
+      none => {}
+    }
+  }
   for (const method of aggregate.methods) {
-    if (parsedModule < modules.length && typeParameters.length == 0 && method.typeParameters.length == 0) {
+    if (parsedModule < modules.length) {
       // A method runs on thread.main by its own `@thread(main)`, or by its
       // type's unless `@thread(any)` opts it out.
       const mainAffine = method.executorAffinity == "thread.main"
@@ -5456,7 +5471,12 @@ function validateNormalizedNativeFunction(
       "`task` on a `@thread(main)` call inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
       declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
   }
-  if (mainAffine && graphModuleIndex < graph.modules.length) {
+  const generic = ownerTypeParameters.length > 0 || declaration.typeParameters.length > 0;
+  try requireWorkerHopsLowered(path, graph, graphModuleIndex, declaration.body, threadNames, generic, mainAffine);
+  // A generic type's methods and generic methods hop, but lowering does not
+  // lift their workers.
+  const lifts = owner.byteLength == 0 || !generic;
+  if (mainAffine && lifts && graphModuleIndex < graph.modules.length) {
     let asyncCallOffsets = Array<usize>();
     for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
       if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
@@ -5466,16 +5486,16 @@ function validateNormalizedNativeFunction(
     const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
     normalizeWorkerHops(inout normalized.body, threadNames, keptWorkers);
     normalizeMainHops(inout normalized.body, threadNames);
-    if (!nativeHopCapturesReceiver(graph, graphModuleIndex, normalized.body)) {
+    if (!structHopCapturesReceiver(graph, graphModuleIndex, program, owner, normalized.body)) {
       try validateNativeFunction(path, graphModuleIndex, modules, graph, normalized, owner, ownerTypeParameters);
       return;
     }
   } else if (declaration.asynchronous && declaration.executorAffinity.byteLength == 0) {
     let hopped = copy declaration;
     const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration);
-    const workerHops = normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
+    const workersHop = lifts && normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
     const mainHops = normalizeMainHops(inout hopped.body, threadNames);
-    if ((mainHops || workerHops) && !nativeHopCapturesReceiver(graph, graphModuleIndex, hopped.body)) {
+    if ((mainHops || workersHop) && !structHopCapturesReceiver(graph, graphModuleIndex, program, owner, hopped.body)) {
       try validateNativeFunction(path, graphModuleIndex, modules, graph, hopped, owner, ownerTypeParameters);
       return;
     }
@@ -5483,8 +5503,62 @@ function validateNormalizedNativeFunction(
   try validateNativeFunction(path, graphModuleIndex, modules, graph, declaration, owner, ownerTypeParameters);
 }
 
-// hopCapturesReceiver by the module's checked captures.
-function nativeHopCapturesReceiver(in graph: ModuleGraph, graphModuleIndex: usize, in body: StatementArena): boolean {
-  return graphModuleIndex < graph.modules.length
-    && hopCapturesReceiver(body, graph.modules[graphModuleIndex].semanticEvidence.closureCaptures);
+// A worker of generic code, or one that captures `this`, is not lifted into a
+// frame. Its hops run through the task that started it, which can make them
+// only on thread.main, and only for a call it awaits of a function.
+function requireWorkerHopsLowered(
+  in path: String,
+  in graph: ModuleGraph,
+  graphModuleIndex: usize,
+  in body: StatementArena,
+  in threadNames: Array<String>,
+  generic: boolean,
+  mainAffine: boolean
+): void throws ModuleResolveError {
+  if (graphModuleIndex >= graph.modules.length) return;
+  const evidence = view graph.modules[graphModuleIndex].semanticEvidence;
+  const hops = workerHops(body, threadNames);
+  for (const hop of hops) {
+    let capturesReceiver = false;
+    for (const entry of evidence.closureCaptures) {
+      if (entry.offset != hop.closureOffset) continue;
+      for (const name of entry.names) {
+        if (name == "this") capturesReceiver = true;
+      }
+    }
+    if (!generic && !capturesReceiver) continue;
+    const found = evidence.callResolutionIndices.get(hop.callOffset);
+    // A field read has no resolution.
+    const resolution: usize = match (in found) {
+      some(index) => index;
+      none => evidence.callResolutions.length;
+    };
+    const callsFunction = resolution < evidence.callResolutions.length
+      && evidence.callResolutions[resolution].kind != "method"
+      && !(generic && evidence.callResolutions[resolution].kind == "staticMethod");
+    if (mainAffine && !hop.spawned && callsFunction) continue;
+    const line = hop.line;
+    const column = hop.column;
+    const keywordLength: usize = hop.spawned ? 4 : 5;
+    const message = generic
+      ? "a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic"
+      : "a thread.spawn closure that captures `this` cannot reach thread.main in the native compiler yet; spawn the worker from a function that takes the value as a parameter";
+    throw loweringBoundary(path, "Z0700", message, line, column, keywordLength);
+  }
+}
+
+// Whether a hop of a struct's method captures `this`, which lowering cannot
+// hand to thread.main yet. A class shares its receiver with the hop.
+function structHopCapturesReceiver(
+  in graph: ModuleGraph,
+  graphModuleIndex: usize,
+  in program: Program,
+  in owner: String,
+  in body: StatementArena
+): boolean {
+  if (graphModuleIndex >= graph.modules.length) return false;
+  for (const aggregate of program.aggregates) {
+    if (aggregate.name == owner && aggregate.kind == DeclarationKind.classDeclaration) return false;
+  }
+  return hopCapturesReceiver(body, graph.modules[graphModuleIndex].semanticEvidence.closureCaptures);
 }

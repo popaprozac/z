@@ -12508,10 +12508,9 @@ function inferExpressionNodeType(
   return inferred;
 }
 
-// The type of the call at `callIndex` placed on thread.main, as
-// `await on thread.main f()` or `task on thread.main f()` (`mode` "await" or
-// "spawn") at `offset`. An awaited hop (`hop`) evaluates its arguments where
-// it is written, in order, before it hops: only its callee runs on main.
+// The type of the call at `callIndex` that `await f()` or `task f()` (`mode`
+// "await" or "spawn") runs on thread.main. It evaluates its arguments where it
+// is written, in order, before it hops: only its callee runs on main.
 function inferPlacedCallType(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -12521,30 +12520,21 @@ function inferPlacedCallType(
   placementIndex: usize,
   in mode: String,
   callIndex: usize,
-  hop: boolean,
   inout bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): String throws ModuleResolveError {
   const offset = tree.nodes[placementIndex].offset;
-  // A call placed on the main executor carries the values it names; a hop
-  // carries only its callee's, and takes its arguments as values.
+  // A hop carries only the values its callee names, and takes its arguments as
+  // values.
   let callLocals = Array<String>();
   let callCaptures = Array<String>();
-  const carried = hop ? tree.nodes[callIndex].children[0] : callIndex;
+  const carried = tree.nodes[callIndex].children[0];
   collectClosureExpressionCaptures(arena, tree, carried, bindings, callLocals, inout callCaptures);
   recordClosureCaptures(offset, callCaptures, inout evidence);
   let placedBindings = copyValueBindings(bindings);
-  if (hop) {
-    addValueBinding(inout placedBindings, "__z_native_hopped_call", `${tree.nodes[callIndex].offset}`);
-    addValueBinding(inout placedBindings, "__z_native_hopped_callee", `${tree.nodes[carried].offset}`);
-    addHopPathBindings(inout placedBindings, tree, carried, true);
-  } else {
-    addValueBinding(
-      inout placedBindings,
-      "__z_native_executor_context",
-      "thread.main"
-    );
-  }
+  addValueBinding(inout placedBindings, "__z_native_hopped_call", `${tree.nodes[callIndex].offset}`);
+  addValueBinding(inout placedBindings, "__z_native_hopped_callee", `${tree.nodes[carried].offset}`);
+  addHopPathBindings(inout placedBindings, tree, carried, true);
   const outcome = try inferExpressionNodeType(
     module,
     modules,
@@ -12564,7 +12554,8 @@ function inferPlacedCallType(
       "a call through a function value held in a field or element cannot run on thread.main from another thread yet; pass the function value itself",
       tree.nodes[callIndex].line, tree.nodes[callIndex].column, 1);
   }
-  if (hop) try requireHopArgumentsCross(module, modules, moduleIndex, tree, callIndex, bindings, evidence);
+  try requireHopArgumentsCross(module, modules, moduleIndex, tree, callIndex, bindings, evidence);
+  try requireHopPathCrosses(module, modules, moduleIndex, tree, carried, callCaptures, bindings);
   if (outcome.byteLength == 0) return "";
   let successType = outcome.copyBytes(0, outcome.byteLength);
   let errorType = "";
@@ -12647,6 +12638,7 @@ function inferPlacedReadType(
   );
   copyBindingFlowStates(inout bindings, placedBindings);
   if (readType.byteLength == 0) return "";
+  try requireHopPathCrosses(module, modules, moduleIndex, tree, operand, readCaptures, bindings);
   try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, operand, readType, false, inout bindings);
   // The read runs as the body of a function lowering lifts; this types it.
   recordExpressionResolution(modules, moduleIndex, tree, operand, readType, inout evidence);
@@ -12707,6 +12699,31 @@ function requireHopArgumentsCross(
         node.line, node.column, 1);
     }
     argument = argument + 1;
+  }
+}
+
+// The values a hop reaches its callee or its field through go to thread.main
+// as its arguments do: `this`, or a named object, that is bound to the
+// caller's thread cannot.
+function requireHopPathCrosses(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in tree: ExpressionTree,
+  path: usize,
+  in captures: Array<String>,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  for (const name of captures) {
+    const typeName = valueBindingType(bindings, name);
+    if (hopArgumentCrosses(modules, moduleIndex, typeName)) continue;
+    let start = path;
+    while (tree.nodes[start].kind != ExpressionKind.identifierExpression && tree.nodes[start].children.length > 0) {
+      start = tree.nodes[start].children[0];
+    }
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0704", module.path,
+      `\`${name}\` of type ${sourceTypeDisplayName(modules, moduleIndex, typeName)} cannot cross to thread.main`,
+      tree.nodes[start].line, tree.nodes[start].column, 1);
   }
 }
 
@@ -13154,10 +13171,19 @@ function inferExpressionNodeKind(
       );
     }
     if (bodyKind == "call" && children.length > 2) {
-      return try inferPlacedCallType(
-        module, modules, moduleIndex, arena, tree, index, node.value,
-        children[children.length - 1], false, inout bindings, inout evidence
-      );
+      // The hop an earlier check found, which `foldCompileTimeBranches` wrote
+      // into the body of a generic declaration: its instance checks it again.
+      const hopped = children[children.length - 1];
+      evidence.awaitedHops.push(node.offset);
+      const outcome = tree.nodes[hopped].kind == ExpressionKind.callExpression
+        ? try inferPlacedCallType(module, modules, moduleIndex, arena, tree, index, node.value,
+          hopped, inout bindings, inout evidence)
+        : try inferPlacedReadType(module, modules, moduleIndex, arena, tree, index, hopped,
+          inout bindings, inout evidence);
+      if (node.value == "await" && index != tree.root && !stringStartsWith(outcome, "__z_")) {
+        recordExpressionResolution(modules, moduleIndex, tree, index, outcome, inout evidence);
+      }
+      return outcome;
     }
 
     let blockBindings = copyValueBindings(bindings);
@@ -13307,7 +13333,7 @@ function inferExpressionNodeKind(
       evidence.awaitedHops.push(node.offset);
       const hopped = try inferPlacedCallType(
         module, modules, moduleIndex, arena, tree, index, "await",
-        children[0], true, inout bindings, inout evidence
+        children[0], inout bindings, inout evidence
       );
       // A hop inside a larger expression, such as another hop's argument,
       // hands its result to a temporary of this type before the rest runs.
@@ -13450,7 +13476,7 @@ function inferExpressionNodeKind(
       evidence.awaitedHops.push(node.offset);
       return try inferPlacedCallType(
         module, modules, moduleIndex, arena, tree, index, "spawn",
-        children[0], true, inout bindings, inout evidence
+        children[0], inout bindings, inout evidence
       );
     }
     if (asyncContext.byteLength == 0) {

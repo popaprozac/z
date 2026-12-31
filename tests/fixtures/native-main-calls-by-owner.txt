@@ -1,0 +1,18 @@
+argument a on main 1
+a-b 6
+from main 11 1
+view 18
+function 11 1 21
+type 1 1
+argument a on main 0
+a-b 6
+checked 5
+failed -5
+found token 1
+found nothing
+released token 1
+option 1
+method 11 11
+this 11 5 611
+named 11 14
+released box
