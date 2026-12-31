@@ -6636,8 +6636,11 @@ const data = Foundation.NSData.borrow(INDEX_HTML);
 containing the call, which may be any expression, including one inside a
 function body. A missing path or a directory is a compile error, and `z build`
 builds a package again when an embedded file has changed.
-The bytes are emitted directly into the native binary, and the compiler records
-the canonical source path in `NativeArtifact.embeddedFiles` for build tooling.
+The bytes go directly into the native binary, and the compiler records the
+canonical source path in `NativeArtifact.embeddedFiles` for build tooling.
+`z build`, `z run`, and `z test` have the assembler copy each file into a section
+of its own, so a large file costs little time and memory. `z emit` writes the
+bytes into the C instead, which then compiles on a machine without the files.
 
 `embed.StaticBytes` is nominal immutable process-lifetime storage. It is
 cleanup-free, copyable, thread-shareable, and cannot be constructed from a

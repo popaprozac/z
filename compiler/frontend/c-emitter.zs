@@ -8,6 +8,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   LoweredArray,
   LoweredExpression,
   LoweredExpressionKind,
+  LoweredEmbeddedBytes,
   LoweredEnum,
   LoweredForeignFunction,
   LoweredFunction,
@@ -4893,11 +4894,47 @@ function appendModuleConstants(
   if (program.constants.length > 0) output.append("\n");
 }
 
+// The bytes of a file, which the assembler copies into a section of its own.
+// `.org` keeps the length the program was checked with if the file changes in
+// between.
+function appendEmbeddedFile(inout output: TextBuffer, in declaration: LoweredEmbeddedBytes): void {
+  const name = view declaration.name;
+  const length = declaration.bytes.length;
+  // The path is a string to the assembler, inside a string to C.
+  let path = TextBuffer();
+  let copied: usize = 0;
+  let index: usize = 0;
+  while (index < declaration.sourcePath.byteLength) {
+    const byte = declaration.sourcePath.byteAt(index);
+    if (byte == 10 || byte == 34 || byte == 92) {
+      path.appendBytes(declaration.sourcePath, copied, index);
+      path.append(byte == 10 ? "\\n" : byte == 34 ? "\\\"" : "\\\\");
+      copied = index + 1;
+    }
+    index = index + 1;
+  }
+  path.appendBytes(declaration.sourcePath, copied, declaration.sourcePath.byteLength);
+  const escaped = path.finish();
+  output.append(`extern const uint8_t ${name}[${length}] __asm__("${name}");\n__asm__(Z_EMBED_SECTION `);
+  const directives = `.balign 16\n${name}:\n.incbin "${escaped}", 0, ${length}\n.org ${name} + ${length}\n.text\n`;
+  appendCStringLiteral(inout output, directives);
+  output.append(");\n");
+}
+
 function appendEmbeddedBytesDefinitions(
   inout output: TextBuffer,
   in program: LoweredProgram
 ): void {
+  if (program.readsEmbeddedFiles && program.embeddedBytes.length > 0) {
+    output.append("#if defined(__APPLE__)\n#define Z_EMBED_SECTION \".section __TEXT,__z_embed\\n\"\n");
+    output.append("#elif defined(_WIN32)\n#define Z_EMBED_SECTION \".section z_embed,\\\"dr\\\"\\n\"\n");
+    output.append("#else\n#define Z_EMBED_SECTION \".section z_embed,\\\"a\\\"\\n\"\n#endif\n");
+  }
   for (const declaration of program.embeddedBytes) {
+    if (program.readsEmbeddedFiles && declaration.bytes.length > 0) {
+      appendEmbeddedFile(inout output, declaration);
+      continue;
+    }
     const physicalLength = declaration.bytes.length == 0
       ? usize(1)
       : declaration.bytes.length;
@@ -37690,11 +37727,22 @@ export function emitC(
   };
 }
 
+// C that stands on its own: it can be compiled on another machine.
 export function emitModulesC(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph
 ): String throws String {
-  const lowered = try lowerModules(parsed, graph);
+  return try emitExecutableModulesC(parsed, graph, false);
+}
+
+// With `readsEmbeddedFiles`, the C names the embedded files on this machine.
+export function emitExecutableModulesC(
+  in parsed: Array<ParsedModule>,
+  in graph: ModuleGraph,
+  readsEmbeddedFiles: boolean
+): String throws String {
+  let lowered = try lowerModules(parsed, graph);
+  lowered.readsEmbeddedFiles = readsEmbeddedFiles;
   const outcome = attempt emitLoweredC(lowered, "", "", false);
   return match (outcome) {
     success(emitted) => emitted;
@@ -37709,7 +37757,8 @@ export function emitLibraryModulesC(
   in runtimeInitializerName: String,
   runtimeInitializerRequiresMain: boolean
 ): String throws String {
-  const lowered = try lowerModules(parsed, graph);
+  let lowered = try lowerModules(parsed, graph);
+  lowered.readsEmbeddedFiles = true;
   const outcome = attempt emitLoweredC(
     lowered,
     targetName,
@@ -37726,7 +37775,8 @@ export function emitTestModulesC(
   in parsed: Array<ParsedModule>,
   in graph: ModuleGraph
 ): String throws String {
-  const lowered = try lowerTestModules(parsed, graph);
+  let lowered = try lowerTestModules(parsed, graph);
+  lowered.readsEmbeddedFiles = true;
   if (programTestCount(lowered) == 0) {
     throw "no tests were found in this module or its imports";
   }
