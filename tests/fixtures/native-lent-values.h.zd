@@ -1,0 +1,7 @@
+declare module "native-lent-values.h" {
+  export function z_lent_look(in value: _): _;
+  export function z_lent_is_limit(in value: _): _;
+  export function z_lent_yes(in value: _): _;
+  export function z_lent_real(in value: _): _;
+  export function z_lent_sum(in pair: _): _;
+}

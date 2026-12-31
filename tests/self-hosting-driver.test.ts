@@ -5391,7 +5391,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // `return f();` where `f` gives nothing, and types spelled as aliases.
   // Then what an async function and a generator still read after a wait: found
   // values, what lent closures read, and Objective-C objects and C++ values.
-  for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp"]) {
+  // Then values that C borrows from no variable, loops in a program with a C++
+  // header, and awaited Objective-C methods.
+  for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp",
+    "native-lent-values", "native-cpp-lists", "native-awaited-messages"]) {
     const fixture = resolve(projectRoot, "tests/fixtures", name);
     const run = spawnSync(driver, ["run", `${fixture}.zs`], {
       encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -6388,7 +6391,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     ["native-raw-expression", "45 22 44 114 15 5 2.5 15 24\n"],
     // embed.bytes inside bodies, generic instances included, reads its file
     // relative to its own module (native emitted the call itself as C).
-    ["native-embed-expression", "12 12 3 97 12 84 7\n"],
+    ["native-embed-expression", "3 24\n12 12 3 97 12 84 7\n"],
     ["native-generic-closure-executor", "2 2 2 3 10 4\n"],
     // A closure lent to a proven non-escaping callback runs on its caller's executor.
     ["native-callback-executor", "3 6 12 4\n"],
@@ -9866,7 +9869,7 @@ test("lowers native callback contexts through the standalone native driver", () 
     borrowedContextC,
     /z_apply_context(?:_twice)?_i32\([^;]*_c_escape_box\(/,
   );
-  // Other callback values in that position are refused, not miscompiled.
+  // A named function and a `move` closure are held for the call and lent too.
   const namedContextDirectory = resolve(directory, "named-context");
   mkdirSync(namedContextDirectory);
   for (const file of ["callbacks.h", "callbacks.h.zd"]) {
@@ -9879,27 +9882,22 @@ test("lowers native callback contexts through the standalone native driver", () 
     ["named", "callbacks.z_apply_context_i32(41, plus)"],
     ["moved", "callbacks.z_apply_context_i32(41, move (value) => value + offset)"],
   ]) {
-    const refused = resolve(namedContextDirectory, `${name}.zs`);
-    writeFileSync(refused, `import callbacks from "callbacks.h";
+    const lent = resolve(namedContextDirectory, `${name}.zs`);
+    writeFileSync(lent, `import callbacks from "callbacks.h";
 function plus(value: i32): i32 { return value + 1; }
 function main(): i32 {
   const offset = 1;
   return ${call} == 42 ? 0 : 1;
 }
 `);
-    const refusedRun = spawnSync(
+    const lentRun = spawnSync(
       driver,
-      ["run", refused],
+      ["run", lent],
       {
         encoding: "utf8",
       },
     );
-    assert.equal(refusedRun.status, 1, name);
-    assert.match(
-      refusedRun.stderr,
-      /call-scoped callback context only for a closure written at the call without move, or a stored function value, yet/,
-      name,
-    );
+    assert.equal(lentRun.status, 0, `${name}: ${lentRun.stderr}`);
   }
 }, 300_000);
 

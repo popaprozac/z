@@ -1240,6 +1240,7 @@ function attachNamespaceConstants(
       offset,
       line,
       column,
+      foreignStored: contract.stored,
     }));
   }
   modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(

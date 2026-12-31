@@ -296,6 +296,9 @@ export struct ModuleSemanticEvidence {
   // Names read as a module function's value, by offset: a binding in scope,
   // a closure's parameter included, is never one.
   functionValueReads: Set<usize> = Set<usize>();
+  // Constants read where they are stored, by offset: a module's own and a
+  // header's, but not a macro or a C enum's name, which have no address.
+  storedConstantReads: Set<usize> = Set<usize>();
   // Each `move` or `...move` spread in a generic body of a value whose type
   // names one of its type parameters, by offset: every specialization allows
   // it, as a plain copy where the instance's type is copyable.
@@ -669,6 +672,8 @@ export struct ModuleSymbol {
   offset: usize;
   line: usize;
   column: usize;
+  // A header's constant that is stored, so C can be lent its own address.
+  foreignStored: boolean = false;
   // Non-empty for one member of a C++ overload set: every symbol sharing this
   // symbol's name is a candidate, and this is the set's qualified C++ name.
   foreignOverloadName: String = "";

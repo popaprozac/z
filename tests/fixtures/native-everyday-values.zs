@@ -1,5 +1,6 @@
 import { Map } from "std/collections";
 import console from "std/console";
+import { Mutex } from "std/sync";
 import { thread } from "std/thread";
 import { delay } from "std/time";
 
@@ -161,6 +162,35 @@ function report(work: () => void throws String): void {
   }
 }
 
+// A lock that only an Option holds, and a throwing call after `?.`.
+class Holder {
+  held: Option<Mutex<i32>>;
+}
+
+class Measured {
+  name: String;
+
+  function size(): usize throws String {
+    if (this.name.byteLength > 9) throw copy this.name;
+    return this.name.byteLength;
+  }
+}
+
+class Shown {
+  first: Option<Measured>;
+}
+
+function measure(in shown: Shown): usize throws String {
+  return try shown.first?.size() ?? 0;
+}
+
+function sayMeasured(in shown: Shown): void {
+  match (attempt measure(in shown)) {
+    success(size) => console.log(`measured ${size}`);
+    failure(error) => console.log(`refused ${error}`);
+  }
+}
+
 async function main(): i32 {
   const [a, b] = pair();
   const [c, d] = wrapped().both;
@@ -254,5 +284,16 @@ async function main(): i32 {
     success => say("joined");
     failure(error) => console.log(error);
   }
+  const holder = new Holder({ held: Option.some(Mutex<i32>(3)) });
+  match (in holder.held) {
+    some(_) => console.log("held");
+    none => console.log("empty");
+  }
+  const near = new Shown({ first: Option.some(new Measured({ name: "abc" })) });
+  const far = new Shown({ first: Option.some(new Measured({ name: "a long name" })) });
+  const bare = new Shown({ first: Option.none });
+  sayMeasured(in near);
+  sayMeasured(in far);
+  sayMeasured(in bare);
   return 0;
 }

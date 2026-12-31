@@ -78,6 +78,7 @@ import {
   ModuleStaticMethodValue,
   ModuleSymbolKind,
   ModuleTypeIdentity,
+  ModuleSymbol,
   ModuleTypeSignature,
   ResolvedModule,
   parameterDefaultHelperName,
@@ -838,6 +839,9 @@ export struct LoweredStatement {
   // A `for` whose items have a C value, a C++ value or an Objective-C object in
   // them. One that waits reads its item where the collection has it.
   itemInPlace: boolean = false;
+  // A `for` whose items hold a C++ value that only moves: the binding is a
+  // reference to the item.
+  itemByReference: boolean = false;
   // An assignment whose value is the last use of what these reads mark.
   storeEndsReads: Array<String> = Array<String>();
   // A `for` item or a match payload that is one counted reference to what the
@@ -857,6 +861,8 @@ export struct LoweredCleanup {
   endsRead: boolean = false;
   // Releases nothing twice: its flag, or an empty pointer, says what is left.
   resets: boolean = false;
+  // A list of plain values: there is nothing to release.
+  ownsNothing: boolean = false;
 }
 
 export struct LoweredLiveFlag {
@@ -1078,8 +1084,12 @@ export struct LoweredProgram {
 }
 
 function importsVectors(in program: Program): boolean {
+  return importsHeader(program, "std/simd");
+}
+
+function importsHeader(in program: Program, in header: String): boolean {
   for (const declaration of program.imports) {
-    if (declaration.header == "std/simd") return true;
+    if (declaration.header == header) return true;
   }
   return false;
 }
@@ -1571,6 +1581,23 @@ function appendInferredTypeNames(in evidence: ModuleSemanticEvidence, inout name
     const resultName = `Result<${call.returnType}, ${call.errorType}>`;
     appendDistinctTypeName(inout names, resultName);
   }
+  for (const access of evidence.optionalAccessTypes) {
+    const lifted = liftedCallResultName(evidence, access.offset, access.typeName);
+    appendDistinctTypeName(inout names, lifted);
+  }
+}
+
+// The Result that a throwing call after `?.` gives, of the Option its value is
+// lifted to, or "" for any other access.
+function liftedCallResultName(in evidence: ModuleSemanticEvidence, offset: usize, in inner: String): String {
+  const found = evidence.callResolutionIndices.get(offset);
+  const called = match (in found) {
+    some(position) => position;
+    none => evidence.callResolutions.length;
+  };
+  if (called >= evidence.callResolutions.length || evidence.callResolutions[called].errorType.byteLength == 0) return "";
+  const lifted = optionalAccessValueTypeName(inner);
+  return `Result<${lifted}, ${evidence.callResolutions[called].errorType}>`;
 }
 
 function appendDistinctTypeName(inout names: Array<String>, in name: String): void {
@@ -7115,6 +7142,7 @@ function copyCleanup(in cleanup: LoweredCleanup): LoweredCleanup {
     receiverStorage: cleanup.receiverStorage,
     endsRead: cleanup.endsRead,
     resets: cleanup.resets,
+    ownsNothing: cleanup.ownsNothing,
   });
 }
 
@@ -9521,7 +9549,7 @@ function referenceIdentityOperandLabels(
   );
 }
 
-// `eight` or `util.eight` read as a value, `in` written out or not: a name, but
+// `eight` or `util.eight` read as a value, with `in` or `move` or not: a name, but
 // of no stored place.
 function expressionNamesFunction(
   in evidence: ModuleSemanticEvidence,
@@ -9529,7 +9557,8 @@ function expressionNamesFunction(
   index: usize
 ): boolean {
   const kind = tree.nodes[index].kind;
-  if (kind == ExpressionKind.argumentReferenceExpression && tree.nodes[index].children.length == 1) {
+  if (tree.nodes[index].children.length == 1 && (kind == ExpressionKind.argumentReferenceExpression
+    || kind == ExpressionKind.unaryExpression && tree.nodes[index].value == "move")) {
     return expressionNamesFunction(evidence, tree, tree.nodes[index].children[0]);
   }
   return (kind == ExpressionKind.identifierExpression || kind == ExpressionKind.argumentBindingExpression
@@ -9700,6 +9729,40 @@ function holdForeignTemporary(
   const owned = wrapOwnedStorageType(program, importedTypes, tree, made, type, value, inout output);
   return pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
     type.name, Array<usize>(owned), Array<String>("foreign"));
+}
+
+// A number, a boolean or a C struct that a header function reads through a
+// pointer, as in `look(count + 1)`. One that is not stored has no address, so
+// the caller keeps it for the call.
+function holdPlainTemporary(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in parameterTypeName: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (output[value].kind == LoweredExpressionKind.borrowedTemporary || hasAddress(output, value)) return value;
+  const type = try lowerModuleTypeName(program, importedTypes, parameterTypeName);
+  if (!typeIsPlainNumber(type.kind) && type.kind != LoweredTypeKind.foreignStructType) return value;
+  if (moduleTypeNeedsCleanup(program, importedTypes, type)
+    || moduleTypeHoldsCxx(program, importedTypes, type, 0, false)) return value;
+  const held = pushExpression(inout output, LoweredExpressionKind.borrowedTemporary,
+    type.name, Array<usize>(value), Array<String>("c-value", "cleanup-free"));
+  output[held].lentType = type;
+  return held;
+}
+
+// Whether the value is, or is a part of, something stored.
+function hasAddress(in output: Array<LoweredExpression>, value: usize): boolean {
+  let node = value;
+  while (output[node].kind == LoweredExpressionKind.fieldValue && output[node].children.length > 0) {
+    node = output[node].children[0];
+  }
+  const kind = output[node].kind;
+  return kind == LoweredExpressionKind.localValue || kind == LoweredExpressionKind.parameterValue
+    || kind == LoweredExpressionKind.receiverValue || kind == LoweredExpressionKind.arrayIndex
+    || kind == LoweredExpressionKind.arrayMutableIndex
+    || kind == LoweredExpressionKind.foreignValue && expressionHasLabel(output[node], "stored");
 }
 
 // Whether the value is read from a field or an element, which another name for
@@ -10292,6 +10355,7 @@ export function heldPlaceType(in taken: LoweredExpression): LoweredType {
   if (expressionHasLabel(taken, "function")) kind = LoweredTypeKind.functionType;
   if (expressionHasLabel(taken, "mutex")) kind = LoweredTypeKind.mutexType;
   if (expressionHasLabel(taken, "handle")) kind = LoweredTypeKind.foreignHandleType;
+  if (expressionHasLabel(taken, "list")) kind = LoweredTypeKind.fixedArrayType;
   return LoweredType({ kind, name: copy taken.value });
 }
 
@@ -11112,7 +11176,8 @@ function markReader(
   let places = changeablePlaces(facts, functions, index, read);
   if (places.length == 0) return false;
   // An item that is read in the collection has an address in it.
-  if (functions[index].statements[reader].itemInPlace && functions[index].statements[reader].holdsInFrame) {
+  if (functions[index].statements[reader].itemByReference
+    || (functions[index].statements[reader].itemInPlace && functions[index].statements[reader].holdsInFrame)) {
     let place: usize = 0;
     while (place < places.length) {
       places[place].inElement = true;
@@ -13013,7 +13078,9 @@ function heldReferenceCleanup(in statement: LoweredStatement, in expressions: Ar
     some(taken) => {
       const name = heldPlaceName(taken);
       const type = heldPlaceType(expressions[taken]);
-      return Option.some(holdCleanup(name, type, statement.holdsInFrame));
+      let cleanup = holdCleanup(name, type, statement.holdsInFrame);
+      cleanup.ownsNothing = expressionHasLabel(expressions[taken], "plain");
+      return Option.some(cleanup);
     }
     none => Option<LoweredCleanup>.none;
   };
@@ -18830,6 +18897,48 @@ function concreteLiteralTypeName(
   return loweredTypeIdentity(concrete);
 }
 
+// Whether awaiting the call waits for a method: one of an instance, or an
+// Objective-C one, of a class too, that calls back when it is done.
+function awaitsMethod(in resolution: ModuleCallResolution): boolean {
+  if (resolution.kind == "method") return true;
+  const callsBack = match (resolution.objectiveCAsyncCallbackParameter) { some(_) => true; none => false; };
+  return resolution.kind == "staticMethod" && callsBack;
+}
+
+// The message that starts what an `async completion` contract awaits.
+function lowerAwaitedObjectiveCMessage(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  resolutionIndex: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  const lowered = try lowerObjectiveCMessageCall(program, importedTypes, evidence, tree, index, inout output);
+  const resolution = view evidence.callResolutions[resolutionIndex];
+  const callbackParameter = match (resolution.objectiveCAsyncCallbackParameter) {
+    some(parameter) => parameter;
+    none => throw "native async Objective-C lowering lost its callback parameter";
+  };
+  if (output[lowered].kind != LoweredExpressionKind.objectiveCMessageCall
+    || callbackParameter >= resolution.objectiveCParameterNativeTypes.length) {
+    throw "native async Objective-C lowering lost its projected method shape";
+  }
+  output[lowered].objectiveCBlockNativeType = copy resolution.objectiveCParameterNativeTypes[callbackParameter];
+  output[lowered].objectiveCReceiverNativeType = copy resolution.objectiveCReceiverNativeType;
+  output[lowered].objectiveCAsyncCallbackParameter = resolution.objectiveCAsyncCallbackParameter;
+  output[lowered].objectiveCAsyncResultParameter = resolution.objectiveCAsyncResultParameter;
+  output[lowered].objectiveCAsyncErrorParameter = resolution.objectiveCAsyncErrorParameter;
+  if (resolution.kind == "staticMethod") {
+    // The class itself is the receiver that the call keeps.
+    output[lowered].objectiveCReceiverNativeType = "Class";
+    const receiver = output[lowered].children[0];
+    output[receiver].labels.push("class-object");
+  }
+  return lowered;
+}
+
 function lowerAsyncMethodTailCall(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -18842,6 +18951,10 @@ function lowerAsyncMethodTailCall(
     tree.nodes[index].kind != ExpressionKind.callExpression
     || tree.nodes[index].children.length == 0
   ) throw "native async method tail lowering requires a call";
+  const found = resolvedCallResolutionIndex(evidence, tree, index);
+  if (found < evidence.callResolutions.length && evidence.callResolutions[found].kind == "staticMethod") {
+    return try lowerAwaitedObjectiveCMessage(program, importedTypes, evidence, tree, index, found, inout output);
+  }
   const calleeInput = tree.nodes[index].children[0];
   if (
     resolvedCallKind(evidence, tree, index) != "method"
@@ -18890,43 +19003,11 @@ function lowerAsyncMethodTailCall(
   if (resolutionIndex < evidence.callResolutions.length) {
     const resolution = view evidence.callResolutions[resolutionIndex];
     match (resolution.objectiveCAsyncCallbackParameter) {
-      some(callbackParameter) => if (
+      some(_) => if (
         resolution.objectiveCSelector.byteLength > 0
         && receiverType.kind == LoweredTypeKind.foreignObjCType
       ) {
-        const lowered = try lowerObjectiveCMessageCall(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          index,
-          inout output
-        );
-        if (
-          output[lowered].kind
-            != LoweredExpressionKind.objectiveCMessageCall
-          || callbackParameter
-            >= resolution.objectiveCParameterNativeTypes.length
-        ) throw "native async Objective-C lowering lost its projected method shape";
-        output[lowered].objectiveCBlockNativeType =
-          resolution.objectiveCParameterNativeTypes[callbackParameter]
-            .copyBytes(
-              0,
-              resolution.objectiveCParameterNativeTypes[callbackParameter]
-                .byteLength
-            );
-        output[lowered].objectiveCReceiverNativeType =
-          resolution.objectiveCReceiverNativeType.copyBytes(
-            0,
-            resolution.objectiveCReceiverNativeType.byteLength
-          );
-        output[lowered].objectiveCAsyncCallbackParameter =
-          resolution.objectiveCAsyncCallbackParameter;
-        output[lowered].objectiveCAsyncResultParameter =
-          resolution.objectiveCAsyncResultParameter;
-        output[lowered].objectiveCAsyncErrorParameter =
-          resolution.objectiveCAsyncErrorParameter;
-        return lowered;
+        return try lowerAwaitedObjectiveCMessage(program, importedTypes, evidence, tree, index, resolutionIndex, inout output);
       }
       none => {}
     }
@@ -20145,13 +20226,14 @@ function isEmbedBytesCall(in program: Program, in tree: ExpressionTree, index: u
 
 // The static bytes an `embed.bytes` call inside a body produces: one
 // constant per call, which appendEmbeddedBytesValues defines and names
-// from the module's index. Until then the value carries the literal path.
+// from the module's index. Until then the value carries the literal path, after
+// an empty type: a closure does not capture it.
 function lowerEmbedBytesCall(
   in tree: ExpressionTree,
   index: usize,
   inout output: Array<LoweredExpression>
 ): usize {
-  let labels = Array<String>();
+  let labels = Array<String>("");
   labels.push(copy tree.nodes[tree.nodes[index].children[1]].value);
   return pushExpression(inout output, LoweredExpressionKind.localValue,
     `_z_embedded_bytes_${tree.nodes[index].offset}`, Array<usize>(), move labels);
@@ -20161,13 +20243,17 @@ function lowerEmbedBytesCall(
 // relative to this module, into the binary, once per call even when a
 // body is lowered twice.
 function appendEmbeddedBytesValues(
+  in program: Program,
   in sourcePath: String,
   moduleIndex: usize,
   firstFunction: usize,
   inout functions: Array<LoweredFunction>,
+  inout structs: Array<LoweredStruct>,
   inout embeddedBytes: Array<LoweredEmbeddedBytes>,
   inout constants: Array<LoweredConstant>
 ): void throws String {
+  if (!importsHeader(program, "std/embed")) return;
+  const classBodies = appendClassBodiesForPasses(structs, inout functions);
   const prefix = "_z_embedded_bytes_";
   let functionIndex = firstFunction;
   while (functionIndex < functions.length) {
@@ -20178,7 +20264,7 @@ function appendEmbeddedBytesValues(
       if (
         value.kind != LoweredExpressionKind.localValue
         || !stringStartsWith(value.value, prefix)
-        || value.labels.length != 1
+        || value.labels.length < 2
       ) continue;
       const offset = value.value.copyBytes(prefix.byteLength, value.value.byteLength);
       const name = `${prefix}${moduleIndex}_${offset}`;
@@ -20189,7 +20275,7 @@ function appendEmbeddedBytesValues(
         if (constant.name == name) defined = true;
       }
       if (defined) continue;
-      const requested = normalizedModulePath(`${directoryName(sourcePath)}/${value.labels[0]}`);
+      const requested = normalizedModulePath(`${directoryName(sourcePath)}/${value.labels[1]}`);
       const canonical = try fs.realPath(requested);
       const bytes = try fs.readBytes(canonical);
       const storageName = `z_stage1_embedded_bytes_${moduleIndex}_${offset}`;
@@ -20209,6 +20295,7 @@ function appendEmbeddedBytesValues(
     }
     functionIndex = functionIndex + 1;
   }
+  try restoreClassBodiesAfterPasses(classBodies, inout structs, inout functions);
 }
 
 function lowerExpressionNode(
@@ -20294,13 +20381,17 @@ function lowerExpressionNode(
     throw `native lowering lost the value of an async scope at ${tree.nodes[index].line}:${tree.nodes[index].column}`;
   }
   match (resolvedExpressionTargetName(evidence, tree, index)) {
-    some(targetName) => return pushExpression(
-      inout output,
-      LoweredExpressionKind.foreignValue,
-      targetName,
-      Array<usize>(),
-      Array<String>()
-    );
+    some(targetName) => {
+      let labels = Array<String>();
+      if (evidence.storedConstantReads.has(tree.nodes[index].offset)) labels.push("stored");
+      return pushExpression(
+        inout output,
+        LoweredExpressionKind.foreignValue,
+        targetName,
+        Array<usize>(),
+        move labels
+      );
+    }
     none => {}
   }
   if (
@@ -20462,7 +20553,7 @@ function lowerExpressionNode(
       const resolution = view evidence.callResolutions[
         callResolutionIndex
       ];
-      if (resolution.asynchronous && resolution.kind == "method") {
+      if (resolution.asynchronous && awaitsMethod(resolution)) {
         const methodCall = try lowerAsyncMethodTailCall(
           program,
           importedTypes,
@@ -21206,8 +21297,9 @@ function lowerExpressionNode(
         || operandType.kind == LoweredTypeKind.vectorType
         || operandType.kind == LoweredTypeKind.cstringType
         || operandType.kind == LoweredTypeKind.foreignHandleType
+        || operandType.kind == LoweredTypeKind.foreignEnumType
         || (
-          operandType.kind == LoweredTypeKind.fixedArrayType
+          (operandType.kind == LoweredTypeKind.fixedArrayType || operandType.kind == LoweredTypeKind.foreignStructType)
           && !moduleTypeNeedsCleanup(program, importedTypes, operandType)
         )
       ) return operand;
@@ -21698,7 +21790,7 @@ function lowerExpressionNode(
     const taskResolution = resolvedCallResolutionIndex(evidence, tree, taskInput);
     if (taskResolution < evidence.callResolutions.length
       && evidence.callResolutions[taskResolution].asynchronous
-      && evidence.callResolutions[taskResolution].kind == "method") {
+      && awaitsMethod(evidence.callResolutions[taskResolution])) {
       // `task receiver.method(args)` starts the method as a hot child.
       const methodCall = try lowerAsyncMethodTailCall(program, importedTypes, evidence, tree, taskInput, inout output);
       const methodIdentity = try moduleCallFunctionTypeIdentity(program, importedTypes, evidence.callResolutions[taskResolution]);
@@ -21941,13 +22033,14 @@ function lowerExpressionNode(
           callResolutionIndex
         ];
         // A static method has no receiver: it awaits like a named function.
-        if (resolution.asynchronous && (resolution.kind == "function" || resolution.kind == "staticMethod")) {
+        if (resolution.asynchronous && !awaitsMethod(resolution)
+          && (resolution.kind == "function" || resolution.kind == "staticMethod")) {
           return try lowerDirectAsyncFunctionCall(
             program, importedTypes, evidence, tree, taskInput, callResolutionIndex,
             LoweredExpressionKind.asyncFunctionAwait, inout output
           );
         }
-        if (resolution.asynchronous && resolution.kind == "method") {
+        if (resolution.asynchronous && awaitsMethod(resolution)) {
           const methodCall = try lowerAsyncMethodTailCall(
             program,
             importedTypes,
@@ -26472,6 +26565,9 @@ function lowerExpressionNode(
       if (foreignTarget.byteLength > 0 && parameterModes.length >= argument
         && (parameterModes[argument - 1] == "in" || parameterModes[argument - 1] == "inValue")) {
         value = try holdForeignTemporary(program, importedTypes, evidence, tree, argumentInput, value, inout output);
+        if (parameterModes[argument - 1] == "in" && parameterTypes.length >= argument) {
+          value = try holdPlainTemporary(program, importedTypes, parameterTypes[argument - 1], value, inout output);
+        }
       }
       if (parameterModes.length >= argument) {
         value = try holdLentPlace(program, importedTypes, evidence, tree, argumentInput,
@@ -26632,6 +26728,13 @@ function lowerExpressionNode(
             // the callback's type, as it is when bound to a `const` first.
             callbackChildren.push(try lowerExpressionExpected(program, importedTypes, evidence, tree,
               callbackInput, nativeArgument.value, inout output));
+          } else if (nativeArgument.kind == "callbackContext" && nativeArgument.mode != "escaping"
+            && expressionNamesFunction(evidence, tree, callbackInput)) {
+            // C is lent the function value's address, so the caller holds it.
+            const named = try lowerExpressionExpected(program, importedTypes, evidence, tree,
+              callbackInput, nativeArgument.value, inout output);
+            callbackChildren.push(try lendTemporaryArgument(program, importedTypes, tree, callbackInput, named,
+              inout output));
           } else if (
             nativeArgument.kind == "callbackContext"
             || nativeArgument.kind == "callbackDirect"
@@ -28318,7 +28421,8 @@ function lowerExpressionExpected(
   // function's result as success. The checker says which names are functions:
   // a closure's parameter is a local lowering cannot type.
   const namedFunction = expressionNamesFunction(evidence, tree, index);
-  if (namedFunction && tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression) {
+  if (namedFunction && (tree.nodes[index].kind == ExpressionKind.argumentReferenceExpression
+    || tree.nodes[index].kind == ExpressionKind.unaryExpression)) {
     return try lowerExpressionExpected(program, importedTypes, evidence, tree,
       tree.nodes[index].children[0], expectedTypeName, inout output);
   }
@@ -40234,6 +40338,7 @@ function lowerStatementCore(
   let marksRead = false;
   let holdsInFrame = false;
   let holdsItem = false;
+  let itemByReference = false;
   // `dispatch while` (docs/dispatch-loop-design.md).
   if (arena.nodes[index].kind == StatementKind.whileStatement && arena.nodes[index].dispatchLine > 0) {
     labels.push("dispatch");
@@ -40382,6 +40487,8 @@ function lowerStatementCore(
                   // The entry's own type is not one of the program's.
                   mapOwnsStorage = moduleTypeNeedsCleanup(program, importedTypes, keyType)
                     || moduleTypeNeedsCleanup(program, importedTypes, valueType);
+                  itemByReference = moduleTypeHoldsCxx(program, importedTypes, keyType, 0, true)
+                    || moduleTypeHoldsCxx(program, importedTypes, valueType, 0, true);
                   const mapName = intrinsicMapName(keyType, valueType);
                   type = Option.some(LoweredType({
                     kind: LoweredTypeKind.structType,
@@ -40510,6 +40617,31 @@ function lowerStatementCore(
               heldPlace = try holdStatementPlace(program, importedTypes, evidence, tree, root, readPlace, inout expressions);
             }
           }
+          if (!steps && iterableType.kind != LoweredTypeKind.generatorType) {
+            match (in type) {
+              some(itemType) => {
+                if (moduleTypeHoldsCxx(program, importedTypes, itemType, 0, true)) itemByReference = true;
+              }
+              none => {}
+            }
+          }
+          // A list written in the loop's head is made once, and the loop keeps
+          // it until its last pass.
+          const listed = match (in expression) {
+            some(value) => value;
+            none => throw "native lowering lost a for statement's iterable";
+          };
+          if (expressions[listed].kind == LoweredExpressionKind.fixedArrayValue) {
+            expressions[listed].labels.push("list");
+            if (!moduleTypeNeedsCleanup(program, importedTypes, iterableType)) expressions[listed].labels.push("plain");
+            const listName = heldPlaceName(listed);
+            const kept = pushExpression(inout expressions, LoweredExpressionKind.localValue,
+              listName, Array<usize>(), Array<String>());
+            expression = Option.some(kept);
+            heldPlace = Option.some(listed);
+            holdsInFrame = suspends;
+            marksRead = false;
+          }
           if (arena.nodes[index].objectBindings.length > 0) {
             for (const binding of arena.nodes[index].objectBindings) {
               labels.push(forFieldBindingLabel(binding.fieldName, binding.bindingName));
@@ -40542,6 +40674,7 @@ function lowerStatementCore(
     marksRead,
     holdsInFrame,
     holdsItem,
+    itemByReference,
     children,
     cleanups: Array<LoweredCleanup>(),
     liveFlag: "",
@@ -42365,6 +42498,15 @@ function lowerFunction(
     collectStatementTree(statements, planningRoots, inout frameLocals);
     ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals,
       inout statements, inout liveFlags);
+  }
+  // An async function that isn't a frame drives each wait inside one C call, so
+  // its own locals keep what a loop's head holds.
+  if (!frameOwners) {
+    let statementIndex: usize = 0;
+    while (statementIndex < statements.length) {
+      statements[statementIndex].holdsInFrame = false;
+      statementIndex = statementIndex + 1;
+    }
   }
   const introduced = try planCleanupSequence(
     program,
@@ -44433,6 +44575,12 @@ function collectIntrinsicEnums(
       inout structs
     );
   }
+  for (const access of evidence.optionalAccessTypes) {
+    const lifted = liftedCallResultName(evidence, access.offset, access.typeName);
+    if (lifted.byteLength == 0 || typeContainsGenericParameter(lifted, unsettledTypeParameters)) continue;
+    try collectIntrinsicTypeName(program, importedTypes, lifted, inout fixedArrays, inout arrays,
+      inout slices, inout maps, inout sets, inout enums, inout structs);
+  }
   for (const alias of program.typeAliases) {
     if (typeContainsGenericParameter(
       alias.target.name,
@@ -45219,6 +45367,11 @@ function copyImportedTypeAlias(
     ),
     cxxMoveOnly: declaration.cxxMoveOnly,
     cxxValue: declaration.cxxValue,
+    releaseArguments: copy declaration.releaseArguments,
+    resourceShare: copy declaration.resourceShare,
+    resourceClaim: copy declaration.resourceClaim,
+    handleParent: copy declaration.handleParent,
+    handleTest: copy declaration.handleTest,
   });
 }
 
@@ -45807,6 +45960,147 @@ function headerFieldType(
   return type;
 }
 
+// How a C or C++ header's enum, number, handle, struct or value type lowers,
+// under the name that `localName` gives it.
+function foreignImportedType(
+  in symbol: ModuleSymbol,
+  in signature: ModuleTypeSignature,
+  in localName: String
+): Option<LoweredImportedType> {
+  if (
+    symbol.kind == ModuleSymbolKind.enumSymbol
+    && signature.foreignNativeName.byteLength > 0
+    && signature.foreignUnderlyingType.byteLength > 0
+  ) {
+    return Option.some(LoweredImportedType({
+      localName: copy localName,
+      targetName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      nativeTypeName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      kind: LoweredTypeKind.foreignEnumType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: signature.foreignUnderlyingType.copyBytes(
+        0,
+        signature.foreignUnderlyingType.byteLength
+      ),
+    }));
+  } else if (
+    symbol.kind == ModuleSymbolKind.structSymbol
+    && signature.foreignKind == "scalar"
+    && signature.foreignNativeName.byteLength > 0
+    && signature.foreignUnderlyingType.byteLength > 0
+  ) {
+    // Named native scalar typedefs retain their source identity for
+    // diagnostics and hover, but lower through the same ABI shape as
+    // a payload-free foreign enum: the typedef spelling plus its
+    // verified primitive representation.
+    return Option.some(LoweredImportedType({
+      localName: copy localName,
+      targetName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      nativeTypeName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      kind: LoweredTypeKind.foreignEnumType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: false,
+      resourceRelease: "",
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: signature.foreignUnderlyingType.copyBytes(
+        0,
+        signature.foreignUnderlyingType.byteLength
+      ),
+    }));
+  } else if (
+    symbol.kind == ModuleSymbolKind.structSymbol
+    && signature.foreignKind == "handle"
+    && signature.foreignNativeName.byteLength > 0
+  ) {
+    return Option.some(LoweredImportedType({
+      localName: copy localName,
+      targetName: foreignHandleStorageName(signature),
+      nativeTypeName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      kind: LoweredTypeKind.foreignHandleType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: false,
+      needsDeinit: signature.foreignResourceRelease.byteLength > 0,
+      resourceRelease: signature.foreignResourceRelease.copyBytes(
+        0,
+        signature.foreignResourceRelease.byteLength
+      ),
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+      releaseArguments: copy signature.foreignReleaseArguments,
+      resourceShare: signature.foreignResourceShare.copyBytes(
+        0,
+        signature.foreignResourceShare.byteLength
+      ),
+      resourceClaim: signature.foreignResourceClaim.copyBytes(
+        0,
+        signature.foreignResourceClaim.byteLength
+      ),
+      handleParent: copy signature.foreignHandleParent,
+      handleTest: copy signature.foreignHandleTest,
+    }));
+  } else if (
+    symbol.kind == ModuleSymbolKind.structSymbol
+    && signature.foreignNativeName.byteLength > 0
+  ) {
+    return Option.some(LoweredImportedType({
+      localName: copy localName,
+      targetName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      nativeTypeName: signature.foreignNativeName.copyBytes(
+        0,
+        signature.foreignNativeName.byteLength
+      ),
+      kind: LoweredTypeKind.foreignStructType,
+      executorBound: false,
+      threadShareable: false,
+      workerDestructible: signature.foreignResourceRelease.byteLength == 0,
+      needsDeinit: signature.foreignResourceRelease.byteLength > 0,
+      resourceRelease: signature.foreignResourceRelease.copyBytes(
+        0,
+        signature.foreignResourceRelease.byteLength
+      ),
+      fields: Array<LoweredField>(),
+      variants: Array<LoweredVariant>(),
+      payloadBearing: false,
+      underlyingType: "",
+      cxxMoveOnly: signature.foreignKind == "moveValue",
+      cxxValue: signature.foreignKind == "value" || signature.foreignKind == "moveValue",
+    }));
+  }
+  return Option<LoweredImportedType>.none;
+}
+
 function importedTypesForModule(
   in program: Program,
   in graph: ModuleGraph,
@@ -45992,137 +46286,10 @@ function importedTypesForModule(
           ) {
             // Listed above. Its properties come below.
             continue;
-          } else if (
-            symbol.kind == ModuleSymbolKind.enumSymbol
-            &&
-            signature.foreignNativeName.byteLength > 0
-            && signature.foreignUnderlyingType.byteLength > 0
-          ) {
-            types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              nativeTypeName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              kind: LoweredTypeKind.foreignEnumType,
-              executorBound: false,
-              threadShareable: false,
-              workerDestructible: false,
-              needsDeinit: false,
-              resourceRelease: "",
-              fields: Array<LoweredField>(),
-              variants: Array<LoweredVariant>(),
-              payloadBearing: false,
-              underlyingType: signature.foreignUnderlyingType.copyBytes(
-                0,
-                signature.foreignUnderlyingType.byteLength
-              ),
-            }));
-          } else if (
-            symbol.kind == ModuleSymbolKind.structSymbol
-            && signature.foreignKind == "scalar"
-            && signature.foreignNativeName.byteLength > 0
-            && signature.foreignUnderlyingType.byteLength > 0
-          ) {
-            // Named native scalar typedefs retain their source identity for
-            // diagnostics and hover, but lower through the same ABI shape as
-            // a payload-free foreign enum: the typedef spelling plus its
-            // verified primitive representation.
-            types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              nativeTypeName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              kind: LoweredTypeKind.foreignEnumType,
-              executorBound: false,
-              threadShareable: false,
-              workerDestructible: false,
-              needsDeinit: false,
-              resourceRelease: "",
-              fields: Array<LoweredField>(),
-              variants: Array<LoweredVariant>(),
-              payloadBearing: false,
-              underlyingType: signature.foreignUnderlyingType.copyBytes(
-                0,
-                signature.foreignUnderlyingType.byteLength
-              ),
-            }));
-          } else if (
-            symbol.kind == ModuleSymbolKind.structSymbol
-            && signature.foreignKind == "handle"
-            && signature.foreignNativeName.byteLength > 0
-          ) {
-            types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: foreignHandleStorageName(signature),
-              nativeTypeName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              kind: LoweredTypeKind.foreignHandleType,
-              executorBound: false,
-              threadShareable: false,
-              workerDestructible: false,
-              needsDeinit: signature.foreignResourceRelease.byteLength > 0,
-              resourceRelease: signature.foreignResourceRelease.copyBytes(
-                0,
-                signature.foreignResourceRelease.byteLength
-              ),
-              fields: Array<LoweredField>(),
-              variants: Array<LoweredVariant>(),
-              payloadBearing: false,
-              underlyingType: "",
-              releaseArguments: copy signature.foreignReleaseArguments,
-              resourceShare: signature.foreignResourceShare.copyBytes(
-                0,
-                signature.foreignResourceShare.byteLength
-              ),
-              resourceClaim: signature.foreignResourceClaim.copyBytes(
-                0,
-                signature.foreignResourceClaim.byteLength
-              ),
-              handleParent: copy signature.foreignHandleParent,
-              handleTest: copy signature.foreignHandleTest,
-            }));
-          } else if (
-            symbol.kind == ModuleSymbolKind.structSymbol
-            && signature.foreignNativeName.byteLength > 0
-          ) {
-            types.push(LoweredImportedType({
-              localName: symbol.name.copyBytes(0, symbol.name.byteLength),
-              targetName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              nativeTypeName: signature.foreignNativeName.copyBytes(
-                0,
-                signature.foreignNativeName.byteLength
-              ),
-              kind: LoweredTypeKind.foreignStructType,
-              executorBound: false,
-              threadShareable: false,
-              workerDestructible: signature.foreignResourceRelease.byteLength == 0,
-              needsDeinit: signature.foreignResourceRelease.byteLength > 0,
-              resourceRelease: signature.foreignResourceRelease.copyBytes(
-                0,
-                signature.foreignResourceRelease.byteLength
-              ),
-              fields: Array<LoweredField>(),
-              variants: Array<LoweredVariant>(),
-              payloadBearing: false,
-              underlyingType: "",
-              cxxMoveOnly: signature.foreignKind == "moveValue",
-              cxxValue: signature.foreignKind == "value" || signature.foreignKind == "moveValue",
-            }));
+          }
+          match (foreignImportedType(symbol, signature, symbol.name)) {
+            some(type) => types.push(move type);
+            none => {}
           }
         }
         none => {}
@@ -47224,6 +47391,25 @@ function appendGenericDemandArgumentTypes(
       }
       argumentIndex = argumentIndex + 1;
       continue;
+    }
+    // Another header's type keeps what its header says of it, too.
+    if (symbol.foreignHeader.byteLength > 0) {
+      const foreign = match (in symbol.typeSignature) {
+        some(signature) => foreignImportedType(symbol, signature, sourceName);
+        none => Option<LoweredImportedType>.none;
+      };
+      match (foreign) {
+        some(type) => {
+          let known = false;
+          for (const listed of types) {
+            if (listed.localName == sourceName) known = listed.kind == type.kind && listed.targetName == type.targetName;
+          }
+          if (!known) types.push(move type);
+          argumentIndex = argumentIndex + 1;
+          continue;
+        }
+        none => {}
+      }
     }
     // An instance of a generic aggregate (Wire<String>) is emitted under its
     // own name, which the declaring module may never have spelled.
@@ -49706,7 +49892,8 @@ function appendLoweredProgramBody(
     loweredFunction.nativeCExportName = "";
     functions.push(move loweredFunction);
   }
-  try appendEmbeddedBytesValues(sourcePath, moduleIndex, firstFunction, inout functions, inout embeddedBytes, inout constants);
+  try appendEmbeddedBytesValues(program, sourcePath, moduleIndex, firstFunction, inout functions, inout structs,
+    inout embeddedBytes, inout constants);
 }
 
 // A generic instance names function types its module never spells
@@ -51686,8 +51873,8 @@ function lowerModulesIncludingTests(
       }
     }
     // Deferred instances hold their owner module's embedded files too.
-    try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
-      firstDeferred, inout functions, inout embeddedBytes, inout constants);
+    try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].program, parsed[genericOwnerModuleIndex].path,
+      genericOwnerModuleIndex, firstDeferred, inout functions, inout structs, inout embeddedBytes, inout constants);
   }
   let loweredGenericFunctionOwners = Array<boolean>();
   let genericFunctionOwnerSlot: usize = 0;
@@ -51777,8 +51964,8 @@ function lowerModulesIncludingTests(
           `${parsed[genericOwnerModuleIndex].path}: ${message}`;
       }
     }
-    try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].path, genericOwnerModuleIndex,
-      firstDeferred, inout functions, inout embeddedBytes, inout constants);
+    try appendEmbeddedBytesValues(parsed[genericOwnerModuleIndex].program, parsed[genericOwnerModuleIndex].path,
+      genericOwnerModuleIndex, firstDeferred, inout functions, inout structs, inout embeddedBytes, inout constants);
   }
   try rewriteCheckedCallTargets(parsed, graph, nativeCExportNames, inout functions, inout structs);
   rewriteNativeCExportCallTargets(inout functions);
