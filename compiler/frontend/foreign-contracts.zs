@@ -190,8 +190,10 @@ export struct NativeForeignParameterContract {
   capability: String;
   abiMode: String;
   typeName: String;
-  nullOnly: boolean;
-  fixedValue: String;
+  // C is always given null; callers write it.
+  nullOnly: boolean = false;
+  // The value C is always given, which callers don't see; "" is none.
+  fixedValue: String = "";
   // The string argument a call must pass to choose this declaration.
   literal: String = "";
   // What a call casts this argument to: the C++ integer type of
@@ -3336,8 +3338,6 @@ function wideTextParameter(in name: String, in capability: String): NativeForeig
     capability: copy capability,
     abiMode: "value",
     typeName: "cstring",
-    nullOnly: false,
-    fixedValue: "",
     wideText: true,
   });
 }
@@ -3399,8 +3399,6 @@ function foreignInferredParameter(
     capability,
     abiMode,
     typeName,
-    nullOnly: false,
-    fixedValue: "",
     cxxType,
   });
 }
@@ -3663,8 +3661,6 @@ function filledParameter(
     capability: "out",
     abiMode: "out",
     typeName: try foreignValueTypeName(declarations, types, object, parameter.canonicalNativeType),
-    nullOnly: false,
-    fixedValue: "",
     cxxType: copy bridge,
     pointeeType: object,
   });
@@ -5441,8 +5437,6 @@ function normalizedHandleParameter(
     ),
     abiMode,
     typeName,
-    nullOnly: false,
-    fixedValue: "",
   }));
 }
 
@@ -5908,8 +5902,6 @@ function nativeBufferParameter(
         capability: buffer.mutable ? "inout" : "value",
         abiMode: "bufferData",
         typeName: "Slice<u8>",
-        nullOnly: false,
-        fixedValue: "",
         bufferType: pointer,
       }));
     }
@@ -5939,8 +5931,6 @@ function nativeBufferParameter(
         capability: "value",
         abiMode: "bufferLength",
         typeName,
-        nullOnly: false,
-        fixedValue: "",
         cxxType,
         bufferIndex: try contractParameterIndex(contract.parameters, buffer.data),
       }));
@@ -7476,12 +7466,9 @@ function comParameter(
     capability: copy capability,
     abiMode,
     typeName,
-    nullOnly: false,
-    fixedValue: "",
   });
 }
 
-// A parameter of a COM call that a contract line describes.
 // An output whose handle the program owns: `out made: _ | null { deinit drop; }`.
 function ownedComOutput(
   in contracts: RawForeignContractSet,
@@ -7512,10 +7499,11 @@ function ownedComOutput(
   call.arguments.push("output");
   call.outputs.push(ModuleComOutput({ argument: position, kind: "object", nativeType }));
   return NativeForeignParameterContract({
-    name: copy declared.name, capability: "out", abiMode: "out", typeName, nullOnly: false, fixedValue: "",
+    name: copy declared.name, capability: "out", abiMode: "out", typeName,
   });
 }
 
+// A parameter of a COM call that a contract line describes.
 function describedComParameter(
   in contracts: RawForeignContractSet,
   in called: String,
@@ -7549,7 +7537,7 @@ function describedComParameter(
     }
     call.arguments.push("null");
     return NativeForeignParameterContract({
-      name: copy declared.name, capability: "value", abiMode: "value", typeName: "null", nullOnly: true, fixedValue: "",
+      name: copy declared.name, capability: "value", abiMode: "value", typeName: "null", nullOnly: true,
     });
   }
   if (declared.capability == "out") {
@@ -7569,8 +7557,6 @@ function describedComParameter(
       capability: "out",
       abiMode: "out",
       typeName: object ? `${output.typeName} | null` : copy output.typeName,
-      nullOnly: false,
-      fixedValue: "",
     });
   }
   const lends = declared.capability == "in";
@@ -8303,8 +8289,6 @@ export function normalizeForeignContractsAt(
           capability: "value",
           abiMode: "value",
           typeName: "cstring",
-          nullOnly: false,
-          fixedValue: "",
           literal: declared.literal.copyBytes(0, declared.literal.byteLength),
         }));
         parameterIndex = parameterIndex + 1;
@@ -8326,8 +8310,6 @@ export function normalizeForeignContractsAt(
           capability: "in",
           abiMode: "inValue",
           typeName: declared.nullable ? `${handleName} | null` : handleName,
-          nullOnly: false,
-          fixedValue: "",
         }));
         parameterIndex = parameterIndex + 1;
         continue;
@@ -8350,8 +8332,6 @@ export function normalizeForeignContractsAt(
               0,
               callback.functionType.byteLength
             ),
-            nullOnly: false,
-            fixedValue: "",
           }));
           parameterIndex = parameterIndex + 1;
           continue;
@@ -8371,8 +8351,6 @@ export function normalizeForeignContractsAt(
               0,
               callbacks[callbackIndex].functionType.byteLength
             ),
-            nullOnly: false,
-            fixedValue: "",
           }));
           parameterIndex = parameterIndex + 1;
           continue;
@@ -8392,8 +8370,6 @@ export function normalizeForeignContractsAt(
               0,
               callbacks[callbackIndex].functionType.byteLength
             ),
-            nullOnly: false,
-            fixedValue: "",
           }));
           parameterIndex = parameterIndex + 1;
           continue;
@@ -8433,8 +8409,6 @@ export function normalizeForeignContractsAt(
               0,
               shape.functionType.byteLength
             ),
-            nullOnly: false,
-            fixedValue: "",
           }));
           parameterIndex = parameterIndex + 1;
           continue;
@@ -8459,7 +8433,6 @@ export function normalizeForeignContractsAt(
           abiMode: "value",
           typeName: "null",
           nullOnly: true,
-          fixedValue: "",
         }));
         parameterIndex = parameterIndex + 1;
         continue;
@@ -8470,7 +8443,6 @@ export function normalizeForeignContractsAt(
           capability: "value",
           abiMode: "value",
           typeName: "",
-          nullOnly: false,
           fixedValue: try fixedArgument(contract.parameters[parameterIndex], declarations, rawParameterIndex),
         }));
         parameterIndex = parameterIndex + 1;
@@ -8522,8 +8494,6 @@ export function normalizeForeignContractsAt(
               capability: "in",
               abiMode: "value",
               typeName: "cstring",
-              nullOnly: false,
-              fixedValue: "",
             }));
             parameterIndex = parameterIndex + 1;
             continue;
@@ -8548,8 +8518,6 @@ export function normalizeForeignContractsAt(
             capability: "in",
             abiMode: "value",
             typeName,
-            nullOnly: false,
-            fixedValue: "",
             cxxType: bridgedArgumentType(declarations.parameters[rawParameterIndex]),
           }));
           parameterIndex = parameterIndex + 1;
@@ -8606,8 +8574,6 @@ export function normalizeForeignContractsAt(
                 0,
                 shape.typeName.byteLength
               ),
-              nullOnly: false,
-              fixedValue: "",
               pointeeType,
             }));
             parameterIndex = parameterIndex + 1;
@@ -8778,8 +8744,6 @@ export function normalizeForeignContractsAt(
         capability: capability.copyBytes(0, capability.byteLength),
         abiMode,
         typeName,
-        nullOnly: false,
-        fixedValue: "",
         cxxType,
       }));
       parameterIndex = parameterIndex + 1;
