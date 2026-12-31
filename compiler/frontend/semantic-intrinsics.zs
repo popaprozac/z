@@ -909,6 +909,7 @@ export function collectionMethodMutates(
     return methodName == "append"
       || methodName == "appendBytes"
       || methodName == "appendAscii"
+      || methodName == "appendCodePoint"
       || methodName == "finish";
   }
   return match (genericTypeShape(ownerType)) {

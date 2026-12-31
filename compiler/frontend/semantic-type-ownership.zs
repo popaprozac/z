@@ -1390,7 +1390,7 @@ export function typeMovesOnOwnedUse(
     );
   }
   if (
-    stringStartsWith(managedType, "Weak<")
+    stringStartsWith(transparentManagedType, "Weak<")
     || stringStartsWith(transparentManagedType, "Sender<")
     || stringStartsWith(transparentManagedType, "SyncSender<")
     || stringStartsWith(transparentManagedType, "OneshotSender<")
