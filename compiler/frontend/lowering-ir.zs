@@ -1058,6 +1058,9 @@ export struct LoweredProgram {
   objectiveCRegistrations: Array<LoweredObjCRegistration>;
   objectiveCBindings: Array<LoweredObjCBinding> = Array<LoweredObjCBinding>();
   embeddedBytes: Array<LoweredEmbeddedBytes>;
+  // The C is compiled on this machine at once, so its assembler can read the
+  // embedded files where they are.
+  readsEmbeddedFiles: boolean = false;
   constants: Array<LoweredConstant>;
   fixedArrays: Array<LoweredFixedArray>;
   arrays: Array<LoweredArray>;

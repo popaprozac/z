@@ -12,7 +12,7 @@ import { TextBuffer } from "std/text";
 import {
   emitLibraryModulesC,
   emitLibraryModulesCHeader,
-  emitModulesC,
+  emitExecutableModulesC,
   emitTestModulesC,
 } from "../frontend/c-emitter.zs";
 import { lowerModules } from "../frontend/lowering-ir.zs";
@@ -140,12 +140,14 @@ function validateGeneratedProjectInput(
   }
 }
 
+// `forBuild` is for C that is compiled here at once, not handed to the user.
 function emitProject(
   in project: NativeProject,
-  requireMain: boolean
+  requireMain: boolean,
+  forBuild: boolean
 ): String throws String {
   try validateExecutableEntry(project, requireMain);
-  return try emitModulesC(project.modules, project.graph);
+  return try emitExecutableModulesC(project.modules, project.graph, forBuild);
 }
 
 function checkProject(
@@ -252,7 +254,7 @@ function emitProjectFile(
     throw "z emit currently requires an explicit .zs source file and output path";
   }
   const project = try loadProject(entryPath, Option<String>.none, false, false);
-  const emitted = try emitProject(project, true);
+  const emitted = try emitProject(project, true, false);
   try fs.writeText(cPath, emitted);
   console.log(`emitted ${project.modules.length} Z modules to ${cPath}`);
   return 0;
@@ -268,7 +270,8 @@ function emitProjectStandardOutput(
   const emitted = try emitProject(
     project,
     project.config.targetConfigured
-    && project.config.targetKind == "executable"
+    && project.config.targetKind == "executable",
+    false
   );
   console.write(emitted);
   return 0;
@@ -410,7 +413,7 @@ function buildLoadedProject(
   in outputPath: String,
   release: boolean
 ): i32 throws String {
-  const emitted = try emitProject(project, true);
+  const emitted = try emitProject(project, true, true);
   const exitCode = try compileEmittedProject(
     project,
     emitted,
@@ -851,7 +854,7 @@ function buildExecutableTarget(
 ): i32 throws String {
   try validateExecutableEntry(project, true);
   const targetName = try requiredProjectTargetName(project);
-  const emitted = try emitModulesC(project.modules, project.graph);
+  const emitted = try emitExecutableModulesC(project.modules, project.graph, true);
   const outputDirectory = normalizedModulePath(
     `${project.config.directory}/build`
   );
@@ -1537,7 +1540,7 @@ function runProject(
   const pendingCPath = `${pendingOutputPath}${sourceExtension}`;
   const pendingMetadataPath = `${metadataPath}.pending`;
   const cacheLock = try fs.lock(`${outputPath}.lock`);
-  const emitted = try emitProject(project, true);
+  const emitted = try emitProject(project, true, true);
   const toolchainIdentity = try loadToolchainIdentity(outputDirectory);
   const cacheMetadata = try runCacheMetadata(
     project,

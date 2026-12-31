@@ -16388,6 +16388,46 @@ function main(): i32 { console.log(\`\${PAGE.length} \${icon()}\`); return 0; }
   writeFileSync(resolve(embeddingProject, "icon.svg"), "longer too");
   assert.equal(buildEmbedding(), "built 6 10\n");
   assert.equal(buildEmbedding(), "reused 6 10\n");
+  // The assembler reads the file when the program is built here. The C that
+  // `z emit` prints has the bytes in it and names no file. A file of the same
+  // length with other bytes is built again, and so is one with an odd name.
+  const oddName = 'odd "name" é.txt';
+  writeFileSync(resolve(embeddingProject, oddName), "first");
+  const embeddingEntry = resolve(embeddingProject, "odd.zs");
+  writeFileSync(embeddingEntry, `import console from "std/console";
+import embed from "std/embed";
+import { expect } from "std/test";
+function main(): i32 {
+  const text = embed.bytes(${JSON.stringify(`./${oddName}`)});
+  console.log(\`\${text.length} \${text[0]} \${text[4]}\`);
+  return 0;
+}
+test "the file is in the test program" {
+  const text = embed.bytes(${JSON.stringify(`./${oddName}`)});
+  expect(text.length).toEqual(5);
+  expect(text[0]).toEqual(116);
+}
+`);
+  const runEmbedding = (): string => {
+    const run = spawnSync(driver, ["run", embeddingEntry], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
+  };
+  assert.equal(runEmbedding(), "5 102 116\n");
+  writeFileSync(resolve(embeddingProject, oddName), "third");
+  assert.equal(runEmbedding(), "5 116 100\n");
+  assert.match(readFileSync(resolve(embeddingProject, ".z-cache/run/program.c"), "utf8"), /\.incbin/);
+  const testedEmbedding = spawnSync(driver, ["test", embeddingEntry], { encoding: "utf8" });
+  assert.equal(testedEmbedding.status, 0, testedEmbedding.stdout + testedEmbedding.stderr);
+  const emittedEmbedding = spawnSync(driver, ["emit", embeddingEntry], { encoding: "utf8" });
+  assert.equal(emittedEmbedding.status, 0, emittedEmbedding.stderr);
+  assert.doesNotMatch(emittedEmbedding.stdout, /\.incbin|odd/);
+  assert.match(emittedEmbedding.stdout, /\[5\] = \{ 116, 104, 105, 114, 100 \};/);
+  const embeddedFiles = resolve(projectRoot, "tests/fixtures/native-embedded-files");
+  const embeddedFilesRun = spawnSync(driver, ["run", `${embeddedFiles}.zs`], { encoding: "utf8" });
+  assert.equal(embeddedFilesRun.status, 0, embeddedFilesRun.stderr);
+  assert.equal(embeddedFilesRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(`${embeddedFiles}.txt`, "utf8"));
 
   const projectWithoutMain = resolve(directory, "project-without-main");
   mkdirSync(projectWithoutMain);
