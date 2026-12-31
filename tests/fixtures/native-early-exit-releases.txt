@@ -152,3 +152,32 @@ field or match: 11
 field or match: 41
   released item 1
 field or match: 11
+  released item 1
+  released note 1
+  made 11
+  released note 11
+  released item 2
+  released note 2
+  made 22
+  released note 22
+  released note 3
+left by break: 3
+left by break: failed 7
+  released item 2
+  released note 2
+  made 22
+  released note 22
+  released note 3
+  released item 4
+  released note 4
+  made 44
+  released note 44
+left by continue: 4
+  released item 2
+  released note 2
+  released note 22
+  released note 52
+  size 74
+  released note 3
+  released note 53
+left from inside: 3

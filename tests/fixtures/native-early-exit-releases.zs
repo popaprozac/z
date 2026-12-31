@@ -5,7 +5,8 @@ import { delay } from "std/time";
 // Every value is released exactly once however a function or a block is left:
 // a `try` that fails before a value's move, a `return` out of a loop or a
 // branch ahead of it, an operand that never runs, a `select` out of a loop over
-// a generator, and either arm of a conditional that holds a `try` or a `match`.
+// a generator, either arm of a conditional that holds a `try` or a `match`, and
+// a `break` or a `continue` out of an initializer.
 
 struct Failure {
   code: i32;
@@ -258,6 +259,53 @@ function fromFieldOrMatch(flag: boolean, found: Option<i32>): i32 {
   return chosen.id * 10 + shelf.item.id;
 }
 
+function pair(first: Note, second: Item): Note {
+  return Note({ id: first.id * 10 + second.id });
+}
+
+function found(id: i32): Option<Item> {
+  if (id == 3) return Option<Item>.none;
+  return Option.some(new Item({ id }));
+}
+
+// The note is made before the loop is left; `made` never is.
+function leftByBreak(fails: boolean): i32 throws Failure {
+  let id: i32 = 0;
+  while (id < 5) {
+    id = id + 1;
+    const made = pair(try makeNote(id, fails), match (found(id)) { some(item) => item; none => break; });
+    console.log(`  made ${made.id}`);
+  }
+  return id;
+}
+
+function leftByContinue(fails: boolean): i32 throws Failure {
+  let id: i32 = 1;
+  while (id < 4) {
+    id = id + 1;
+    const made = pair(try makeNote(id, fails), match (found(id)) { some(item) => item; none => continue; });
+    console.log(`  made ${made.id}`);
+  }
+  return id;
+}
+
+// The `break` also leaves the block that gives `size` its value.
+function leftFromInside(fails: boolean): i32 throws Failure {
+  let id: i32 = 1;
+  while (id < 5) {
+    id = id + 1;
+    const size = if (id > 1) {
+      const outer = Note({ id: id + 50 });
+      const made = pair(try makeNote(id, fails), match (found(id)) { some(item) => item; none => break; });
+      select made.id + outer.id;
+    } else {
+      select 0;
+    };
+    console.log(`  size ${size}`);
+  }
+  return id;
+}
+
 async function acrossWaits(flag: boolean, fails: boolean): i32 throws Failure {
   const held = new Item({ id: 1 });
   await delay(1);
@@ -307,5 +355,10 @@ async function main(): i32 {
   console.log(`field or match: ${fromFieldOrMatch(true, Option.none)}`);
   console.log(`field or match: ${fromFieldOrMatch(false, Option.some(4))}`);
   console.log(`field or match: ${fromFieldOrMatch(false, Option.none)}`);
+
+  report("left by break", attempt leftByBreak(false));
+  report("left by break", attempt leftByBreak(true));
+  report("left by continue", attempt leftByContinue(false));
+  report("left from inside", attempt leftFromInside(false));
   return 0;
 }
