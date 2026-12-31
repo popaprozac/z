@@ -5394,10 +5394,11 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // Then values that C borrows from no variable, loops in a program with a C++
   // header, and awaited Objective-C methods. Then other names for `Weak<T>`, and
   // the places that can change a TextBuffer. Then values released once however a
-  // function, a loop, or a conditional's arm is left.
+  // function, a loop, or a conditional's arm is left. Then main-only calls that
+  // generic code and methods calling through `this` make from a worker.
   for (const name of ["native-everyday-values", "native-waiting-borrows", "native-waiting-objects", "native-waiting-cpp",
     "native-lent-values", "native-cpp-lists", "native-awaited-messages", "native-weak-aliases",
-    "native-early-exit-releases"]) {
+    "native-early-exit-releases", "native-main-calls-by-owner"]) {
     const fixture = resolve(projectRoot, "tests/fixtures", name);
     const run = spawnSync(driver, ["run", `${fixture}.zs`], {
       encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
@@ -9298,7 +9299,7 @@ function main(): i32 {
   }
   // C++ value members follow Stage 0's overload choice, receiver access, and
   // messages; C++ values in union or heap storage are a later tier.
-}, 300_000);
+}, 600_000);
 
 test("follows Stage 0 on C++ values through the standalone native driver", () => {
   const { directory, driver } = standaloneDriver();
@@ -10905,28 +10906,6 @@ test("builds runtime exports and reports lowering boundaries through the standal
   );
 
   const nativeLoweringBoundaries = [
-    {
-      name: "synchronous-placed-method-tail",
-      source: [
-        'import { thread } from "std/thread";',
-        "readonly class Service {",
-        "  @thread(main)",
-        "  function publish(): i32 {",
-        "    return 42;",
-        "  }",
-        "  async function invoke(): i32 {",
-        "    return await this.publish();",
-        "  }",
-        "}",
-        "function main(): i32 { return 0; }",
-        "",
-      ].join("\n"),
-      line: 7,
-      column: 9,
-      marker: "^^^^^",
-      code: "Z0700",
-      summary: 'suspending async function "invoke" is not executable in the native compiler yet',
-    },
     {
       name: "async-scope",
       source: [
@@ -14750,7 +14729,7 @@ test("hops awaited main-only calls from methods and the workers they spawn nativ
   const emit = native("emit", program);
   assert.equal(emit.status, 0, emit.stderr);
   assert.equal(new Set(emit.stdout.match(/__z_worker_\d+/g)).size, 3);
-  assert.equal(new Set(emit.stdout.match(/__z_executor_main_\d+/g)).size, 8);
+  assert.equal(new Set(emit.stdout.match(/__z_executor_main_\d+/g)).size, 9);
 
   // A method returning its worker's Task, and a worker hopping through a
   // `@thread(main)` function value, which Stage 0 cannot run.
@@ -17267,6 +17246,34 @@ test("checks and runs overloaded functions through the standalone native driver"
     [['import { Generator } from "std/iteration";', "class Box {", "  count: i32;",
       "  function each(): Generator<i32> { yield this.count; }", "}", "function main(): i32 { return 0; }"].join("\n"),
       [':4:3: error[Z0700]: generator method "each" is not executable in the native compiler yet; write a generator function that takes the value as a parameter']],
+    [['import { AsyncGenerator } from "std/iteration";', "class Box {", "  count: i32;",
+      "  async function each(): AsyncGenerator<i32> { yield this.count; }", "}", "function main(): i32 { return 0; }"].join("\n"),
+      [':4:9: error[Z0700]: generator method "each" is not executable in the native compiler yet; write a generator function that takes the value as a parameter']],
+    // A worker that can't hand its main-only call to thread.main yet.
+    ...([
+      ["async function run<T>(value: T): i32 {", "return await thread.spawn(async (): i32 => await where());", "}",
+        ":5:46: error[Z0700]: a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic"],
+      ["class Box<T> { value: T; constructor(value: T) { this.value = move value;",
+        "const worker = thread.spawn(async (): i32 => await where());", "} }",
+        ":5:48: error[Z0700]: a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic"],
+      ["readonly class Row { id: i32; async function run(): i32 {",
+        "return await thread.spawn(async move (): i32 => (await where()) + this.id);", "} }",
+        ":5:52: error[Z0700]: a thread.spawn closure that captures `this` cannot reach thread.main in the native compiler yet; spawn the worker from a function that takes the value as a parameter"],
+    ] as const).map(([owner, worker, end, error]): [string, string[]] =>
+      [['import { thread } from "std/thread";', "@thread(main)", "async function where(): i32 { return 1; }", owner,
+        `  ${worker}`, end, "function main(): i32 { return 0; }"].join("\n"), [error]]),
+    // A main-only call or read through a value that threads can't share.
+    ...([
+      ["async function run(): i32 { return await this.add(); }", "", ":5:44: error[Z0704]: `this` of type Counter cannot cross to thread.main"],
+      ["async function run(): i32 { const started = task this.add(); return await started; }", "",
+        ":5:52: error[Z0704]: `this` of type Counter cannot cross to thread.main"],
+      ["async function run(): i32 { return await this.view.count; }", "",
+        ":5:44: error[Z0704]: `this` of type Counter cannot cross to thread.main"],
+      ["", "async function run(counter: Counter): i32 { return await counter.add(); }",
+        ":7:58: error[Z0704]: `counter` of type Counter cannot cross to thread.main"],
+    ] as const).map(([method, caller, error]): [string, string[]] =>
+      [["@thread(main)", "class View { count: i32; }", "class Counter {", "  view: View; @thread(main) async function add(): i32 { return this.view.count; }",
+        `  ${method}`, "}", caller, "function main(): i32 { return 0; }"].join("\n"), [error]]),
     [['import { Generator } from "std/iteration";', "function main(): i32 {",
       "  const each: () => Generator<i32> = move (): Generator<i32> => { yield 1; };", "  return 0;", "}"].join("\n"),
       ["error[Z0700]: a closure that yields is not executable in the native compiler yet; write a generator function"]],

@@ -6104,7 +6104,10 @@ Each argument crosses to thread.main as its parameter takes it: a value moves
 or is copied there, a main-isolated value goes back opaquely, and an `in` or
 `inout` argument lends the caller's storage, which waits for the hop. An
 argument whose type cannot cross threads is rejected (Z0704 in the native
-compiler). `task f()` hops the same way. On thread.main the call is direct,
+compiler). So is a call through such a value, `this` included: the caller's
+other tasks could use the object while main does. Mark its class
+`@thread(main)`, or make it a `readonly class` that threads can share.
+`task f()` hops the same way. On thread.main the call is direct,
 and `await` on a synchronous `@thread(main)` call there is an error (Z0701),
 since nothing can suspend. Synchronous code on another thread
 cannot wait for main: make the caller `async`, or queue the work with

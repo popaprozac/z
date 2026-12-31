@@ -33,8 +33,9 @@ function bump(value: i32): i32 {
   return value + 10;
 }
 
-// Not on thread.main.
-class Launcher {
+// Not on thread.main. Its own main-only method is called from any thread, so
+// threads must be able to share it.
+readonly class Launcher {
   base: i32;
 
   constructor(base: i32) {
