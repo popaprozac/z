@@ -6634,7 +6634,8 @@ const data = Foundation.NSData.borrow(INDEX_HTML);
 
 `embed.bytes` requires a string literal and resolves it relative to the module
 containing the call, which may be any expression, including one inside a
-function body. A missing path or a directory is a compile error.
+function body. A missing path or a directory is a compile error, and `z build`
+builds a package again when an embedded file has changed.
 The bytes are emitted directly into the native binary, and the compiler records
 the canonical source path in `NativeArtifact.embeddedFiles` for build tooling.
 

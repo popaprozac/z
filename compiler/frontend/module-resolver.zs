@@ -148,6 +148,7 @@ import {
   NativeStandardCallShape,
   namespaceHeader,
   nativeStandardCall,
+  embeddedFilePath,
   requireEmbeddedFile,
   timeCall,
 } from "./semantic-standard-library.zs";
@@ -7293,6 +7294,7 @@ function standardCallShape(
 ): Option<NativeStandardCallShape> throws ModuleResolveError {
   if (memberName == "bytes" && importedStandardNamespace(module, namespaceName, "std/embed")) {
     try requireEmbeddedFile(module.path, tree, calleeIndex, children);
+    evidence.embeddedFiles.push(embeddedFilePath(module.path, tree.nodes[children[1]].value));
   }
   let standardArgumentType = "";
   if (
