@@ -27,7 +27,7 @@ import {
   statementFirstTierTailAwaitCount, statementIsFirstTierAwaitLocal,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
-import { asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
+import { asyncClosureRefusal, FrameRefusal, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -75,6 +75,13 @@ function loweringBoundary(
     column,
     length
   );
+}
+
+// A suspending body the frame cannot hold, at what keeps it from doing so.
+function frameRefusalError(in path: String, in refusal: FrameRefusal): ModuleResolveError {
+  let message = `${refusal.what} is not executable in the native compiler yet`;
+  if (refusal.instead.byteLength > 0) message = `${message}; ${refusal.instead}`;
+  return loweringBoundary(path, "Z0700", message, refusal.line, refusal.column, refusal.length);
 }
 
 function validateMainTimerExpression(
@@ -3946,6 +3953,8 @@ function refuseUnframedAsyncClosuresIn(
             "a suspending async closure in generic code is not executable in the native compiler yet",
             node.line, node.column, 5);
           if (asyncClosureFrameHoldsBody(program, body, tree, closure - 1)) continue;
+          const refusal = asyncClosureRefusal(program, body, tree, closure - 1);
+          if (refusal.what.byteLength > 0) throw frameRefusalError(path, refusal);
           throw loweringBoundary(path, "Z0700",
             "suspending async closure is not executable in the native compiler yet",
             node.line, node.column, 5);
@@ -3955,6 +3964,16 @@ function refuseUnframedAsyncClosuresIn(
     }
     none => {}
   }
+}
+
+// Throws at what keeps a function's body out of the general frame, if
+// anything in it does.
+function refuseUnframed(
+  in path: String, in modules: Array<ParsedModule>, parsedModule: usize, in declaration: FunctionDeclaration
+): void throws ModuleResolveError {
+  if (parsedModule >= modules.length) return;
+  const refusal = generalFrameRejection(modules[parsedModule].program, declaration);
+  if (refusal.what.byteLength > 0) throw frameRefusalError(path, refusal);
 }
 
 // Whether a main-affine function may take a first shape tier: lowering's
@@ -4069,15 +4088,12 @@ function validateNativeFunction(
   // (the resolver requires `move this` on async struct methods).
   const ownerAffinity = nativeOwnerExecutorAffinity(moduleIndex, modules, owner);
   if (traitDispatched && parsedModule < modules.length) {
-    let rejection = "";
     if (ownerAffinity.byteLength > 0 || declaration.executorAffinity.byteLength > 0) {
-      rejection = "it runs on a bound executor";
-    } else rejection = generalFrameRejection(modules[parsedModule].program, declaration);
-    if (rejection.byteLength > 0) {
       throw loweringBoundary(path, "Z1000",
-        `async method ${owner}.${declaration.name} is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
+        `async method ${owner}.${declaration.name} is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: it runs on a bound executor`,
         declaration.line, declaration.column, 1);
     }
+    try refuseUnframed(path, modules, parsedModule, declaration);
   }
   // A method of a `@thread(main)` type takes it as a main-affine function does.
   const generalFrame = !yieldFrame && !firstTierSchedulerYield && !firstTierTailAwait
@@ -4087,11 +4103,12 @@ function validateNativeFunction(
       : ownerAffinity == "thread.main" && mainAffineUsesGeneralFrame(modules[parsedModule].program, declaration));
   if (generalFrame) try validateGeneralFrameStorage(path, moduleIndex, modules, graph, declaration, frameTypeParameters);
   if (awaitsChannel && !yieldFrame && !generalFrame && !generalMain) {
-    let rejection = generalFrameRejection(modules[parsedModule].program, declaration);
+    let rejection = "its shape is not one the general frame takes yet";
     if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
       rejection = "it runs on a bound executor other than thread.main";
+    } else {
+      try refuseUnframed(path, modules, parsedModule, declaration);
     }
-    if (rejection.byteLength == 0) rejection = "its shape is not one the general frame takes yet";
     throw loweringBoundary(path, "Z0700",
       `${declaration.name} awaits a channel operation, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
       declaration.line, declaration.column, 1);
@@ -4135,6 +4152,7 @@ function validateNativeFunction(
     let earlierTerminalAwait = false;
     for (const root of declaration.body.roots) {
       if (earlierTerminalAwait && statementIsFirstTierAwaitLocal(declaration.body, root)) {
+        try refuseUnframed(path, modules, parsedModule, declaration);
         const statement = view declaration.body.nodes[root];
         throw loweringBoundary(path, "Z0700",
           "native async frame composition supports early terminal awaits followed by one awaited local; this combination requires a broader continuation frame",
@@ -4152,6 +4170,7 @@ function validateNativeFunction(
     let index: usize = 0;
     while (index < declaration.body.nodes.length) {
       if (isFrameSchedulerYield(modules[parsedModule].program, declaration.body, index)) {
+        try refuseUnframed(path, modules, parsedModule, declaration);
         const statement = view declaration.body.nodes[index];
         throw loweringBoundary(path, "Z0700",
           "scheduler.yield() in this function requires unsupported native frame composition; use root owned locals and standalone direct child awaits in the current tier",
@@ -4239,6 +4258,7 @@ function validateNativeFunction(
     && !yieldFrame
     && !generalFrame
   ) {
+    try refuseUnframed(path, modules, parsedModule, declaration);
     throw loweringBoundary(
       path,
       "Z0700",
@@ -4263,6 +4283,7 @@ function validateNativeFunction(
     && !mainAffineFirstTierShape(moduleIndex, modules, graph, declaration, owner)
     && !waitsInStraightLine(modules[parsedModule].program, declaration)
   ) {
+    try refuseUnframed(path, modules, parsedModule, declaration);
     throw loweringBoundary(
       path,
       "Z0700",

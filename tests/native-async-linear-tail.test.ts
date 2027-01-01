@@ -1038,7 +1038,7 @@ async function main(): i32 { return await startup(false, new Other({})); }`;
       } else {
         // The frame reads `other.cancel()` as a task join; it stays explicit.
         assert.notEqual(emittedReceiver.status, 0);
-        assert.match(emittedReceiver.stderr, /Z0700.*broader continuation frame/);
+        assert.match(emittedReceiver.stderr, /Z0700.*awaiting `cancel\(\)` on something this function did not start/);
       }
     }
     const nested = `import { thread } from "std/thread";

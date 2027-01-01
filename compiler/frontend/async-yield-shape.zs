@@ -1923,7 +1923,8 @@ export function functionUsesYieldFrame(
     if (!frameStatementIsSupported(program, declaration.body, root, false, false)) return false;
   }
   const threadNames = mainPlacementThreadNames(program);
-  return frameTaskLocalsAreJoinOnly(declaration, threadNames);
+  const refusal = taskLocalRefusal(declaration, threadNames);
+  return refusal.what.byteLength == 0;
 }
 
 function syntaxSuspends(in value: Option<ExpressionSyntax>): boolean {
@@ -1981,7 +1982,7 @@ export function functionUsesGeneralFrame(
   if (!suspends && !programSpawnsFunction(program, declaration.name)
     && declaration.liftedFromOffset == 0) return false;
   const rejection = generalFrameRejection(program, declaration);
-  return rejection.byteLength == 0;
+  return rejection.what.byteLength == 0;
 }
 
 // Whether an async closure runs as a general frame of its own: a block
@@ -2052,18 +2053,195 @@ export function asyncClosureFrameHoldsBody(
   return frameExpressionIsSupported(tree, body) || frameExpressionHoistsAwaits(tree, body);
 }
 
-// Why the general frame cannot hold this body, or "" when it can.
+// What keeps the general frame from holding a body, and where it is written.
+// `what` is "" when the frame holds the body; `instead` may be "".
+export struct FrameRefusal {
+  what: String;
+  instead: String;
+  line: usize;
+  column: usize;
+  length: usize;
+}
+
+function noFrameRefusal(): FrameRefusal {
+  return FrameRefusal({ what: "", instead: "", line: 0, column: 0, length: 0 });
+}
+
+function frameRefusalAt(in what: String, in instead: String, in node: ExpressionNode, length: usize): FrameRefusal {
+  return FrameRefusal({ what: copy what, instead: copy instead, line: node.line, column: node.column, length });
+}
+
+// The innermost part of an expression whose awaits cannot run ahead of its
+// statement, or the tree's length when they all can.
+function unhoistedPart(in tree: ExpressionTree, index: usize): usize {
+  if (frameExpressionHoistsAwaits(tree, index)) return tree.nodes.length;
+  for (const child of tree.nodes[index].children) {
+    const inner = unhoistedPart(tree, child);
+    if (inner < tree.nodes.length) return inner;
+  }
+  return index;
+}
+
+// The first await or `task` at or under a node, or the tree's length. The
+// operands that may not run come before the one that always does.
+function firstSuspension(in tree: ExpressionTree, index: usize): usize {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.closureExpression) return tree.nodes.length;
+  if (node.kind == ExpressionKind.awaitExpression || node.kind == ExpressionKind.spawnExpression) return index;
+  let step: usize = 0;
+  while (step < node.children.length) {
+    step = step + 1;
+    const inner = firstSuspension(tree, node.children[step % node.children.length]);
+    if (inner < tree.nodes.length) return inner;
+  }
+  return tree.nodes.length;
+}
+
+function expressionRefusal(in tree: ExpressionTree, index: usize): FrameRefusal {
+  const part = unhoistedPart(tree, index);
+  if (part == tree.nodes.length) return noFrameRefusal();
+  const node = view tree.nodes[part];
+  const awaits = node.kind == ExpressionKind.awaitExpression;
+  if (awaits || node.kind == ExpressionKind.spawnExpression) {
+    const nested = node.children.length == 1 ? firstSuspension(tree, node.children[0]) : tree.nodes.length;
+    if (nested < tree.nodes.length) {
+      return frameRefusalAt("an `await` in the arguments of another", "bind its value to a const first",
+        tree.nodes[nested], 5);
+    }
+    return awaits ? frameRefusalAt("this `await`", "", node, 5) : frameRefusalAt("this `task`", "", node, 4);
+  }
+  const at = firstSuspension(tree, part);
+  if (at == tree.nodes.length) return noFrameRefusal();
+  const starts = tree.nodes[at].kind == ExpressionKind.spawnExpression;
+  const word = starts ? "a `task`" : "an `await`";
+  const length: usize = starts ? 4 : 5;
+  if (node.kind == ExpressionKind.conditionalExpression) {
+    const what = `${word} inside \`? :\``;
+    return frameRefusalAt(what, "use an `if`", tree.nodes[at], length);
+  }
+  if (node.kind == ExpressionKind.binaryExpression) {
+    const what = `${word} beside \`${node.value}\``;
+    return frameRefusalAt(what, "use an `if`", tree.nodes[at], length);
+  }
+  const what = `${word} inside this expression`;
+  return frameRefusalAt(what, "give it a statement of its own", tree.nodes[at], length);
+}
+
+function optionalExpressionRefusal(in value: Option<ExpressionSyntax>, whole: boolean): FrameRefusal {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        if (whole && frameExpressionIsSupported(tree, tree.root)) return noFrameRefusal();
+        select expressionRefusal(tree, tree.root);
+      }
+      none => noFrameRefusal();
+    }
+    none => noFrameRefusal();
+  };
+}
+
+// The statements an expression holds: match arms, value branches and scopes.
+function collectHeldStatements(in tree: ExpressionTree, index: usize, inout statements: Array<usize>): void {
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return;
+  for (const statement of tree.nodes[index].statements) { statements.push(statement); }
+  for (const child of tree.nodes[index].children) { collectHeldStatements(tree, child, inout statements); }
+}
+
+function collectOptionalHeldStatements(in value: Option<ExpressionSyntax>, inout statements: Array<usize>): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => collectHeldStatements(tree, tree.root, inout statements);
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// The innermost refused statement at or under `index`, and what in it is
+// refused. `nested` is as frameStatementIsSupported takes it.
+function statementRefusal(
+  in program: Program, in arena: StatementArena, index: usize, nested: boolean
+): FrameRefusal {
+  if (frameStatementIsSupported(program, arena, index, nested, false)) return noFrameRefusal();
+  const statement = view arena.nodes[index];
+  let held = Array<usize>();
+  let scoped = valueScopeStatements(arena, index);
+  if (statement.kind == StatementKind.asyncScopeStatement && statement.children.length == 1) {
+    for (const child of arena.nodes[statement.children[0]].children) {
+      held.push(child);
+      scoped.push(child);
+    }
+  } else {
+    for (const child of statement.children) { held.push(child); }
+  }
+  collectOptionalHeldStatements(statement.expression, inout held);
+  collectOptionalHeldStatements(statement.secondExpression, inout held);
+  for (const child of held) {
+    let direct = false;
+    for (const own of scoped) { if (own == child) direct = true; }
+    const local = arena.nodes[child].kind == StatementKind.variableStatement || statementRootIsSpawn(arena, child);
+    const inner = statementRefusal(program, arena, child, !(direct && local));
+    if (inner.what.byteLength > 0) return inner;
+  }
+  const loops = statement.kind == StatementKind.whileStatement || statement.kind == StatementKind.forStatement
+    || statement.kind == StatementKind.forAwaitStatement || statement.kind == StatementKind.forTryAwaitStatement;
+  const starts = nested && statementRootIsSpawn(arena, index);
+  match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        if (starts) {
+          return frameRefusalAt("a `task` inside a block", "move the block to a function of its own",
+            tree.nodes[tree.root], 4);
+        }
+        const at = firstSuspension(tree, tree.root);
+        if (loops && at < tree.nodes.length) {
+          const instead = statement.kind == StatementKind.whileStatement
+            ? "await in the body of a `while (true)` and `break`" : "bind its value to a const before the loop";
+          return frameRefusalAt("an `await` in the head of a loop", instead, tree.nodes[at], 5);
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+  const whole = statement.kind != StatementKind.ifStatement && statement.kind != StatementKind.throwStatement;
+  const first = optionalExpressionRefusal(statement.expression, whole);
+  if (first.what.byteLength > 0) return first;
+  const second = optionalExpressionRefusal(statement.secondExpression, false);
+  if (second.what.byteLength > 0) return second;
+  return FrameRefusal({
+    what: "this statement in an async function that waits",
+    instead: "",
+    line: statement.line,
+    column: statement.column,
+    length: 1,
+  });
+}
+
+// What keeps a frame of its own from holding an async closure's body.
+export function asyncClosureRefusal(
+  in program: Program, in arena: StatementArena, in tree: ExpressionTree, closure: usize
+): FrameRefusal {
+  if (tree.nodes[closure].labels[2] == "block") {
+    for (const statement of tree.nodes[closure].statements) {
+      const refusal = statementRefusal(program, arena, statement, false);
+      if (refusal.what.byteLength > 0) return refusal;
+    }
+    return noFrameRefusal();
+  }
+  return expressionRefusal(tree, closureExpressionBody(tree, closure));
+}
+
+// What keeps the general frame from holding this body.
 export function generalFrameRejection(
   in program: Program, in declaration: FunctionDeclaration
-): String {
+): FrameRefusal {
   for (const root of declaration.body.roots) {
-    if (!frameStatementIsSupported(program, declaration.body, root, false, false)) {
-      return "it uses a statement the general frame does not hold yet";
-    }
+    const refusal = statementRefusal(program, declaration.body, root, false);
+    if (refusal.what.byteLength > 0) return refusal;
   }
   const threadNames = mainPlacementThreadNames(program);
-  if (!frameTaskLocalsAreJoinOnly(declaration, threadNames)) return "it uses a task local other than by joining it";
-  return "";
+  return taskLocalRefusal(declaration, threadNames);
 }
 
 function bodySpawnsFunction(in body: StatementArena, in name: String): boolean {
@@ -2116,17 +2294,21 @@ function nameIsLocalBinding(in declaration: FunctionDeclaration, in name: String
   return false;
 }
 
-function frameTaskJoinUses(in tree: ExpressionTree, in name: String): usize {
-  let count: usize = 0;
-  for (const node of tree.nodes) {
-    if (node.kind != ExpressionKind.awaitExpression || node.children.length != 1) continue;
-    const operand = node.children[0];
-    if (tree.nodes[operand].kind == ExpressionKind.identifierExpression
-      && tree.nodes[operand].value == name) count = count + 1;
-    const receiver = frameTaskCancelReceiver(tree, operand);
-    if (receiver < tree.nodes.length && tree.nodes[receiver].value == name) count = count + 1;
+function strayTaskUse(in tree: ExpressionTree, in name: String): usize {
+  let index: usize = 0;
+  while (index < tree.nodes.length) {
+    const use = index;
+    index = index + 1;
+    if (tree.nodes[use].kind != ExpressionKind.identifierExpression || tree.nodes[use].value != name) continue;
+    let joins = false;
+    for (const node of tree.nodes) {
+      if (node.kind != ExpressionKind.awaitExpression || node.children.length != 1) continue;
+      const operand = node.children[0];
+      if (operand == use || frameTaskCancelReceiver(tree, operand) == use) joins = true;
+    }
+    if (!joins) return use;
   }
-  return count;
+  return tree.nodes.length;
 }
 
 // A spawn's callee is a named function (not a local callable, which other
@@ -2146,7 +2328,48 @@ function isThreadSpawnCall(in tree: ExpressionTree, index: usize, in threadNames
   return false;
 }
 
-function frameTaskLocalsAreJoinOnly(in declaration: FunctionDeclaration, in threadNames: Array<String>): boolean {
+function secondTaskRefusal(in statement: Statement): FrameRefusal {
+  return FrameRefusal({
+    what: "a second task under one name",
+    instead: "give each task its own name",
+    line: statement.nameLine,
+    column: statement.nameColumn,
+    length: statement.name.byteLength,
+  });
+}
+
+function taskUseRefusal(in use: ExpressionNode): FrameRefusal {
+  return frameRefusalAt("using a task other than by awaiting or cancelling it", "", use, use.value.byteLength);
+}
+
+// An await of a task the frame did not start: the `thread.spawn` in a block
+// that did, or else the await.
+function joinRefusal(
+  in declaration: FunctionDeclaration, in threadNames: Array<String>, in joined: String,
+  in join: ExpressionNode, cancels: boolean
+): FrameRefusal {
+  for (const statement of declaration.body.nodes) {
+    if (statement.kind != StatementKind.variableStatement || statement.name != joined) continue;
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          if (isThreadSpawnCall(tree, tree.root, threadNames)) {
+            const callee = tree.nodes[tree.root].children[0];
+            const namespace = tree.nodes[callee].children[0];
+            return frameRefusalAt("a `thread.spawn` inside a block", "move the block to a function of its own",
+              tree.nodes[namespace], tree.nodes[namespace].value.byteLength + 6);
+          }
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  if (cancels) return frameRefusalAt("awaiting `cancel()` on something this function did not start", "", join, 5);
+  return frameRefusalAt("an `await` on a task not kept in the local it was started in", "", join, 5);
+}
+
+function taskLocalRefusal(in declaration: FunctionDeclaration, in threadNames: Array<String>): FrameRefusal {
   let tasks = Array<String>();
   // Frame-level statements: roots and the direct statements of unnamed scopes.
   let frameLevel = copy declaration.body.roots;
@@ -2174,19 +2397,27 @@ function frameTaskLocalsAreJoinOnly(in declaration: FunctionDeclaration, in thre
           // A root worker local is joined like a spawn local.
           if (root && statement.kind == StatementKind.variableStatement
             && isThreadSpawnCall(tree, tree.root, threadNames)) {
-            for (const existing of tasks) { if (existing == statement.name) return false; }
+            for (const existing of tasks) { if (existing == statement.name) return secondTaskRefusal(statement); }
             tasks.push(copy statement.name);
           }
           if (tree.nodes[tree.root].kind == ExpressionKind.spawnExpression) {
             const call = tree.nodes[tree.root].children[0];
             const callee = tree.nodes[call].children[0];
             if (tree.nodes[callee].kind == ExpressionKind.identifierExpression
-              && nameIsLocalBinding(declaration, tree.nodes[callee].value)) return false;
+              && nameIsLocalBinding(declaration, tree.nodes[callee].value)) {
+              return frameRefusalAt("`task` on a function kept in a local or a parameter", "", tree.nodes[tree.root], 4);
+            }
             if (statement.kind == StatementKind.variableStatement) {
-              if (!root) return false;
-              for (const existing of tasks) { if (existing == statement.name) return false; }
+              if (!root) {
+                return frameRefusalAt("a `task` inside a block", "move the block to a function of its own",
+                  tree.nodes[tree.root], 4);
+              }
+              for (const existing of tasks) { if (existing == statement.name) return secondTaskRefusal(statement); }
               tasks.push(copy statement.name);
-            } else if (statement.kind != StatementKind.expressionStatement) return false;
+            } else if (statement.kind != StatementKind.expressionStatement) {
+              return frameRefusalAt("a `task` whose handle is not kept in a local", "bind it to a const first",
+                tree.nodes[tree.root], 4);
+            }
           }
         }
         none => {}
@@ -2235,14 +2466,11 @@ function frameTaskLocalsAreJoinOnly(in declaration: FunctionDeclaration, in thre
             if (joinsScope && receiver < tree.nodes.length) continue;
             let known = false;
             for (const task of tasks) { if (task == joined) known = true; }
-            if (!known) return false;
+            if (!known) return joinRefusal(declaration, threadNames, joined, node, receiver < tree.nodes.length);
           }
           for (const task of tasks) {
-            let uses: usize = 0;
-            for (const node of tree.nodes) {
-              if (node.kind == ExpressionKind.identifierExpression && node.value == task) uses = uses + 1;
-            }
-            if (uses != frameTaskJoinUses(tree, task)) return false;
+            const stray = strayTaskUse(tree, task);
+            if (stray < tree.nodes.length) return taskUseRefusal(tree.nodes[stray]);
           }
         }
         none => {}
@@ -2259,14 +2487,11 @@ function frameTaskLocalsAreJoinOnly(in declaration: FunctionDeclaration, in thre
             if (tree.nodes[operand].kind != ExpressionKind.identifierExpression) continue;
             let known = false;
             for (const task of tasks) { if (task == tree.nodes[operand].value) known = true; }
-            if (!known) return false;
+            if (!known) return joinRefusal(declaration, threadNames, tree.nodes[operand].value, node, false);
           }
           for (const task of tasks) {
-            let uses: usize = 0;
-            for (const node of tree.nodes) {
-              if (node.kind == ExpressionKind.identifierExpression && node.value == task) uses = uses + 1;
-            }
-            if (uses != frameTaskJoinUses(tree, task)) return false;
+            const stray = strayTaskUse(tree, task);
+            if (stray < tree.nodes.length) return taskUseRefusal(tree.nodes[stray]);
           }
         }
         none => {}
@@ -2274,7 +2499,7 @@ function frameTaskLocalsAreJoinOnly(in declaration: FunctionDeclaration, in thre
       none => {}
     }
   }
-  return true;
+  return noFrameRefusal();
 }
 
 // A `task f(args)` statement anywhere in the body.
