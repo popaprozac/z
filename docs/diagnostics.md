@@ -116,7 +116,7 @@ Currently structured codes include:
 | `Z0620` | `if comptime` condition is not known at compile time |
 | `Z0700` | async program is valid but uses a shape outside the current executable lowering tier |
 | `Z0701` | invalid `await` context or operand |
-| `Z0702` | async call is missing `await` or `task` |
+| `Z0702` | async call is missing `await` or `task`, or a cancel, scope close, or async generator step is not directly under `await` |
 | `Z0703` | `task` or `async scope` is outside its required structured context |
 | `Z0704` | borrowed storage could remain live in a task or across suspension |
 | `Z0710` | executor, task-scope, or channel operation outside its supported shape, such as a `TaskScope.schedule` executor other than `thread.main` or a unique `Receiver.receive` that is not awaited directly |
