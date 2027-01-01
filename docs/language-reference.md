@@ -1854,6 +1854,11 @@ two statements in the other order:
 - a map's `update` needs the map to keep its entries where they are until its
   closure returns
 
+Releasing something at the end of a block can change what is being read as well.
+The last reference to an object runs its `deinit`. A worker or a `TaskScope` that
+the block still holds is waited for, and the main thread can run other work
+meanwhile. Neither may change what is still being read.
+
 A generator keeps a read while it waits in `yield`: the code that asks for the
 next value must not change what the generator uses after the wait. An item whose
 last use is in the `yield`, as in `yield copy line`, is done with before it.
@@ -4075,7 +4080,18 @@ contract violation.
 cannot be used directly with `for...of`: ordinary iteration would silently
 discard `Return`. Advance it explicitly and match both outcomes. The
 one-argument `Generator<T>` remains the ergonomic sequence form and continues
-to satisfy `Iterator<T>`.
+to satisfy `Iterator<T>`. A loop with `inout` leaves a stored one where it
+stopped, so a later loop continues from there:
+
+```z
+let lines = readLines();
+for (const line of inout lines) {
+  if (line.byteLength == 0) break; // the end of the header
+}
+for (const line of inout lines) {
+  console.log(line);
+}
+```
 
 Generator errors occur during advancement, not cold construction:
 

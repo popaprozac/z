@@ -9305,14 +9305,6 @@ function instanceTypeArguments(in parameters: Array<String>, in arguments: Array
   return bound;
 }
 
-// Whether the body being checked is one instance of a generic one.
-function checksInstance(in bindings: Array<NativeValueBinding>): boolean {
-  for (const binding of bindings) {
-    if (stringStartsWith(binding.name, typeArgumentBinding)) return true;
-  }
-  return false;
-}
-
 // The call resolution of this module's own check, when it went to a trait: a
 // call on a type parameter, which that trait bounds.
 function boundTraitCall(in modules: Array<ResolvedModule>, moduleIndex: usize, callOffset: usize): Option<ModuleCallResolution> {
@@ -22668,6 +22660,67 @@ function checkStatement(
   return nestedContinues;
 }
 
+// A loop has no place for a generator's last value, and only `try for await`
+// passes its error on. An async generator takes `for await`, and nothing else
+// does.
+function requireLoopProtocol(
+  in module: ParsedModule,
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  in statement: Statement,
+  in iterable: ExpressionSyntax,
+  in iterableType: String,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const tries = statement.kind == StatementKind.forTryAwaitStatement;
+  const awaits = tries || statement.kind == StatementKind.forAwaitStatement;
+  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+  if (awaits && asyncContext.byteLength == 0) {
+    throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0702", module.path,
+      "for await requires an enclosing async function", statement.line, statement.column, 3);
+  }
+  if (iterableType.byteLength == 0) return;
+  let base = "";
+  let last = "";
+  let error = "";
+  match (genericTypeShape(iterableType)) {
+    some(generic) => {
+      if (generic.base == "Generator" || generic.base == "AsyncGenerator") {
+        base = copy generic.base;
+        if (generic.arguments.length > 1 && generic.arguments[1] != "void") last = copy generic.arguments[1];
+        if (generic.arguments.length > 2) error = copy generic.arguments[2];
+      }
+    }
+    none => {}
+  }
+  let problem = "";
+  if (awaits && statement.mutableBinding) {
+    problem = "for await advances its stream handle internally and does not accept inout";
+  } else if (awaits && base != "AsyncGenerator") {
+    problem = `for await requires AsyncGenerator<T>, found ${iterableType}`;
+  } else if (!awaits && base == "AsyncGenerator") {
+    problem = "AsyncGenerator<T> requires asynchronous iteration; write `for await`";
+  } else if (last.byteLength > 0) {
+    const loop = awaits ? "for await...of" : "for...of";
+    problem = `${loop} cannot discard the terminal ${last} value from ${iterableType}; step it with \`next()\``;
+  } else if (!awaits && error.byteLength > 0) {
+    problem = `for...of cannot implicitly propagate ${error} from a throwing generator; step it with \`try\` or \`attempt\``;
+  } else if (awaits && !tries && error.byteLength > 0) {
+    problem = `for await...of cannot implicitly propagate ${error} from a throwing async generator; write \`try for await\``;
+  } else if (tries && error.byteLength == 0) {
+    problem = "try for await requires a throwing async generator";
+  } else if (tries) {
+    const enclosingError = valueBindingType(bindings, "__z_native_error_type");
+    if (enclosingError.byteLength == 0) problem = "try for await requires an enclosing throwing function";
+    else if (!equivalentTypes(modules, moduleIndex, enclosingError, error)) {
+      problem = `cannot propagate ${error} from a function throwing ${enclosingError}`;
+    }
+  }
+  if (problem.byteLength == 0) return;
+  throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0311", module.path, problem,
+    iterable.line, iterable.column, 1);
+}
+
 // Checks what a `for` loop iterates over and declares its names in the
 // bindings its body starts with.
 function checkLoopHeader(
@@ -22691,6 +22744,7 @@ function checkLoopHeader(
         recordValueResolutionAt(modules, moduleIndex, loopCollectionKey(arena.nodes[index].offset),
           arena.nodes[index].line, arena.nodes[index].column, iterableType, inout evidence);
       }
+      try requireLoopProtocol(module, modules, moduleIndex, arena.nodes[index], iterable, iterableType, bindings);
       elementType = iterationElementType(iterableType);
       // The collection stays borrowed for the complete iteration body, even
       // when an individual scalar element is copied into its loop binding.
@@ -22956,9 +23010,8 @@ function iteratorLoopElementType(
 ): String throws ModuleResolveError {
   let element = iteratorElementType(modules, moduleIndex, iterableType);
   if (element.byteLength == 0) element = boundIteratorElementType(modules, moduleIndex, bindings, iterableType);
-  // The body wrote `inout` for the bound, and in this instance a generator
-  // meets it.
-  if (element.byteLength == 0 && arena.nodes[index].mutableBinding && checksInstance(bindings)) {
+  // A generator has no declaration to say that it is an iterator.
+  if (element.byteLength == 0 && arena.nodes[index].mutableBinding) {
     element = generatorIteratorElement(iterableType);
   }
   match (in arena.nodes[index].expression) {

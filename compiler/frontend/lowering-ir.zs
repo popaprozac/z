@@ -8226,6 +8226,8 @@ function planCleanupStatement(
     arena.nodes[sourceIndex].kind == StatementKind.ifStatement
     || arena.nodes[sourceIndex].kind == StatementKind.whileStatement
     || arena.nodes[sourceIndex].kind == StatementKind.forStatement
+    || arena.nodes[sourceIndex].kind == StatementKind.forAwaitStatement
+    || arena.nodes[sourceIndex].kind == StatementKind.forTryAwaitStatement
   ) {
     // The binding of a loop over a generator or an iterator owns each value
     // it is given, and that of a loop over a collection its own reference to
@@ -8278,7 +8280,8 @@ function planCleanupStatement(
           const bindingName = copy statements[loweredIndex].name;
           const moved = cleanupIndexMovesBinding(moveIndex, bindingName, arena.nodes[sourceIndex].nameOffset);
           let guard = "";
-          if (moved) {
+          // The frame of a `for await` may end during any pass.
+          if (moved || loweredStatementHasLabel(statements[loweredIndex], "await")) {
             guard = ownerLiveFlag(bindingName);
             statements[loweredIndex].liveFlag = copy guard;
             liveFlags.push(LoweredLiveFlag({ owner: copy bindingName, name: copy guard, parameter: false }));
@@ -9468,7 +9471,8 @@ function ownPlaceChanges(in types: PlaceTypes, in declaration: LoweredFunction):
 struct FunctionChanges {
   places: Array<PlaceChange>;
   // It calls something that only the running program knows: a stored function,
-  // a trait's method, or C, which can call back.
+  // a trait's method, or C, which can call back. Or it releases something that
+  // runs code.
   callsUnknown: boolean;
 }
 
@@ -9478,8 +9482,8 @@ function calledFunctionName(in expressions: Array<LoweredExpression>, call: usiz
   if (kind == LoweredExpressionKind.methodCall) return copy expressions[call].value;
   if (kind == LoweredExpressionKind.classValue) {
     const labels = expressions[call].labels.length;
-    // An overloaded constructor's own name follows its arguments' modes.
-    if (labels > expressions[call].children.length) {
+    // "constructor", the arguments' modes, and an overloaded one's own name.
+    if (labels > expressions[call].children.length + 1) {
       return `Z_${expressions[call].value}___${expressions[call].labels[labels - 1]}`;
     }
     return `Z_${expressions[call].value}___constructor`;
@@ -9546,9 +9550,7 @@ function addLentChanges(
 
 function handsOverForChange(in call: LoweredExpression, child: usize): boolean {
   let label = child + 1;
-  if (call.kind == LoweredExpressionKind.classValue) {
-    label = child;
-  } else if (call.kind != LoweredExpressionKind.methodCall) {
+  if (call.kind != LoweredExpressionKind.methodCall && call.kind != LoweredExpressionKind.classValue) {
     if (child == 0) return false;
     label = child - 1;
   }
@@ -9590,6 +9592,244 @@ function loopRunsSteps(in statement: LoweredStatement): boolean {
   return loweredStatementHasLabel(statement, "generator") || loweredStatementHasLabel(statement, "iterator");
 }
 
+const deinitializerSuffix = "___deinitializer";
+
+// A worker, a task or a scope is waited for when it is released. The main
+// thread runs other work meanwhile.
+function isWorkOrScope(kind: LoweredTypeKind): boolean {
+  return kind == LoweredTypeKind.taskType || kind == LoweredTypeKind.taskScopeType;
+}
+
+function startsWorkOrScope(in types: PlaceTypes, in functions: Array<LoweredFunction>): boolean {
+  for (const known of types.known) {
+    for (const part of known.types) {
+      if (isWorkOrScope(part.kind)) return true;
+    }
+  }
+  for (const declaration of functions) {
+    if (isWorkOrScope(declaration.returnType.kind)) return true;
+    for (const statement of declaration.statements) {
+      const found = match (in statement.type) {
+        some(type) => isWorkOrScope(type.kind);
+        none => false;
+      };
+      if (found) return true;
+    }
+  }
+  return false;
+}
+
+// Whether a `deinit` body does more than use the standard library.
+function deinitializerRunsCode(in types: PlaceTypes, in body: LoweredFunction): boolean {
+  const changes = ownPlaceChanges(types, body);
+  for (const change of changes) {
+    if (!stringStartsWith(change.path, "@")) return true;
+  }
+  let part: usize = 0;
+  while (part < body.expressions.length) {
+    const kind = body.expressions[part].kind;
+    const name = calledFunctionName(body.expressions, part);
+    if (expressionRunsCode(kind) && !(kind == LoweredExpressionKind.directCall && stringContainsDot(name))) return true;
+    part = part + 1;
+  }
+  return false;
+}
+
+// Finds the types whose release can run code: a `deinit`, or other work on the
+// main thread during a wait. A type does when what is in it does, or what it
+// refers to, as that may be the last reference.
+function findReleasesThatRun(
+  in functions: Array<LoweredFunction>, in named: Map<String, usize>, inout types: PlaceTypes
+): void {
+  let bodies = Array<usize>();
+  let found = startsWorkOrScope(types, functions);
+  let index: usize = 0;
+  while (index < functions.length) {
+    if (stringEndsWithBytes(functions[index].name, deinitializerSuffix)) {
+      bodies.push(index);
+      if (deinitializerRunsCode(types, functions[index])) found = true;
+    }
+    index = index + 1;
+  }
+  if (!found) return;
+  while (types.releaseRuns.length <= types.known.length) {
+    types.releaseRuns.push(false);
+  }
+  let added = true;
+  while (added) {
+    added = false;
+    for (const body of bodies) {
+      const end = functions[body].name.byteLength - deinitializerSuffix.byteLength;
+      const owner = stringStartsWith(functions[body].name, "Z_") ? functions[body].name.copyBytes(2, end) : "";
+      const position = knownType(types, owner);
+      if (position == types.known.length || types.releaseRuns[position]) continue;
+      if (!deinitializerRunsCode(types, functions[body]) && !functionReleases(types, functions, named, body)) continue;
+      types.releaseRuns[position] = true;
+      added = true;
+    }
+    index = 0;
+    while (index < types.known.length) {
+      let runs = false;
+      for (const part of types.known[index].types) {
+        if (releaseRunsCode(types, part)) runs = true;
+      }
+      if (runs && !types.releaseRuns[index]) {
+        types.releaseRuns[index] = true;
+        added = true;
+      }
+      index = index + 1;
+    }
+  }
+}
+
+// What a closure, a trait value, a generator or a foreign object has in it
+// isn't known here.
+function releaseRunsCode(in types: PlaceTypes, in type: LoweredType): boolean {
+  if (types.releaseRuns.length == 0) return false;
+  return isWorkOrScope(type.kind) || type.kind == LoweredTypeKind.functionType
+    || type.kind == LoweredTypeKind.traitType || type.kind == LoweredTypeKind.generatorType
+    || type.kind == LoweredTypeKind.foreignObjCType || types.releaseRuns[knownType(types, type.name)];
+}
+
+// Whether releasing what was in a place that changes runs code.
+function replacedRunsCode(in types: PlaceTypes, in declaration: LoweredFunction, place: usize): boolean {
+  const type = placeType(types, declaration, place);
+  if (releaseRunsCode(types, type)) return true;
+  if (declaration.expressions[place].kind != LoweredExpressionKind.localValue) return false;
+  for (const statement of declaration.statements) {
+    if (statement.kind != LoweredStatementKind.localStatement
+      || statement.name != declaration.expressions[place].value) continue;
+    const runs = match (in statement.type) {
+      some(local) => releaseRunsCode(types, local);
+      none => false;
+    };
+    if (runs) return true;
+  }
+  return false;
+}
+
+// Whether a statement releases something that runs code: its local, at the end
+// of the block, or what an assignment replaces.
+function statementReleases(in types: PlaceTypes, in declaration: LoweredFunction, index: usize): boolean {
+  if (types.releaseRuns.length == 0) return false;
+  const statement = view declaration.statements[index];
+  const local = match (in statement.type) {
+    some(type) => releaseRunsCode(types, type);
+    none => false;
+  };
+  if (local) return true;
+  if (statement.kind != LoweredStatementKind.assignmentStatement) return false;
+  return match (statement.expression) {
+    some(target) => replacedRunsCode(types, declaration, target);
+    none => false;
+  };
+}
+
+// The same for an expression: what it takes out of a place, and, unless that
+// `lasts` until the statement is done, what it makes.
+function expressionReleases(
+  in types: PlaceTypes, in functions: Array<LoweredFunction>, in named: Map<String, usize>, index: usize, part: usize,
+  lasts: boolean
+): boolean {
+  if (types.releaseRuns.length == 0) return false;
+  const expression = view functions[index].expressions[part];
+  const change = operandChange(expression.kind);
+  if (change.byteLength > 0 && expression.children.length > 0
+    && replacedRunsCode(types, functions[index], expression.children[0])) return true;
+  return !lasts && makesWhatRuns(types, functions, named, index, part) && !handsOn(functions[index], part);
+}
+
+// Whether releasing the object or the closure that an expression makes, or what
+// the function it calls gives, runs code.
+function makesWhatRuns(
+  in types: PlaceTypes, in functions: Array<LoweredFunction>, in named: Map<String, usize>, index: usize, part: usize
+): boolean {
+  const expression = view functions[index].expressions[part];
+  if ((expression.kind == LoweredExpressionKind.classValue || expression.kind == LoweredExpressionKind.structValue)
+    && types.releaseRuns[knownType(types, expression.value)]) return true;
+  for (const captured of expression.captureTypes) {
+    if (releaseRunsCode(types, captured)) return true;
+  }
+  const called = calledFunctionName(functions[index].expressions, part);
+  const known = named.get(called);
+  const callee: usize = match (in known) {
+    some(place) => place;
+    none => functions.length;
+  };
+  return callee < functions.length && !functions[callee].returnsView
+    && releaseRunsCode(types, functions[callee].returnType);
+}
+
+// Whether the statement around a value that an expression makes isn't what
+// releases it: a local, a place, the caller or a function that is called has it.
+function handsOn(in declaration: LoweredFunction, made: usize): boolean {
+  let value = made;
+  let parent: usize = 0;
+  while (parent < declaration.expressions.length) {
+    const kind = declaration.expressions[parent].kind;
+    let child: usize = 0;
+    while (child < declaration.expressions[parent].children.length
+      && declaration.expressions[parent].children[child] != value) {
+      child = child + 1;
+    }
+    if (child == declaration.expressions[parent].children.length) {
+      parent = parent + 1;
+      continue;
+    }
+    // The standard library's functions say nothing of what they release.
+    if (kind == LoweredExpressionKind.directCall) {
+      const name = calledFunctionName(declaration.expressions, parent);
+      return child > 0 && !stringContainsDot(name);
+    }
+    if (kind == LoweredExpressionKind.methodCall || kind == LoweredExpressionKind.arrayPush
+      || kind == LoweredExpressionKind.mapSet || kind == LoweredExpressionKind.setAdd) return child > 0;
+    if (kind != LoweredExpressionKind.classValue && !copiesOperands(kind)) return false;
+    value = parent;
+    parent = 0;
+  }
+  for (const statement of declaration.statements) {
+    const assigns = statement.kind == LoweredStatementKind.assignmentStatement;
+    // A local without a type isn't counted where it is declared.
+    const typed = match (in statement.type) {
+      some(_) => true;
+      none => false;
+    };
+    if (statement.kind == LoweredStatementKind.localStatement && !typed) continue;
+    if (!assigns && statement.kind != LoweredStatementKind.localStatement
+      && statement.kind != LoweredStatementKind.returnStatement) continue;
+    const given = match (assigns ? statement.secondExpression : statement.expression) {
+      some(root) => root == value;
+      none => false;
+    };
+    if (given) return true;
+  }
+  return match (declaration.fallthroughExpression) {
+    some(root) => root == value;
+    none => false;
+  };
+}
+
+// Whether a function releases something that runs code.
+function functionReleases(
+  in types: PlaceTypes, in functions: Array<LoweredFunction>, in named: Map<String, usize>, index: usize
+): boolean {
+  if (types.releaseRuns.length == 0) return false;
+  for (const parameter of functions[index].parameters) {
+    if (parameter.mode == LoweredParameterMode.value && releaseRunsCode(types, parameter.type)) return true;
+  }
+  let part: usize = 0;
+  while (part < functions[index].statements.length) {
+    if (statementReleases(types, functions[index], part)) return true;
+    part = part + 1;
+  }
+  part = 0;
+  while (part < functions[index].expressions.length) {
+    if (expressionReleases(types, functions, named, index, part, false)) return true;
+    part = part + 1;
+  }
+  return false;
+}
+
 // What every function can change. Lists only grow, and hold only places that
 // the program names, so repeating until nothing is added ends.
 function functionChanges(
@@ -9600,7 +9840,10 @@ function functionChanges(
   let all = Array<FunctionChanges>();
   let index: usize = 0;
   while (index < functions.length) {
-    all.push(FunctionChanges({ places: ownPlaceChanges(types, functions[index]), callsUnknown: false }));
+    all.push(FunctionChanges({
+      places: ownPlaceChanges(types, functions[index]),
+      callsUnknown: functionReleases(types, functions, named, index),
+    }));
     index = index + 1;
   }
   let added = true;
@@ -9664,6 +9907,10 @@ function stringContainsDot(in text: String): boolean {
 struct BodyParts {
   statements: Array<usize>;
   expressions: Array<usize>;
+  // Of those, the ones whose local, or what they make, is released only after
+  // what is followed.
+  lastingStatements: Array<usize> = Array<usize>();
+  lastingExpressions: Array<usize> = Array<usize>();
 }
 
 function collectExpressionParts(in declaration: LoweredFunction, index: usize, inout parts: BodyParts): void {
@@ -9679,6 +9926,38 @@ function collectStatementParts(in declaration: LoweredFunction, in roots: Array<
   for (const root of roots) {
     collectOneStatement(declaration, root, inout parts);
   }
+}
+
+// The parts of an expression that is followed until it has its value. What they
+// make is released after that, but for an operand that has a scope of its own.
+function collectLastingParts(in declaration: LoweredFunction, index: usize, inout parts: BodyParts): void {
+  const kind = declaration.expressions[index].kind;
+  const scopes = kind == LoweredExpressionKind.binaryOperation
+    ? declaration.expressions[index].value == "||" || declaration.expressions[index].value == "&&"
+    : choosesOperands(kind) || lendsValueToClosure(kind) || kind == LoweredExpressionKind.optionalChain
+      || kind == LoweredExpressionKind.threadSpawn;
+  parts.expressions.push(index);
+  parts.lastingExpressions.push(index);
+  for (const child of declaration.expressions[index].children) {
+    if (scopes) collectExpressionParts(declaration, child, inout parts);
+    else collectLastingParts(declaration, child, inout parts);
+  }
+  collectStatementParts(declaration, declaration.expressions[index].statements, inout parts);
+}
+
+// The same for a statement. What an assignment replaces is released by it.
+function collectLastStatement(in declaration: LoweredFunction, root: usize, inout parts: BodyParts): void {
+  parts.statements.push(root);
+  if (declaration.statements[root].kind != LoweredStatementKind.assignmentStatement) parts.lastingStatements.push(root);
+  match (declaration.statements[root].expression) {
+    some(first) => collectLastingParts(declaration, first, inout parts);
+    none => {}
+  }
+  match (declaration.statements[root].secondExpression) {
+    some(second) => collectLastingParts(declaration, second, inout parts);
+    none => {}
+  }
+  collectStatementParts(declaration, declaration.statements[root].children, inout parts);
 }
 
 function collectOneStatement(in declaration: LoweredFunction, root: usize, inout parts: BodyParts): void {
@@ -9698,26 +9977,6 @@ function changedAnywhere(in all: Array<FunctionChanges>): Array<PlaceChange> {
       if (stringStartsWith(change.path, "@")) continue;
       addPlaceChange(ObjectPlace({ path: copy change.path, inElement: false }), change.grows, inout changes);
     }
-  }
-  return changes;
-}
-
-// What the `deinit` bodies change. Releasing an object can run one anywhere.
-function changedByDeinit(
-  in functions: Array<LoweredFunction>,
-  in all: Array<FunctionChanges>,
-  in anywhere: Array<PlaceChange>
-): Array<PlaceChange> {
-  let changes = Array<PlaceChange>();
-  let index: usize = 0;
-  while (index < functions.length) {
-    if (stringEndsWithBytes(functions[index].name, ".deinit")) {
-      if (all[index].callsUnknown) return copy anywhere;
-      for (const change of all[index].places) {
-        addPlaceChange(ObjectPlace({ path: copy change.path, inElement: false }), change.grows, inout changes);
-      }
-    }
-    index = index + 1;
   }
   return changes;
 }
@@ -9836,6 +10095,9 @@ struct PlaceType {
 struct PlaceTypes {
   positions: Map<String, usize>;
   known: Array<PlaceType>;
+  // For each known type, whether releasing a value of it can run code. Empty
+  // when nothing in the program does.
+  releaseRuns: Array<boolean>;
 }
 
 function placeTypesOf(
@@ -9847,7 +10109,7 @@ function placeTypesOf(
   in maps: Array<LoweredMap>,
   in sets: Array<LoweredSet>
 ): PlaceTypes {
-  let types = PlaceTypes({ positions: Map<String, usize>(), known: Array<PlaceType>() });
+  let types = PlaceTypes({ positions: Map<String, usize>(), known: Array<PlaceType>(), releaseRuns: Array<boolean>() });
   for (const declaration of structs) {
     let fields = PlaceType({
       reference: declaration.referenceType,
@@ -10101,7 +10363,6 @@ struct ReadFacts {
   named: Map<String, usize>;
   all: Array<FunctionChanges>;
   anywhere: Array<PlaceChange>;
-  atRelease: Array<PlaceChange>;
   // For each function, which parameters get a value that points into nothing
   // else.
   takesOwned: Array<Array<boolean>>;
@@ -10461,7 +10722,8 @@ function copiesNumber(in expression: LoweredExpression, child: usize): boolean {
 // Keeps the marks of the reads that something can break before they end, and
 // makes the changes that could break one ask first. Runs once every function
 // is lowered, so that a read nothing can break costs nothing.
-function placeReadMarks(types: PlaceTypes, inout functions: Array<LoweredFunction>): void throws String {
+function placeReadMarks(placeTypes: PlaceTypes, inout functions: Array<LoweredFunction>): void throws String {
+  let types = move placeTypes;
   let named = Map<String, usize>();
   let index: usize = 0;
   while (index < functions.length) {
@@ -10469,11 +10731,11 @@ function placeReadMarks(types: PlaceTypes, inout functions: Array<LoweredFunctio
     typeClosureParameters(inout functions, index);
     index = index + 1;
   }
+  findReleasesThatRun(functions, named, inout types);
   const all = functionChanges(types, functions, named);
   const anywhere = changedAnywhere(all);
-  const atRelease = changedByDeinit(functions, all, anywhere);
   const takesOwned = ownedParameters(types, functions);
-  const facts = ReadFacts({ types, named, all, anywhere, atRelease, takesOwned });
+  const facts = ReadFacts({ types, named, all, anywhere, takesOwned });
   let marked = Array<MarkedRead>();
   index = 0;
   while (index < functions.length) {
@@ -10610,6 +10872,10 @@ function markReader(
     addMarkedRead(path, true, place.inElement, inout marked);
   }
   endBeforeSafeUses(facts, functions, index, broken, inout span);
+  for (const leaf of span.leaves) {
+    const children = bodyChildren(functions[index], leaf.parent);
+    endBeforeReleases(facts.types, inout functions, index, children[leaf.position], reader);
+  }
   endReadEarly(inout functions, index, reader, broken.length, kept, span);
   // The ends count from where the statements were before this adds one.
   if (local) startLocalReads(facts.types, inout functions, index, reader, broken, kept);
@@ -11097,15 +11363,34 @@ function followSequence(
   }
   span.used = true;
   position = start;
-  while (position < last) {
-    const before = children[position];
-    followEarlier(facts, declaration, before, false, inout span);
+  let releases = false;
+  while (position <= last) {
+    const child = children[position];
+    // A local here is released after the last use.
+    if (declaration.statements[child].kind == LoweredStatementKind.localStatement) {
+      span.parts.lastingStatements.push(child);
+      if (statementReleases(facts.types, declaration, child)) releases = true;
+    }
+    if (position < last) followEarlier(facts, declaration, child, false, inout span);
     position = position + 1;
   }
   const final = children[last];
   if (isLeafStatement(declaration, final)) span.leaves.push(ReadEnd({ parent, position: last }));
   followLastUse(facts, declaration, final, inout span);
-  if (last + 1 < count) span.ends.push(ReadEnd({ parent, position: last + 1 }));
+  if (last + 1 < count || (releases && !statementLeaves(declaration, final, false))) {
+    span.ends.push(ReadEnd({ parent, position: last + 1 }));
+  }
+}
+
+// The statement that gives a local its value: a `match`, an `if`, or an
+// `async scope`.
+function valueStatement(in declaration: LoweredFunction, index: usize): usize {
+  if (declaration.statements[index].kind != LoweredStatementKind.localStatement
+    || declaration.statements[index].children.length != 1) return declaration.statements.length;
+  return match (declaration.statements[index].expression) {
+    some(_) => declaration.statements.length;
+    none => declaration.statements[index].children[0];
+  };
 }
 
 // Follows a statement with uses still to come. A branch that leaves, with
@@ -11182,6 +11467,11 @@ function followLastUse(
     followSequence(facts, declaration, index, declaration.statements[index].children, 0, inout span);
     return;
   }
+  const inside = valueStatement(declaration, index);
+  if (inside < declaration.statements.length) {
+    followLastUse(facts, declaration, inside, inout span);
+    return;
+  }
   if (kind == LoweredStatementKind.ifStatement || kind == LoweredStatementKind.matchStatement) {
     collectOperandParts(declaration, index, inout span.parts);
     let branch: usize = 0;
@@ -11198,7 +11488,7 @@ function followLastUse(
         let uses = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
         collectExpressionParts(declaration, value, inout uses);
         addHandedOver(declaration, uses, inout span);
-        collectExpressionParts(declaration, value, inout span.parts);
+        collectLastingParts(declaration, value, inout span.parts);
       }
       none => {}
     }
@@ -11216,7 +11506,7 @@ function followLastUse(
                 let uses = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
                 collectExpressionParts(declaration, value, inout uses);
                 addHandedOver(declaration, uses, inout span);
-                collectExpressionParts(declaration, value, inout span.parts);
+                collectLastingParts(declaration, value, inout span.parts);
               }
             }
             none => {}
@@ -11233,6 +11523,8 @@ function followLastUse(
     let uses = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
     collectOneStatement(declaration, index, inout uses);
     addHandedOver(declaration, uses, inout span);
+    collectLastStatement(declaration, index, inout span.parts);
+    return;
   }
   followEarlier(facts, declaration, index, false, inout span);
 }
@@ -11251,8 +11543,9 @@ function followHandedIn(in facts: ReadFacts, in declaration: LoweredFunction, in
     none => return false;
   }
   span.parts.statements.push(index);
+  span.parts.lastingStatements.push(index);
   match (declaration.statements[index].secondExpression) {
-    some(target) => collectExpressionParts(declaration, target, inout span.parts);
+    some(target) => collectLastingParts(declaration, target, inout span.parts);
     none => {}
   }
   return true;
@@ -11267,9 +11560,12 @@ function addHandedIn(
   const operand = handedInOperand(facts, declaration, value, span.names);
   if (operand == declaration.expressions.length) return false;
   let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
-  collectExpressionParts(declaration, value, inout parts);
+  collectLastingParts(declaration, value, inout parts);
   for (const part of parts.expressions) {
     if (part == operand || !expressionHolds(declaration.expressions, part, operand)) span.parts.expressions.push(part);
+  }
+  for (const part of parts.lastingExpressions) {
+    span.parts.lastingExpressions.push(part);
   }
   for (const part of parts.statements) {
     span.parts.statements.push(part);
@@ -11382,6 +11678,7 @@ function expressionHolds(in expressions: Array<LoweredExpression>, index: usize,
 
 function isLeafStatement(in declaration: LoweredFunction, index: usize): boolean {
   const kind = declaration.statements[index].kind;
+  if (valueStatement(declaration, index) < declaration.statements.length) return false;
   return kind == LoweredStatementKind.expressionStatement || kind == LoweredStatementKind.localStatement
     || kind == LoweredStatementKind.returnStatement || kind == LoweredStatementKind.assignmentStatement;
 }
@@ -11574,8 +11871,7 @@ function readCanBreak(
   const runsUnknown = addChangesWhileRead(facts, functions, index, span, 0, inout changes);
   if (runsUnknown
     && changesMayBreak(facts, functions[index], facts.anywhere, place.path, place.inElement)) return true;
-  return changesMayBreak(facts, functions[index], changes, place.path, place.inElement)
-    || changesMayBreak(facts, functions[index], facts.atRelease, place.path, place.inElement);
+  return changesMayBreak(facts, functions[index], changes, place.path, place.inElement);
 }
 
 // Adds what a function changes before its last use of what `span` follows.
@@ -11593,7 +11889,9 @@ function addChangesWhileRead(
     addStatementChange(facts.types, functions[index], part, inout changes);
     // Whoever asks a generator for its next value runs in between.
     if (loopRunsSteps(functions[index].statements[part])
-      || functions[index].statements[part].kind == LoweredStatementKind.yieldStatement) runsUnknown = true;
+      || functions[index].statements[part].kind == LoweredStatementKind.yieldStatement
+      || (statementReleases(facts.types, functions[index], part)
+        && !containsIndex(span.parts.lastingStatements, part))) runsUnknown = true;
   }
   for (const part of span.parts.expressions) {
     addOperandChange(facts.types, functions[index], part, inout changes);
@@ -11604,7 +11902,8 @@ function addChangesWhileRead(
     const unknown = child < functions[index].expressions[part].children.length
       ? addChangesWhileLent(facts, functions, index, part, child, depth, inout changes)
       : addCalledChanges(facts.types, functions, facts.named, facts.all, index, part, inout changes);
-    if (unknown) runsUnknown = true;
+    const lasts = facts.types.releaseRuns.length > 0 && containsIndex(span.parts.lastingExpressions, part);
+    if (unknown || expressionReleases(facts.types, functions, facts.named, index, part, lasts)) runsUnknown = true;
   }
   return runsUnknown;
 }
@@ -11669,7 +11968,7 @@ function endBeforeSafeUses(
     let use = emptyReadSpan();
     use.handedOver = copy span.handedOver;
     const children = bodyChildren(functions[index], leaf.parent);
-    collectOneStatement(functions[index], children[leaf.position], inout use.parts);
+    collectLastStatement(functions[index], children[leaf.position], inout use.parts);
     let breaks = false;
     for (const place of places) {
       const read = objectPlaceOf(functions[index].expressions, place);
@@ -11680,6 +11979,28 @@ function endBeforeSafeUses(
   for (const end of earlier) {
     span.ends.push(ReadEnd({ parent: end.parent, position: end.position, keeps: true }));
   }
+}
+
+// A `return` with the last use ends the read before it releases what runs code.
+function endBeforeReleases(
+  in types: PlaceTypes, inout functions: Array<LoweredFunction>, index: usize, statement: usize, reader: usize
+): void {
+  if (functions[index].statements[statement].kind != LoweredStatementKind.returnStatement) return;
+  const mark = readMarkName(reader);
+  let releases = false;
+  let others = Array<LoweredCleanup>();
+  let ends = Array<LoweredCleanup>();
+  for (const cleanup of functions[index].statements[statement].cleanups) {
+    if (releaseRunsCode(types, cleanup.type)) releases = true;
+    if (cleanup.endsRead && cleanup.name == mark) ends.push(copyCleanup(cleanup));
+    else others.push(copyCleanup(cleanup));
+  }
+  if (!releases) return;
+  // Cleanups run from the last one.
+  for (const end of ends) {
+    others.push(copyCleanup(end));
+  }
+  functions[index].statements[statement].cleanups = others;
 }
 
 // Puts the ends of a reader's marks right after its last uses.
@@ -11808,7 +12129,7 @@ function addLaterChanges(
   in facts: ReadFacts, in functions: Array<LoweredFunction>, index: usize, operand: usize, inout later: LaterChanges
 ): void {
   let parts = BodyParts({ statements: Array<usize>(), expressions: Array<usize>() });
-  collectExpressionParts(functions[index], operand, inout parts);
+  collectLastingParts(functions[index], operand, inout parts);
   addPartChanges(facts, functions, index, parts, functions[index].expressions.length, inout later);
 }
 
@@ -11847,7 +12168,8 @@ function addPartChanges(
       || !liesInUpdatedValue(functions[index], call, readOf(functions[index], part))) {
       addStatementChange(facts.types, functions[index], part, inout later.changes);
     }
-    if (loopRunsSteps(functions[index].statements[part])) later.runsUnknown = true;
+    if (loopRunsSteps(functions[index].statements[part])
+      || statementReleases(facts.types, functions[index], part)) later.runsUnknown = true;
   }
   for (const part of parts.expressions) {
     const kind = functions[index].expressions[part].kind;
@@ -11857,6 +12179,8 @@ function addPartChanges(
       || !liesInUpdatedValue(functions[index], call, functions[index].expressions[part].children[0])) {
       addOperandChange(facts.types, functions[index], part, inout later.changes);
     }
+    const lasts = facts.types.releaseRuns.length > 0 && containsIndex(parts.lastingExpressions, part);
+    if (expressionReleases(facts.types, functions, facts.named, index, part, lasts)) later.runsUnknown = true;
     if (!expressionRunsCode(kind)) continue;
     later.runs = true;
     if (addCalledChanges(facts.types, functions, facts.named, facts.all, index, part, inout later.changes)) {
@@ -11978,8 +12302,7 @@ function markUpdatedMap(
   if (path.byteLength == 0) return;
   let during = LaterChanges({ changes: Array<PlaceChange>(), runs: false, runsUnknown: false });
   addPartChanges(facts, functions, index, body, call, inout during);
-  if (!changesMayBreak(facts, functions[index], facts.atRelease, path, true)
-    && !runMayBreak(facts, functions[index], during.changes, during.runsUnknown, path, true)) return;
+  if (!runMayBreak(facts, functions[index], during.changes, during.runsUnknown, path, true)) return;
   noteUpdatedMap(inout functions, index, call);
   addMarkedRead(path, false, true, inout marked);
 }
@@ -12000,11 +12323,9 @@ function operandCanBreak(
   // A task has a copy of its own of what isn't lent.
   if (waits && !needs.points) return false;
   const read = objectPlace(functions[index].expressions, place.index);
-  if (later.runs && changesMayBreak(facts, functions[index], facts.atRelease, read.path, needs.address)) return true;
   if (runMayBreak(facts, functions[index], later.changes, later.runsUnknown, read.path, needs.address)) return true;
   // So does a function.
   if (!calls || !needs.points) return false;
-  if (changesMayBreak(facts, functions[index], facts.atRelease, read.path, needs.address)) return true;
   // The most that the call can change. Following what it runs takes longer
   // and only ever leaves something out.
   let most = Array<PlaceChange>();
@@ -38861,9 +39182,7 @@ function lowerStatementCore(
             // pass ends (planCleanupStatement).
             match (in type) {
               some(elementType) => {
-                if (!asyncIteration && moduleTypeNeedsCleanup(program, importedTypes, elementType)) {
-                  labels.push("owned");
-                }
+                if (moduleTypeNeedsCleanup(program, importedTypes, elementType)) labels.push("owned");
               }
               none => {}
             }

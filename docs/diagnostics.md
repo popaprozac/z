@@ -102,7 +102,7 @@ Currently structured codes include:
 | `Z0304` | value may be uninitialized on another path |
 | `Z0305` | out parameter is not initialized on every success path |
 | `Z0310` | value is not valid stored collection iteration input |
-| `Z0311` | structural collection mutation conflicts with iteration borrow |
+| `Z0311` | a loop cannot read this iterator or generator this way, or its collection changes while it reads |
 | `Z0401` | console method or value has no supported formatter |
 | `Z0402` | formatting a cleanup-bearing temporary requires stored ownership |
 | `Z0403` | console is used without an explicit standard-module import |
