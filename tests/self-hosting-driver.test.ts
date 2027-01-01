@@ -4872,6 +4872,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(arrowTemporaries.status, 0, arrowTemporaries.stderr);
   assert.equal(arrowTemporaries.stdout.replace(/^(?:compiled|cache hit).*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.txt"), "utf8"));
+  // Values in separate blocks may share a name, whatever each has to release.
+  const sharedNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-matches-sharing-a-name.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedNames.status, 0, sharedNames.stderr);
+  assert.equal(sharedNames.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-matches-sharing-a-name.txt"), "utf8"));
   // Two names for one object: a change through one of them is fine once nothing
   // uses what the other is reading.
   const readAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-changes-while-reading.zs")], {

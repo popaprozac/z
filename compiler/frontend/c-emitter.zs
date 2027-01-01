@@ -2453,7 +2453,7 @@ function consumedMatchLiveFlag(
   in declaration: LoweredFunction,
   in statement: LoweredStatement
 ): String {
-  if (!statement.matchConsumesSubject) return "";
+  if (!statement.matchConsumesSubject || labelsContain(statement.labels, "nothing-to-release")) return "";
   if (statement.liveFlag.byteLength > 0) {
     return statement.liveFlag.copyBytes(0, statement.liveFlag.byteLength);
   }

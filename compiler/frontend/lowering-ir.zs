@@ -7326,7 +7326,7 @@ function cleanupMoveIndex(
       || statement.kind == LoweredStatementKind.forStatement) hasControlFlow = true;
     if (statement.kind != LoweredStatementKind.matchStatement) continue;
     hasControlFlow = true;
-    if (!statement.matchConsumesSubject) continue;
+    if (!statement.matchConsumesSubject || loweredStatementHasLabel(statement, "nothing-to-release")) continue;
     match (in statement.expression) {
       some(subject) => {
         // Payload names are hygienically rewritten during lowering. A nested
@@ -30589,6 +30589,9 @@ function lowerMatchTree(
       statements[arm].marksRead = true;
     }
   }
+  // Nothing tracks whether such a value is live; a flag found by its name is
+  // another binding's.
+  if (consuming && !moduleTypeNeedsCleanup(program, importedTypes, matchType)) labels.push("nothing-to-release");
   const outputIndex = statements.length;
   statements.push(LoweredStatement({
     kind: LoweredStatementKind.matchStatement,
