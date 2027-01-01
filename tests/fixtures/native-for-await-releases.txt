@@ -1,0 +1,41 @@
+each 1, stub 1
+released stub 1
+released each 1
+each 2, stub 1
+released stub 1
+released each 2
+released half 0
+released skipped 1
+skipped 2
+released half 1
+released skipped 2
+released half 2
+released skipped 3
+3 passes
+kept given 1
+released given 1
+released given 2
+released found 1
+7
+failing 1
+released failing 1
+no more tickets
+released inner 1
+released cancelled 1
+cancelled at turn 1
+released ready 1
+cancelled at turn 2
+ready 1
+released ready 1
+cancelled at turn 3
+ready 1
+released ready 1
+cancelled at turn 4
+ready 1
+released ready 1
+released ready 2
+cancelled at turn 5
+named 1
+released named 1
+named 2
+released named 2

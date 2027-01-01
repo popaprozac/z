@@ -299,6 +299,87 @@ function step(left: Shelf, right: Shelf): void {
   console.log(`${left.log.rows.length} left`);
 }
 
+// Clears the log when it goes.
+class Clearer {
+  log: Log;
+  size: usize;
+
+  deinit {
+    clear(this.log);
+  }
+}
+
+function clearer(in line: String, log: Log): Clearer {
+  return new Clearer({ log, size: line.byteLength });
+}
+
+function total(in line: String, clearer: Clearer): usize {
+  return line.byteLength + clearer.size;
+}
+
+function told(tell: (line: String) => void, in line: String): usize {
+  tell(copy line);
+  return line.byteLength;
+}
+
+// Each of these has its last look at the line before the log is cleared.
+function clearAtEnd(log: Log): void {
+  for (const line of log.lines) {
+    const last = clearer(line, log);
+  }
+  console.log(`${log.lines.length} left`);
+}
+
+function clearWithArgument(log: Log): usize {
+  return total(log.lines[0], new Clearer({ log, size: 100 }));
+}
+
+function clearWithTemporary(log: Log): usize {
+  return total(log.lines[0], clearer("a", log));
+}
+
+function tellThenClear(log: Log, tell: (line: String) => void): void {
+  for (const line of log.lines) {
+    const last = clearer("a", log);
+    if (line.byteLength > 0) tell(copy line);
+  }
+  console.log(`${log.lines.length} left`);
+}
+
+function returnThenClear(log: Log, tell: (line: String) => void): usize {
+  for (const line of log.lines) {
+    const last = clearer("a", log);
+    return told(tell, line);
+  }
+  return 0;
+}
+
+function clearInValue(log: Log, longest: usize): usize {
+  const line = view log.lines[0];
+  const size = if (line.byteLength > longest) {
+    const whole = line.byteLength;
+    clear(log);
+    select whole;
+  } else {
+    clear(log);
+    select longest;
+  };
+  return size;
+}
+
+function clearInArm(log: Log, at: Option<usize>): usize {
+  const line = view log.lines[0];
+  const size = match (at) {
+    some(from) => {
+      const rest = line.byteLength - from;
+      clear(log);
+      select rest;
+    }
+    none => line.byteLength;
+  };
+  return size + log.lines.length;
+}
+
 async function size(in held: String): usize {
   await delay(5);
   return held.byteLength;
@@ -345,5 +426,11 @@ async function main(): i32 {
   const log = made();
   lookThenClear(log, log);
   await waitThenClear(made(), made());
+  clearAtEnd(made());
+  console.log(`${clearWithArgument(made())} ${clearWithTemporary(made())}`);
+  tellThenClear(made(), (line: String): void => { console.log(line); });
+  console.log(`${returnThenClear(made(), (line: String): void => { console.log(line); })}`);
+  console.log(`${clearInValue(made(), 9)} ${clearInValue(made(), 99)}`);
+  console.log(`${clearInArm(made(), Option.some(7))} ${clearInArm(made(), Option.none)}`);
   return 0;
 }
