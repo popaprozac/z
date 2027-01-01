@@ -133,7 +133,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, expressionResolutionIndex, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, expressionResolutionIndex, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, recordNodeType, savedNodeType, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -1603,6 +1603,9 @@ function appendModuleEvidence(
     if (instance.expressionResolutionIndices.has(resolution.offset)) continue;
     instance.expressionResolutionIndices.set(resolution.offset, instance.expressionResolutions.length);
     instance.expressionResolutions.push(copy resolution);
+  }
+  for (const { key, value } of module.nodeTypes) {
+    if (!instance.nodeTypes.has(key)) recordNodeType(key, module.nodeTypeNames[value], inout instance);
   }
   const instanceBindings = instance.bindingResolutions.length;
   for (const binding of module.bindingResolutions) {
@@ -16394,6 +16397,11 @@ function resolvedExpressionTypeName(
   in tree: ExpressionTree,
   index: usize
 ): Option<String> {
+  if (tree.nodes[index].syntheticType.byteLength > 0) {
+    return Option.some(copy tree.nodes[index].syntheticType);
+  }
+  const saved = savedNodeType(evidence, tree.nodes[index]);
+  if (saved.byteLength > 0) return Option.some(move saved);
   // A conditional and its condition share a starting source position. The
   // offset-keyed evidence belongs to the condition, not the selected value.
   // Sema proves the arms equivalent and records their contextual result types.
@@ -16403,9 +16411,6 @@ function resolvedExpressionTypeName(
   ) {
     const branch = tree.nodes[index].children[1];
     return resolvedExpressionTypeName(evidence, tree, branch);
-  }
-  if (tree.nodes[index].syntheticType.byteLength > 0) {
-    return Option.some(copy tree.nodes[index].syntheticType);
   }
   const resolutionIndex = resolvedExpressionResolutionIndex(
     evidence,
@@ -18087,6 +18092,8 @@ function argumentLendsObject(
     const inside = (kind == ExpressionKind.memberExpression || kind == ExpressionKind.indexExpression)
       && tree.nodes[node].children.length > 0;
     if (first && !inside) return false;
+    // `steps.fetch` names a function, not a value some object holds.
+    if (namesNamespaceMember(program, evidence, tree, node)) return false;
     const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, node)) {
       some(name) => name;
       none => "";

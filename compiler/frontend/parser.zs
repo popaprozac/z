@@ -203,6 +203,10 @@ export struct ExpressionNode {
   // Set on a node lowering makes or retypes: its type, where no checker
   // evidence at its position says so.
   syntheticType: String = "";
+  // Which expression of its file this is: where its tree starts and its place
+  // in that tree, so one that moves to another tree keeps it. 0 on a node the
+  // parser did not make.
+  number: usize = 0;
 }
 
 export struct ExpressionTree {
@@ -2698,6 +2702,13 @@ function parseExpressionTree(
   let nodes = Array<ExpressionNode>();
   const root = try parseConditionalTree(tokens, inout current, end, inout nodes, inout statementNodes);
   if (current != end) throw fail(tokens[current], `expected \`${tokens[end].text}\`, found ${tokens[current].text}`);
+  // No two trees start at one token. A tree has fewer than 2^22 nodes, and the
+  // product stays an exact integer for the Stage 0 bridge.
+  let index: usize = 0;
+  while (index < nodes.length) {
+    nodes[index].number = tokens[start].offset * 4194304 + index;
+    index = index + 1;
+  }
   return ExpressionTree({ nodes, root });
 }
 
