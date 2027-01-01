@@ -1,0 +1,17 @@
+even 0
+odd
+even 2
+odd
+size 7
+size 5
+released first
+tom
+name 0
+no name
+name 2
+refused
+kept 1
+refused 5
+refused
+size 6
+released second
