@@ -27,8 +27,8 @@ import {
   statementFirstTierTailAwaitCount, statementIsFirstTierAwaitLocal,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
-import { isThreadSpawnCall, asyncClosureRefusal, callWritesStruct, closureExpressionBody, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionAwaitsInArguments, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
-import { holdsAsyncClosure, scopeAsyncClosures, scopeStatements } from "./waiting-blocks.zs";
+import { isThreadSpawnCall, asyncClosureRefusal, callWritesStruct, closureExpressionBody, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionAwaitsInArguments, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine, expressionTreeIsSchedulerYieldAwait } from "./async-yield-shape.zs";
+import { holdsAsyncClosure, scopeAsyncClosures, scopeStatements, returnAfterWait } from "./waiting-blocks.zs";
 import {
   fixedArrayShape,
   genericTypeShape,
@@ -4138,12 +4138,12 @@ export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph:
       while (member < modules[moduleIndex].program.aggregates[index].constructors.length) {
         if (holdsAsyncClosure(modules[moduleIndex].program.aggregates[index].constructors[member].body)) {
           let body = copy modules[moduleIndex].program.aggregates[index].constructors[member].body;
+          let changed = returnAfterWaits(graph, inGraph, modules[moduleIndex].program, inout body);
           const unlifted = unliftedClosures(graph, inGraph, body,
             modules[moduleIndex].program.aggregates[index].constructors[member].parameters, threadNames,
             modules[moduleIndex].program.aggregates[index].typeParameters.length > 0);
-          if (scopeAsyncClosures(modules[moduleIndex].program, inout body, unlifted)) {
-            modules[moduleIndex].program.aggregates[index].constructors[member].body = body;
-          }
+          if (scopeAsyncClosures(modules[moduleIndex].program, inout body, unlifted)) changed = true;
+          if (changed) modules[moduleIndex].program.aggregates[index].constructors[member].body = body;
         }
         member = member + 1;
       }
@@ -4194,8 +4194,9 @@ function scopedBody(
   if (!waits && !holdsAsyncClosure(declaration.body)) return Option<StatementArena>.none;
   const threadNames = mainPlacementThreadNames(program);
   let body = copy declaration.body;
+  let changed = returnAfterWaits(graph, inGraph, program, inout body);
   const unlifted = unliftedClosures(graph, inGraph, body, declaration.parameters, threadNames, generic);
-  let changed = scopeAsyncClosures(program, inout body, unlifted);
+  if (scopeAsyncClosures(program, inout body, unlifted)) changed = true;
   if (waits) {
     let scoped = copy declaration;
     let statements = copy body;
@@ -4210,6 +4211,53 @@ function scopedBody(
   }
   if (!changed) return Option<StatementArena>.none;
   return Option.some(body);
+}
+
+// A frame runs the built-in waits that give nothing as statements of their
+// own, so a `return` of one returns after it.
+function returnAfterWaits(
+  in graph: ModuleGraph, inGraph: usize, in program: Program, inout body: StatementArena
+): boolean {
+  let changed = false;
+  const count = body.nodes.length;
+  let index: usize = 0;
+  while (index < count) {
+    if (returnsBuiltInWait(graph, inGraph, program, body.nodes[index])) {
+      returnAfterWait(inout body, index);
+      changed = true;
+    }
+    index = index + 1;
+  }
+  return changed;
+}
+
+// `return await` of `delay(ms)`, `scheduler.yield()`, `task.cancel()`,
+// `scope.close()`, or `scope.cancel()`.
+function returnsBuiltInWait(
+  in graph: ModuleGraph, inGraph: usize, in program: Program, in statement: Statement
+): boolean {
+  if (statement.kind != StatementKind.returnStatement) return false;
+  return match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        if (expressionTreeIsSchedulerYieldAwait(program, tree, tree.root)) return true;
+        const root = view tree.nodes[tree.root];
+        if (root.kind != ExpressionKind.awaitExpression || root.children.length != 1) return false;
+        const call = view tree.nodes[root.children[0]];
+        if (call.kind != ExpressionKind.callExpression || call.children.length == 0) return false;
+        const callee = view tree.nodes[call.children[0]];
+        if (callee.kind == ExpressionKind.identifierExpression) {
+          return isImportedStandardBinding(program, "std/time", "delay", callee.value);
+        }
+        if (callee.kind != ExpressionKind.memberExpression || callee.children.length != 1
+          || (callee.value != "cancel" && callee.value != "close")) return false;
+        const owner = resolvedExpressionType(graph, inGraph, tree, callee.children[0]);
+        return stringStartsWith(owner, "Task<") || isImportedStandardBinding(program, "std/async", "TaskScope", owner);
+      }
+      none => false;
+    }
+    none => false;
+  };
 }
 
 // An await in `main` blocks its thread, unless something in it needs a frame.

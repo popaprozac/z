@@ -1,0 +1,9 @@
+note 1 2
+note 1 5
+2 5
+dropped note 1
+4
+plain
+job 1
+farewell
+end

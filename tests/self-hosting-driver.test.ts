@@ -4225,6 +4225,37 @@ test("checks calls to sleep and delay natively", () => {
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "done\n");
 });
 
+test("asks for a direct await on calls that only wait natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const before = `import { delay } from "std/time";
+import { thread } from "std/thread";
+import { TaskScope } from "std/async";
+import { AsyncGenerator } from "std/iteration";
+async function one(): i32 { await delay(1); return 1; }
+async function items(): AsyncGenerator<i32> { yield 1; }
+`;
+  const cases: [string, string, string][] = [
+    ["function main(): i32 { const work = thread.spawn(move (): i32 => 1); work.cancel(); return 0; }", "7:75", "Task.cancel"],
+    ["function main(): i32 { const work = thread.spawn(move (): i32 => 1); const left = work.cancel(); return 0; }",
+      "7:88", "Task.cancel"],
+    ["async function main(): i32 { const work = task one(); const stop = task work.cancel(); return 0; }",
+      "7:78", "Task.cancel"],
+    ["function main(): i32 { const jobs = new TaskScope(); jobs.cancel(); return 0; }", "7:59", "TaskScope.cancel"],
+    ["function main(): i32 { const jobs = new TaskScope(); const left = jobs.close(); return 0; }",
+      "7:72", "TaskScope.close"],
+    ["async function main(): i32 { let steps = items(); const next = task steps.next(); return 0; }",
+      "7:75", "AsyncGenerator.next"],
+  ];
+  cases.forEach(([program, place, call], position) => {
+    const input = resolve(directory, `direct-await-${position}.zs`);
+    writeFileSync(input, `${before}${program}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}:${place}: error[Z0702]: ${call} requires direct await: `
+      + "write `await` before it, inside an async function"), check.stderr);
+  });
+});
+
 test("makes oneshot channels natively", () => {
   const { directory, driver } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
@@ -5007,7 +5038,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n");
   const board = [
     "@thread(main) class Board { lines: Array<String>; function clear(inout this): void { this.lines.clear(); } }",
-    "@thread(main) async function clearBoard(board: Board): void { await delay(1); let changed = board; changed.clear(); }",
+    // Starting the job runs main's ready work, so this wait must outlast that.
+    "@thread(main) async function clearBoard(board: Board): void { await delay(50); let changed = board; changed.clear(); }",
     "@thread(main) function ping(): void {}",
     "@thread(main) function run(): void { const board = new Board({ lines: Array<String>(text(1), text(2)) }); const tasks = new TaskScope(); tasks.schedule(thread.main, async move (): void => { await clearBoard(board); }); show(board); }",
     "function main(): i32 { run(); return 0; }",
@@ -5053,10 +5085,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /main\.zs:10: this changes "lines", which the call at main\.zs:20 is still reading/],
     // Main runs what is queued for it while a block's end waits for a worker.
     ["worker-in-a-block", `${board}\n`
-      + "@thread(main) function show(board: Board): void { for (const line of board.lines) { if (line.byteLength > 0) { const worker = thread.spawn(async move (): i32 => { await delay(40); await ping(); return 1; }); } console.log(line); } }",
+      + "@thread(main) function show(board: Board): void { for (const line of board.lines) { if (line.byteLength > 0) { const worker = thread.spawn(async move (): i32 => { await delay(200); await ping(); return 1; }); } console.log(line); } }",
       /main\.zs:20: this changes "lines", which the loop at main\.zs:25 is still reading/],
     ["worker-in-a-called-function", `${board}\n`
-      + "@thread(main) function wait(): void { const worker = thread.spawn(async move (): i32 => { await delay(40); await ping(); return 1; }); }\n"
+      + "@thread(main) function wait(): void { const worker = thread.spawn(async move (): i32 => { await delay(200); await ping(); return 1; }); }\n"
       + "@thread(main) function show(board: Board): void { for (const line of board.lines) { wait(); console.log(line); } }",
       /main\.zs:20: this changes "lines", which the loop at main\.zs:26 is still reading/],
     // Releasing an object runs its `deinit`, and making one its constructor.
@@ -5183,6 +5215,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(waitingReleases.status, 0, waitingReleases.stderr);
   assert.equal(waitingReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-block-releases.txt"), "utf8"));
+  const returnedWaits = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-returned-waits.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(returnedWaits.status, 0, returnedWaits.stderr);
+  assert.equal(returnedWaits.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-returned-waits.txt"), "utf8"));
+  const constructorAsyncClosures = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-constructor-async-closures.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(constructorAsyncClosures.status, 0, constructorAsyncClosures.stderr);
+  assert.equal(constructorAsyncClosures.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-constructor-async-closures.txt"), "utf8"));
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {

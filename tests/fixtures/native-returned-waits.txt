@@ -1,0 +1,12 @@
+drop what a timer kept
+drop what a yield kept
+drop a task
+drop a local
+drop the second task
+drop the first task
+drop a block's local
+drop a scope's job
+a job ran
+drop a method's task
+own 4
+drop a closure's task

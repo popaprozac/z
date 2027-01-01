@@ -30788,16 +30788,16 @@ function collectLiftedOperations(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
+  in body: StatementArena,
   in ownerName: String,
   inout lifted: Array<FunctionDeclaration>
 ): void throws String {
   let statementIndex: usize = 0;
-  for (const statement of declaration.body.nodes) {
+  for (const statement of body.nodes) {
     statementIndex = statementIndex + 1;
     match (in statement.expression) {
       some(syntax) => match (in syntax.tree) {
-        some(tree) => try collectLiftedTreeClosures(program, importedTypes, evidence, declaration, ownerName,
+        some(tree) => try collectLiftedTreeClosures(program, importedTypes, evidence, body, ownerName,
           statementIndex - 1, tree, inout lifted);
         none => {}
       }
@@ -30805,7 +30805,7 @@ function collectLiftedOperations(
     }
     match (in statement.secondExpression) {
       some(syntax) => match (in syntax.tree) {
-        some(tree) => try collectLiftedTreeClosures(program, importedTypes, evidence, declaration, ownerName,
+        some(tree) => try collectLiftedTreeClosures(program, importedTypes, evidence, body, ownerName,
           statementIndex - 1, tree, inout lifted);
         none => {}
       }
@@ -30870,7 +30870,7 @@ function collectLiftedTreeClosures(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
-  in declaration: FunctionDeclaration,
+  in body: StatementArena,
   in ownerName: String,
   statement: usize,
   in tree: ExpressionTree,
@@ -30914,7 +30914,7 @@ function collectLiftedTreeClosures(
     // The frame function is a free function: a block that needs `this`
     // keeps the earlier limit.
     if (closureCapturesReceiver(evidence, node.offset)) continue;
-    const captures = try liftedOperationCaptures(program, importedTypes, evidence, declaration.body,
+    const captures = try liftedOperationCaptures(program, importedTypes, evidence, body,
       ownerName, statement, tree, index);
     let modes = valueCaptureModes(captures.length);
     let forwarded = Array<Parameter>();
@@ -30923,7 +30923,7 @@ function collectLiftedTreeClosures(
       if (!reusableClosureFrameParameters(evidence, tree, index, captures, inout modes, inout forwarded)) continue;
       name = liftedClosureName(node.offset);
     }
-    const operation = liftedClosureDeclaration(program, evidence, declaration.body, tree, index, captures,
+    const operation = liftedClosureDeclaration(program, evidence, body, tree, index, captures,
       modes, forwarded, name);
     // The body already runs on its caller's executor: one that places work
     // elsewhere keeps its own tier. A worker it spawns runs on its own thread
@@ -45005,7 +45005,7 @@ function appendLoweredProgram(
   let lifted = Array<FunctionDeclaration>();
   for (const declaration of program.functions) {
     try collectLiftedWorkers(program, liftingTypes, evidence, declaration.body, declaration.name, inout lifted);
-    try collectLiftedOperations(program, liftingTypes, evidence, declaration, declaration.name, inout lifted);
+    try collectLiftedOperations(program, liftingTypes, evidence, declaration.body, declaration.name, inout lifted);
   }
   // A closure written in a method lifts the same way. A generic aggregate's
   // methods are checked per instance, so theirs keep the earlier limit.
@@ -45015,17 +45015,20 @@ function appendLoweredProgram(
       if (method.typeParameters.length > 0) continue;
       const methodOwner = semanticMethodOwnerName(aggregate.name, method.name);
       try collectLiftedWorkers(program, liftingTypes, evidence, method.body, methodOwner, inout lifted);
-      try collectLiftedOperations(program, liftingTypes, evidence, method, methodOwner, inout lifted);
+      try collectLiftedOperations(program, liftingTypes, evidence, method.body, methodOwner, inout lifted);
     }
-    // A constructor spawns workers as any synchronous function does.
+    // A constructor spawns workers and keeps closures as any synchronous
+    // function does.
     for (const initializer of aggregate.constructors) {
       const constructorOwner = semanticMethodOwnerName(aggregate.name, initializer.name);
       try collectLiftedWorkers(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
+      try collectLiftedOperations(program, liftingTypes, evidence, initializer.body, constructorOwner, inout lifted);
     }
     match (in aggregate.deinitializer) {
       some(finalizer) => {
         const finalizerOwner = semanticMethodOwnerName(aggregate.name, "deinit");
         try collectLiftedWorkers(program, liftingTypes, evidence, finalizer.body, finalizerOwner, inout lifted);
+        try collectLiftedOperations(program, liftingTypes, evidence, finalizer.body, finalizerOwner, inout lifted);
       }
       none => {}
     }

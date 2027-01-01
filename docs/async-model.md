@@ -216,6 +216,8 @@ race, and `control.requestCancel()` requests cancellation of that one operation
 without taking join ownership from the scope. `new TaskScope()` exposes the same mechanism directly. Explicit
 `await taskScope.close()` or `await taskScope.cancel()` creates an earlier
 boundary; return and throw still close or cancel an owned scope automatically.
+These calls, `task.cancel()`, and an async generator's `next()` only mean
+something directly under `await`, so anywhere else they are refused (`Z0702`).
 The dynamic tier accepts synchronous `(): void` and explicitly async
 `async (): void` work. Both forms are nonthrowing: an async operation handles
 fallible children locally with `attempt await` because its synchronous
