@@ -1928,6 +1928,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "}",
       "async function main(): i32 { await twice<i32>(1); return 0; }",
     ], "4:13", "a suspending async closure in generic code is not executable in the native compiler yet"],
+    [[
+      "struct Point { x: i32; }",
+      "async function read(in point: Point): i32 { return point.x; }",
+      "async function twice<T>(value: T): i32 {",
+      "  const once = async (): i32 => await read(Point({ x: 2 }));",
+      "  return await once();",
+      "}",
+      "async function main(): i32 { return await twice<i32>(1); }",
+    ], "4:16", "a suspending async closure in generic code is not executable in the native compiler yet"],
   ] as const) {
     writeFileSync(awaitLimit, `${source.join("\n")}\n`);
     const rejection = spawnSync(driver, ["run", awaitLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -4895,6 +4904,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(expressionTypes.status, 0, expressionTypes.stderr);
   assert.equal(expressionTypes.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-expression-types.txt"), "utf8"));
+  // What an awaited call is lent, a struct written there or the Slice of a
+  // list, lasts until the call is done in every form an async function takes.
+  const lentStructs = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-lent-await-structs.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(lentStructs.status, 0, lentStructs.stderr);
+  assert.equal(lentStructs.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-lent-await-structs.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,

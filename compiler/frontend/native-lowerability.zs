@@ -27,7 +27,7 @@ import {
   statementFirstTierTailAwaitCount, statementIsFirstTierAwaitLocal,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
-import { isThreadSpawnCall, asyncClosureRefusal, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
+import { isThreadSpawnCall, asyncClosureRefusal, callWritesStruct, closureExpressionBody, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
 import { holdsAsyncClosure, scopeAsyncClosures, scopeStatements } from "./waiting-blocks.zs";
 import {
   fixedArrayShape,
@@ -3999,7 +3999,8 @@ function refuseUnframedAsyncClosuresIn(
               "a closure that yields is not executable in the native compiler yet; write a generator function",
               node.line, node.column, 1);
           }
-          if (!asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+          if (!asyncClosureBodyRunsAsFrame(tree, closure - 1)
+            && !(generic && closureLendsMadeValue(graph, moduleIndex, tree, closure - 1))) continue;
           try refuseStoredBorrowingClosures(path, moduleIndex, graph, body, node.statements);
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
@@ -4022,6 +4023,30 @@ function refuseUnframedAsyncClosuresIn(
     }
     none => {}
   }
+}
+
+// Whether the call that an async expression closure awaits is lent a struct
+// written there, or a Slice: the closure needs a frame to keep it in.
+function closureLendsMadeValue(in graph: ModuleGraph, moduleIndex: usize, in tree: ExpressionTree, closure: usize): boolean {
+  if (tree.nodes[closure].labels.length < 4 || tree.nodes[closure].labels[3] != "async"
+    || tree.nodes[closure].labels[2] != "expression") return false;
+  let call = closureExpressionBody(tree, closure);
+  while ((tree.nodes[call].kind == ExpressionKind.awaitExpression || tree.nodes[call].kind == ExpressionKind.tryExpression)
+    && tree.nodes[call].children.length == 1) {
+    call = tree.nodes[call].children[0];
+  }
+  for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
+    if (resolution.offset != tree.nodes[call].offset || !resolution.asynchronous) continue;
+    let argument: usize = 1;
+    while (argument < tree.nodes[call].children.length && argument <= resolution.parameterTypes.length
+      && argument <= resolution.parameterModes.length) {
+      const taken = transparentTypeName(graph.modules, moduleIndex, resolution.parameterTypes[argument - 1]);
+      if (resolution.parameterModes[argument - 1] == "in"
+        && (callWritesStruct(tree, tree.nodes[call].children[argument]) || typeUsesGeneric(taken, "Slice"))) return true;
+      argument = argument + 1;
+    }
+  }
+  return false;
 }
 
 // Whether `name` is a view that a frame can keep: a pointer to a value that

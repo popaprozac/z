@@ -648,7 +648,8 @@ function hoppedPlacementTree(in tree: ExpressionTree, in threadNames: Array<Stri
 }
 
 // An async `thread.spawn` worker body runs as a lifted general frame unless it
-// is one terminal `return await f()` whose operands do not suspend first.
+// is one terminal `return await f()` whose operands do not suspend first and
+// include no struct written there, which needs a frame to lie in.
 export function threadWorkerNeedsFrame(in arena: StatementArena, in statements: Array<usize>): boolean {
   if (statements.length != 1) return true;
   const only = view arena.nodes[statements[0]];
@@ -659,7 +660,7 @@ export function threadWorkerNeedsFrame(in arena: StatementArena, in statements: 
         const root = view tree.nodes[tree.root];
         if (root.kind != ExpressionKind.awaitExpression) return true;
         for (const child of root.children) {
-          if (operandSuspends(tree, child)) return true;
+          if (operandSuspends(tree, child) || callPassesStruct(tree, child)) return true;
         }
         return false;
       }
@@ -1115,8 +1116,9 @@ function blockPlacingWorkerExpressions(inout body: StatementArena, in threadName
 
 // The outermost closures written as an expression in a value that need a
 // block: a worker that holds a `try`, an async one that places work on
-// thread.main, and any async closure with an await that may not run, whose
-// scope (waiting-blocks.zs) only a statement can run ahead of.
+// thread.main or only awaits a call that is passed a struct written there, and
+// any async closure with an await that may not run, whose scope
+// (waiting-blocks.zs) only a statement can run ahead of.
 function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Array<usize> {
   let workers = Array<usize>();
   match (in value) {
@@ -1137,7 +1139,8 @@ function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadN
             if (node.kind == ExpressionKind.closureExpression && node.labels.length >= 4
               && node.labels[2] == "expression"
               && (treeHoldsTry(tree, node.children[node.children.length - 1])
-                || (node.labels[3] == "async" && treePlacesWork(tree, node.children[node.children.length - 1])))) {
+                || (node.labels[3] == "async" && (treePlacesWork(tree, node.children[node.children.length - 1])
+                  || awaitPassesStruct(tree, node.children[node.children.length - 1]))))) {
               workers.push(closure);
               continue;
             }
@@ -2126,7 +2129,8 @@ export function functionUsesGeneralFrame(
 // body, or an expression body that holds a `try` or an await other than a
 // whole `await f()` or `try await f()`, which runs as `{ return <body>; }`.
 // So does one that passes a field or an element: only a frame can keep the
-// object it lies in.
+// object it lies in. Lowering, which knows the types, adds those that lend a
+// value made for the call (closureRunsAsFrame).
 export function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: usize): boolean {
   const node = view tree.nodes[closure];
   if (node.labels.length < 4 || node.labels[3] != "async") return false;
@@ -2152,6 +2156,28 @@ export function asyncClosureBodyRunsAsFrame(in tree: ExpressionTree, closure: us
     return treeSuspendsOrTries(tree, call);
   }
   return treeSuspendsOrTries(tree, body);
+}
+
+// `Name({ … })`, a struct written where it is used.
+export function callWritesStruct(in tree: ExpressionTree, index: usize): boolean {
+  const node = view tree.nodes[index];
+  return node.kind == ExpressionKind.callExpression && node.children.length == 2
+    && tree.nodes[node.children[1]].kind == ExpressionKind.objectExpression;
+}
+
+function awaitPassesStruct(in tree: ExpressionTree, index: usize): boolean {
+  return tree.nodes[index].kind == ExpressionKind.awaitExpression && tree.nodes[index].children.length == 1
+    && callPassesStruct(tree, tree.nodes[index].children[0]);
+}
+
+function callPassesStruct(in tree: ExpressionTree, call: usize): boolean {
+  if (tree.nodes[call].kind != ExpressionKind.callExpression) return false;
+  let argument: usize = 1;
+  while (argument < tree.nodes[call].children.length) {
+    if (callWritesStruct(tree, tree.nodes[call].children[argument])) return true;
+    argument = argument + 1;
+  }
+  return false;
 }
 
 // An expression-bodied closure's body: its child after the parameters.

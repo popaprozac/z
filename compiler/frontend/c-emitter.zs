@@ -3218,6 +3218,10 @@ function appendAsyncTailChildArgument(
     expressionIndex
   );
   if (borrowed) {
+    // Lowering gives a function that lends one the general frame.
+    if (declaration.expressions[expressionIndex].kind == LoweredExpressionKind.borrowedTemporary) {
+      throw "an awaited call is lent a value that its caller's frame has no place for";
+    }
     match (storedParameter) {
       some(parameter) => {
         if (
@@ -15007,9 +15011,7 @@ function appendYieldFrameSpawn(
   appendYieldFrameHoldReleases(inout output, declaration, expression, depth);
   appendIndent(inout output, depth);
   output.append(`if (${slot}.task != NULL) abort();\n`);
-  if (!(spawned.labels.length > 0 && spawned.labels[0] == "method")) {
-    try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
-  }
+  try appendYieldFrameBorrowTemporaries(inout output, program, declaration, statementIndex, expression, depth, false);
   appendIndent(inout output, depth);
   if (yieldFrameChannelSends(spawned)) {
     output.append(`${slot} = `);
@@ -15025,14 +15027,10 @@ function appendYieldFrameSpawn(
     let argument: usize = 0;
     while (argument < method.children.length) {
       output.append(", ");
-      const labelIndex = argument + 2;
-      const borrowed = argument > 0 && method.labels.length > labelIndex
-        && (method.labels[labelIndex] == "in" || method.labels[labelIndex] == "inout" || method.labels[labelIndex] == "out");
+      const borrowed = argument > 0 && yieldFrameArgumentBorrowed(method, argument);
       if (borrowed) {
-        if (!yieldFrameLendsPlace(program, declaration, method.children[argument], childType.parameters[argument - 1].type)) {
-          throw "native async frame method borrows require named storage in this tier";
-        }
-        try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], true);
+        try appendYieldFrameLentArgument(inout output, program, declaration, statementIndex, expression, argument,
+          childType.parameters[argument - 1].type, true);
       } else try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], false);
       argument = argument + 1;
     }
@@ -15249,9 +15247,28 @@ function yieldFrameChildFunctionType(
   throw "native yield frame lost its child callable signature";
 }
 
-function yieldFrameArgumentBorrowed(in expression: LoweredExpression, argument: usize): boolean {
-  if (expression.labels.length < argument) return false;
-  const mode = view expression.labels[argument - 1];
+// The call whose arguments an awaited call or task gets: a method's is the
+// await's own child.
+function yieldFrameStartedCall(in declaration: LoweredFunction, expression: usize): usize {
+  const started = view declaration.expressions[expression];
+  if (started.labels.length > 0 && started.labels[0] == "method" && started.children.length == 1) {
+    return started.children[0];
+  }
+  return expression;
+}
+
+function yieldFrameArgumentMode(in call: LoweredExpression, argument: usize): String {
+  // An Objective-C message takes its objects and numbers as they are.
+  if (call.kind == LoweredExpressionKind.objectiveCMessageCall) return "";
+  let label = argument - 1;
+  // A method call names its receiver's kind, mode and type first.
+  if (call.kind == LoweredExpressionKind.methodCall) label = argument + 2;
+  if (label >= call.labels.length) return "";
+  return copy call.labels[label];
+}
+
+function yieldFrameArgumentBorrowed(in call: LoweredExpression, argument: usize): boolean {
+  const mode = yieldFrameArgumentMode(call, argument);
   return mode == "in" || mode == "inout" || mode == "out";
 }
 
@@ -15398,29 +15415,42 @@ function appendYieldFrameChildArguments(
   while (argument < call.children.length) {
     output.append(", ");
     const value = call.children[argument];
-    if (!yieldFrameArgumentBorrowed(call, argument)) {
-      try appendYieldFrameArgument(inout output, declaration, expression, value, false);
-    } else if (yieldFrameLendsPlace(program, declaration, value, childType.parameters[argument - 1].type)) {
-      try appendYieldFrameArgument(inout output, declaration, expression, value, true);
-    } else if ((spawn || call.labels[argument - 1] != "in") && !yieldFrameLendsSlice(declaration, value)) {
-      throw "native async frame borrows of temporaries are executable only for `in` arguments of awaited calls";
-    } else {
-      output.append("&");
-      const temporary = yieldFrameBorrowTemporaryName(statementIndex, argument);
-      appendAsyncFrameBindingName(inout output, declaration, temporary);
-    }
+    if (yieldFrameArgumentBorrowed(call, argument)) {
+      try appendYieldFrameLentArgument(inout output, program, declaration, statementIndex, expression, argument,
+        childType.parameters[argument - 1].type, spawn);
+    } else try appendYieldFrameArgument(inout output, declaration, expression, value, false);
     argument = argument + 1;
   }
+}
+
+// What the child borrows: the place itself, or the value the frame keeps.
+function appendYieldFrameLentArgument(
+  inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
+  statementIndex: usize, expression: usize, argument: usize, in type: LoweredType, spawn: boolean
+): void throws String {
+  const call = view declaration.expressions[yieldFrameStartedCall(declaration, expression)];
+  const value = call.children[argument];
+  if (yieldFrameLendsPlace(program, declaration, value, type)) {
+    try appendYieldFrameArgument(inout output, declaration, expression, value, true);
+    return;
+  }
+  if ((spawn || yieldFrameArgumentMode(call, argument) != "in") && !yieldFrameLendsSlice(declaration, value)) {
+    throw "native async frame borrows of temporaries are executable only for `in` arguments of awaited calls";
+  }
+  output.append("&");
+  const temporary = yieldFrameBorrowTemporaryName(statementIndex, argument);
+  appendAsyncFrameBindingName(inout output, declaration, temporary);
 }
 
 function appendYieldFrameBorrowTemporaries(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   statementIndex: usize, expression: usize, depth: usize, release: boolean
 ): void throws String {
-  const call = view declaration.expressions[expression];
-  if (yieldFrameAwaitsStream(call) || yieldFrameAwaitsWorker(call) || yieldFrameAwaitsScope(call)
-    || yieldFrameAwaitsChannel(call)) return;
+  const started = view declaration.expressions[expression];
+  if (yieldFrameAwaitsStream(started) || yieldFrameAwaitsWorker(started) || yieldFrameAwaitsScope(started)
+    || yieldFrameAwaitsChannel(started)) return;
   const functionType = try yieldFrameChildFunctionType(program, declaration, expression);
+  const call = view declaration.expressions[yieldFrameStartedCall(declaration, expression)];
   let argument: usize = 1;
   while (argument < call.children.length) {
     const value = call.children[argument];
@@ -15535,9 +15565,7 @@ function appendYieldFrameAwait(
     let argument: usize = 0;
     while (argument < method.children.length) {
       output.append(", ");
-      const labelIndex = argument + 2;
-      const borrowed = !message && argument > 0 && method.labels.length > labelIndex
-        && (method.labels[labelIndex] == "in" || method.labels[labelIndex] == "inout" || method.labels[labelIndex] == "out");
+      const borrowed = argument > 0 && yieldFrameArgumentBorrowed(method, argument);
       // A consuming method call moves this frame's own receiver out of it.
       let receiver = method.children[argument];
       if (declaration.expressions[receiver].kind == LoweredExpressionKind.moveValue
@@ -15549,10 +15577,8 @@ function appendYieldFrameAwait(
       if (movesOwnReceiver) {
         output.append(`(${receiverGuard} = false, self)`);
       } else if (borrowed) {
-        if (!yieldFrameLendsPlace(program, declaration, method.children[argument], childType.parameters[argument - 1].type)) {
-          throw "native async frame method borrows require named storage in this tier";
-        }
-        try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], true);
+        try appendYieldFrameLentArgument(inout output, program, declaration, statementIndex, expression, argument,
+          childType.parameters[argument - 1].type, false);
       } else try appendYieldFrameArgument(inout output, declaration, expression, method.children[argument], false);
       argument = argument + 1;
     }
@@ -17219,10 +17245,11 @@ function appendYieldFrameHelpers(
         && !yieldFrameAwaitsWorker(source.expressions[awaitedCall])
         && !yieldFrameAwaitsScope(source.expressions[awaitedCall])) {
         const childType = try yieldFrameChildFunctionType(program, source, awaitedCall);
+        const call = view source.expressions[yieldFrameStartedCall(source, awaitedCall)];
         let argument: usize = 1;
-        while (argument < source.expressions[awaitedCall].children.length) {
-          if (yieldFrameArgumentBorrowed(source.expressions[awaitedCall], argument)
-            && !yieldFrameLendsPlace(program, source, source.expressions[awaitedCall].children[argument],
+        while (argument < call.children.length) {
+          if (yieldFrameArgumentBorrowed(call, argument)
+            && !yieldFrameLendsPlace(program, source, call.children[argument],
               childType.parameters[argument - 1].type)) {
             const borrowName = yieldFrameBorrowTemporaryName(borrowStatement, argument);
             const borrowType = copy childType.parameters[argument - 1].type;
@@ -17240,11 +17267,10 @@ function appendYieldFrameHelpers(
     // The Slices a spawn site lends its child live there too.
     for (const site of spawnSites) {
       const spawned = yieldFrameSpawnExpression(source, site);
-      if (source.expressions[spawned].labels.length > 0 && source.expressions[spawned].labels[0] == "method") continue;
+      const call = view source.expressions[yieldFrameStartedCall(source, spawned)];
       let argument: usize = 1;
-      while (argument < source.expressions[spawned].children.length) {
-        if (yieldFrameArgumentBorrowed(source.expressions[spawned], argument)
-          && yieldFrameLendsSlice(source, source.expressions[spawned].children[argument])) {
+      while (argument < call.children.length) {
+        if (yieldFrameArgumentBorrowed(call, argument) && yieldFrameLendsSlice(source, call.children[argument])) {
           const childType = try yieldFrameChildFunctionType(program, source, spawned);
           const borrowName = yieldFrameBorrowTemporaryName(site, argument);
           const borrowType = copy childType.parameters[argument - 1].type;
@@ -17263,10 +17289,11 @@ function appendYieldFrameHelpers(
         || yieldFrameAwaitsChannel(declaration.expressions[moved])) continue;
       const virtual = yieldFrameHoistedState(declaration, site);
       const childType = try yieldFrameChildFunctionType(program, declaration, moved);
+      const call = copy declaration.expressions[yieldFrameStartedCall(declaration, moved)];
       let argument: usize = 1;
-      while (argument < declaration.expressions[moved].children.length) {
-        if (yieldFrameArgumentBorrowed(declaration.expressions[moved], argument)
-          && !yieldFrameLendsPlace(program, declaration, declaration.expressions[moved].children[argument],
+      while (argument < call.children.length) {
+        if (yieldFrameArgumentBorrowed(call, argument)
+          && !yieldFrameLendsPlace(program, declaration, call.children[argument],
             childType.parameters[argument - 1].type)) {
           const borrowName = yieldFrameBorrowTemporaryName(virtual, argument);
           const borrowType = copy childType.parameters[argument - 1].type;
