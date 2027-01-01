@@ -1,0 +1,18 @@
+seek first
+next 1
+gone first
+find first
+replaced 5
+find fifth
+element 1
+ask <third> 5
+struct 5
+find plain
+find third
+main 2
+no third
+find third
+arrow 6
+gone fifth
+gone fourth
+gone third

@@ -3297,6 +3297,9 @@ function appendAsyncTailChildStart(
   waitingState: usize,
   depth: usize
 ): void throws String {
+  // The child takes its arguments as it starts, so what they hold while they
+  // are worked out is released right after.
+  try appendBorrowedTemporaryInitializers(inout output, declaration, tailExpressionIndex, depth);
   appendIndent(inout output, depth);
   output.append("frame->child = ");
   if (tailAwait.kind == LoweredExpressionKind.threadAwait) {
@@ -3392,6 +3395,7 @@ function appendAsyncTailChildStart(
   }
   }
   output.append(");\n");
+  appendBorrowedTemporaryCleanups(inout output, declaration, tailExpressionIndex, depth);
   appendIndent(inout output, depth);
   output.append("if (frame->child.task == NULL) abort();\n");
   appendIndent(inout output, depth);
