@@ -135,7 +135,6 @@ import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
 import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, expressionResolutionIndex, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, recordNodeType, savedNodeType, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
 import {
-  collectionMethodSignature,
   numericBitsType,
   sourceCollectionTypeName,
   throwingGeneratorHandleType,
@@ -5238,15 +5237,7 @@ function lowerBindingType(
     some(expression) => match (in expression.tree) {
       some(tree) => {
         const root = tree.root;
-        match (staticallyResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          arena,
-          ownerName,
-          tree,
-          root
-        )) {
+        match (resolvedExpressionTypeName(evidence, tree, root)) {
           some(typeName) => return try lowerModuleTypeName(
             program,
             importedTypes,
@@ -8877,7 +8868,7 @@ function returnedThisFieldNeedsTransfer(
   in tree: ExpressionTree,
   index: usize
 ): boolean {
-  match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+  match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(typeName) => {
       match (attempt lowerModuleTypeName(program, importedTypes, typeName)) {
         success(type) => return moduleTypeNeedsCleanup(program, importedTypes, type);
@@ -9114,7 +9105,7 @@ function holdForeignTemporary(
   // `c ? a : b` moves the name it picks, so its value is the caller's too.
   if (tree.nodes[made].kind != ExpressionKind.callExpression
     && tree.nodes[made].kind != ExpressionKind.conditionalExpression) return value;
-  const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, made)) {
+  const typeName = match (resolvedExpressionTypeName(evidence, tree, made)) {
     some(name) => name;
     none => return value;
   };
@@ -9288,7 +9279,7 @@ function placeOwnerRead(
     const parent = place;
     node = tree.nodes[node].children[0];
     place = output[place].children[0];
-    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, node)) {
+    match (resolvedExpressionTypeName(evidence, tree, node)) {
       some(resolved) => {
         // What a view names is lent already, by rules of its own.
         if (stringStartsWith(resolved, "view ")) return owner;
@@ -12836,7 +12827,7 @@ function holdLentPlace(
   if (mode != "inout" && mode != "out" && readsReplaceablePlace(output, value)) {
     const lent = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
       && tree.nodes[input].children.length == 1 ? tree.nodes[input].children[0] : input;
-    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, lent)) {
+    match (resolvedExpressionTypeName(evidence, tree, lent)) {
       some(resolved) => {
         if (stringStartsWith(resolved, "view ")) return value;
         const type = try lowerModuleTypeName(program, importedTypes, resolved);
@@ -12871,7 +12862,7 @@ function holdAwaitedPlace(
   if (mode != "inout" && mode != "out" && readsReplaceablePlace(output, value)) {
     const lent = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
       && tree.nodes[input].children.length == 1 ? tree.nodes[input].children[0] : input;
-    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, lent)) {
+    match (resolvedExpressionTypeName(evidence, tree, lent)) {
       some(resolved) => {
         if (stringStartsWith(resolved, "view ")) return value;
         const type = try lowerModuleTypeName(program, importedTypes, resolved);
@@ -13017,7 +13008,7 @@ function widenedHandleSource(
   if (narrowed < evidence.expressionResolutions.length) {
     actualName = copy evidence.expressionResolutions[narrowed].typeName;
   } else {
-    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, source)) {
+    match (resolvedExpressionTypeName(evidence, tree, source)) {
       some(name) => actualName = name;
       none => return Option<LoweredType>.none;
     }
@@ -13188,20 +13179,19 @@ function expressionIsText(
     && (tree.nodes[input].value == "copy" || tree.nodes[input].value == "move")) {
     return expressionIsText(program, importedTypes, evidence, tree, tree.nodes[input].children[0]);
   }
-  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
+  return match (resolvedExpressionTypeName(evidence, tree, input)) {
     some(typeName) => typeName == "String";
     none => false;
   };
 }
 
 function expressionIsTextView(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
   input: usize
+
 ): boolean {
-  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
+  return match (resolvedExpressionTypeName(evidence, tree, input)) {
     some(typeName) => typeName == "view String";
     none => false;
   };
@@ -13209,13 +13199,12 @@ function expressionIsTextView(
 
 // Whether an expression gives a view, which C holds as an address.
 function expressionIsPointerView(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
   input: usize
+
 ): boolean {
-  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input)) {
+  return match (resolvedExpressionTypeName(evidence, tree, input)) {
     some(typeName) => isPointerViewTypeName(typeName);
     none => false;
   };
@@ -14213,19 +14202,18 @@ function resolvedObjectiveCMethodName(
 // struct by address, and a struct view (already a pointer, such as a
 // borrowed Option or Map payload) as is.
 function methodReceiverLabel(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
   receiverInput: usize,
   in receiverType: LoweredType
+
 ): String {
   if (receiverType.kind == LoweredTypeKind.foreignObjCType) {
     return tree.nodes[receiverInput].kind == ExpressionKind.identifierExpression
       && tree.nodes[receiverInput].value == "this" ? "nativeHelperSelf" : "nativeHelper";
   }
   if (receiverType.kind == LoweredTypeKind.classType) return "class";
-  match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+  match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
     some(typeName) => {
       if (stringStartsWith(typeName, "view ")) return "viewStruct";
     }
@@ -14303,7 +14291,7 @@ function lowerCxxMethodCall(
   children.push(receiver);
   // A view receiver (for example a borrowed Map value) is a pointer.
   let receiverLabel = "receiver";
-  match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+  match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
     some(receiverType) => {
       if (stringStartsWith(receiverType, "view ")) receiverLabel = "view-receiver";
     }
@@ -14578,13 +14566,7 @@ function lowerObjectiveCMessageCall(
         || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression;
       let viewed = valueIsTextView(output, value);
       if (viewed) requiresProjection = true;
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        argumentInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, argumentInput)) {
         some(argumentType) => {
           if (argumentType == "view String") viewed = true;
           if (argumentType == "String" || viewed) requiresProjection = true;
@@ -15110,7 +15092,7 @@ function labelConsoleFormats(
     let valueType = "";
     if (argument <= parameterTypes.length && !stringStartsWith(parameterTypes[argument - 1], "__z_console_")) {
       valueType = copy parameterTypes[argument - 1];
-    } else match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, tree.nodes[index].children[argument])) {
+    } else match (resolvedExpressionTypeName(evidence, tree, tree.nodes[index].children[argument])) {
       some(resolved) => valueType = move resolved;
       none => {}
     }
@@ -16431,72 +16413,6 @@ function resolvedExpressionTypeName(
   ));
 }
 
-// Native semantic evidence intentionally omits a few expression types that can
-// be recovered without ambiguity from lexical bindings. Lowering needs that
-// recovery for type-directed operators such as String equality; otherwise a
-// borrowed element from readonly Array<String> falls back to a C struct `==`.
-function loweringExpressionTypeName(
-  in program: Program,
-  in evidence: ModuleSemanticEvidence,
-  in tree: ExpressionTree,
-  index: usize
-): Option<String> {
-  match (resolvedExpressionTypeName(evidence, tree, index)) {
-    some(name) => return Option.some(move name);
-    none => {}
-  }
-  if (tree.nodes[index].kind == ExpressionKind.identifierExpression) {
-    const name = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    const offset = tree.nodes[index].offset;
-    return namedValueTypeName(
-      program,
-      evidence,
-      "",
-      name,
-      offset
-    );
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.indexExpression
-    && tree.nodes[index].children.length > 0
-  ) {
-    const owner = tree.nodes[index].children[0];
-    match (loweringExpressionTypeName(program, evidence, tree, owner)) {
-      some(ownerType) => {
-        let container = ownerType;
-        if (stringStartsWith(container, "view ")) {
-          container = container.copyBytes(5, container.byteLength);
-        }
-        if (stringStartsWith(container, "readonly ")) {
-          container = container.copyBytes(9, container.byteLength);
-        }
-        match (genericTypeShape(container)) {
-          some(generic) => if (
-            generic.arguments.length == 1
-            && (generic.base == "Array" || generic.base == "Slice")
-          ) return Option.some(generic.arguments[0].copyBytes(
-            0,
-            generic.arguments[0].byteLength
-          ));
-          none => {}
-        }
-        match (fixedArrayShape(container)) {
-          some(array) => return Option.some(array.elementType.copyBytes(
-            0,
-            array.elementType.byteLength
-          ));
-          none => {}
-        }
-      }
-      none => {}
-    }
-  }
-  return Option<String>.none;
-}
-
 function resolvedMemberReceiverTypeIs(
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
@@ -17366,591 +17282,19 @@ function newExpressionTypeName(
   return copy named;
 }
 
-function staticallyResolvedExpressionTypeName(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in arena: StatementArena,
-  in ownerName: String,
-  in tree: ExpressionTree,
-  index: usize
-): Option<String> {
-  match (resolvedExpressionTypeName(evidence, tree, index)) {
-    some(name) => {
-      if (
-        tree.nodes[index].kind != ExpressionKind.memberExpression
-        || name != tree.nodes[index].value
-      ) return Option.some(move name);
-    }
-    none => {}
-  }
-  if (tree.nodes[index].kind == ExpressionKind.callExpression) {
-    const resolutionIndex = resolvedCallResolutionIndex(
-      evidence,
-      tree,
-      index
-    );
-    if (resolutionIndex < evidence.callResolutions.length) {
-      const resolution = view evidence.callResolutions[resolutionIndex];
-      if (resolution.returnType.byteLength > 0) return Option.some(
-        resolution.returnType.copyBytes(
-        0,
-        resolution.returnType.byteLength
-      ));
-    }
-    if (tree.nodes[index].children.length > 0) {
-      const callee = tree.nodes[index].children[0];
-      if (
-        tree.nodes[callee].kind == ExpressionKind.memberExpression
-        && tree.nodes[callee].children.length == 1
-      ) {
-        const receiver = tree.nodes[callee].children[0];
-        match (staticallyResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          arena,
-          ownerName,
-          tree,
-          receiver
-          )) {
-          some(receiverTypeName) => {
-            const methodName = tree.nodes[callee].value.copyBytes(
-              0,
-              tree.nodes[callee].value.byteLength
-            );
-            const collectionOwnerTypeName = sourceCollectionTypeName(
-              in receiverTypeName
-            );
-            match (collectionMethodSignature(
-              in collectionOwnerTypeName,
-              in methodName
-            )) {
-              some(signature) => {
-                if (signature.returnType.byteLength > 0) {
-                  let returnTypeName = signature.returnType.copyBytes(
-                    0,
-                    signature.returnType.byteLength
-                  );
-                  match (genericTypeShape(collectionOwnerTypeName)) {
-                    some(collection) => if (
-                      collection.base == "Map"
-                      && collection.arguments.length == 2
-                      && methodName == "get"
-                    ) {
-                      const valueTypeName = collection.arguments[1].copyBytes(
-                        0,
-                        collection.arguments[1].byteLength
-                      );
-                      const valueType = attempt lowerModuleTypeName(
-                        program,
-                        importedTypes,
-                        valueTypeName
-                      );
-                      match (valueType) {
-                        success(lowered) => if (
-                          lowered.kind == LoweredTypeKind.classType
-                          || lowered.kind == LoweredTypeKind.foreignObjCType
-                          || lowered.kind == LoweredTypeKind.functionType
-                        ) returnTypeName = `Option<${valueTypeName}>`;
-                        failure(_) => {}
-                      }
-                    }
-                    none => {}
-                  }
-                  return Option.some(move returnTypeName);
-                }
-              }
-              none => {}
-            }
-          }
-          none => {}
-        }
-      }
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.callExpression
-    && (tree.nodes[index].children.length == 3 || tree.nodes[index].children.length == 4)
-  ) {
-    const callee = tree.nodes[index].children[0];
-    if (
-      tree.nodes[callee].kind == ExpressionKind.memberExpression
-      && tree.nodes[callee].value == "connect"
-      && tree.nodes[callee].children.length == 1
-    ) {
-      const namespace = tree.nodes[callee].children[0];
-      if (
-        tree.nodes[namespace].kind == ExpressionKind.identifierExpression
-        && isImportedStandardNamespace(
-          program,
-          "std/objc",
-          tree.nodes[namespace].value
-        )
-      ) return Option.some("objc.Connection");
-    }
-  }
-  if (tree.nodes[index].kind == ExpressionKind.newExpression) {
-    return Option.some(newExpressionTypeName(evidence, tree, index));
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.callExpression
-    && tree.nodes[index].children.length == 2
-  ) {
-    const callee = tree.nodes[index].children[0];
-    if (
-      tree.nodes[callee].kind == ExpressionKind.memberExpression
-      && tree.nodes[callee].value == "from"
-      && tree.nodes[callee].children.length == 1
-    ) {
-      const receiver = tree.nodes[callee].children[0];
-      if (
-        tree.nodes[receiver].kind == ExpressionKind.identifierExpression
-        && tree.nodes[receiver].value == "String"
-      ) return Option.some("String");
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.conditionalExpression
-    && tree.nodes[index].children.length == 3
-  ) {
-    const thenInput = tree.nodes[index].children[1];
-    const elseInput = tree.nodes[index].children[2];
-    const thenType = staticallyResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      arena,
-      ownerName,
-      tree,
-      thenInput
-    );
-    const elseType = staticallyResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      arena,
-      ownerName,
-      tree,
-      elseInput
-    );
-    match (thenType) {
-      some(left) => match (elseType) {
-        some(right) => {
-          if (left == right) {
-            return Option.some(left.copyBytes(0, left.byteLength));
-          }
-        }
-        none => {}
-      }
-      none => {}
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.callExpression
-    && tree.nodes[index].children.length == 3
-  ) {
-    const callee = tree.nodes[index].children[0];
-    if (
-      tree.nodes[callee].kind == ExpressionKind.memberExpression
-      && tree.nodes[callee].value == "schedule"
-      && tree.nodes[callee].children.length == 1
-    ) {
-      const receiver = tree.nodes[callee].children[0];
-      match (staticallyResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        arena,
-        ownerName,
-        tree,
-        receiver
-      )) {
-        some(receiverType) => {
-          if (importedAsyncHandleBinding(program, receiverType, "TaskScope")) {
-            return Option.some("TaskControl");
-          }
-        }
-        none => {}
-      }
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.callExpression
-    && tree.nodes[index].children.length == 2
-  ) {
-    const callee = tree.nodes[index].children[0];
-    const closure = tree.nodes[index].children[1];
-    if (
-      tree.nodes[callee].kind == ExpressionKind.memberExpression
-      && tree.nodes[callee].value == "spawn"
-      && tree.nodes[callee].children.length == 1
-      && tree.nodes[closure].kind == ExpressionKind.closureExpression
-      && tree.nodes[closure].labels.length >= 1
-      && tree.nodes[closure].labels[0].byteLength > 0
-    ) {
-      const namespace = tree.nodes[callee].children[0];
-      if (
-        tree.nodes[namespace].kind == ExpressionKind.identifierExpression
-        && isImportedStandardBinding(
-          program,
-          "std/thread",
-          "thread",
-          tree.nodes[namespace].value
-        )
-      ) {
-        if (
-          tree.nodes[closure].labels.length > 1
-          && tree.nodes[closure].labels[1].byteLength > 0
-        ) return Option.some(
-          `Task<${tree.nodes[closure].labels[0]}, ${tree.nodes[closure].labels[1]}>`
-        );
-        return Option.some(`Task<${tree.nodes[closure].labels[0]}>`);
-      }
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.attemptExpression
-    && tree.nodes[index].children.length == 1
-  ) {
-    const attempted = tree.nodes[index].children[0];
-    if (
-      tree.nodes[attempted].kind == ExpressionKind.awaitExpression
-      && tree.nodes[attempted].children.length == 1
-    ) {
-      const task = tree.nodes[attempted].children[0];
-      match (staticallyResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        arena,
-        ownerName,
-        tree,
-        task
-      )) {
-        some(taskTypeName) => match (genericTypeShape(taskTypeName)) {
-          some(generic) => {
-            if (
-              generic.base == "Task"
-              && generic.arguments.length == 2
-            ) return Option.some(
-              `Result<${generic.arguments[0]}, ${generic.arguments[1]}>`
-            );
-          }
-          none => {}
-        }
-        none => {}
-      }
-    }
-    const resolutionIndex = resolvedCallResolutionIndex(
-      evidence,
-      tree,
-      attempted
-    );
-    if (resolutionIndex < evidence.callResolutions.length) {
-      const resolution = view evidence.callResolutions[resolutionIndex];
-      if (resolution.errorType.byteLength > 0) return Option.some(
-        `Result<${resolution.returnType}, ${resolution.errorType}>`
-      );
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.tryExpression
-    && tree.nodes[index].children.length == 1
-  ) {
-    const attempted = tree.nodes[index].children[0];
-    if (
-      tree.nodes[attempted].kind == ExpressionKind.awaitExpression
-      && tree.nodes[attempted].children.length == 1
-    ) {
-      const task = tree.nodes[attempted].children[0];
-      match (staticallyResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        arena,
-        ownerName,
-        tree,
-        task
-      )) {
-        some(taskTypeName) => match (genericTypeShape(taskTypeName)) {
-          some(generic) => {
-            if (
-              generic.base == "Task"
-              && generic.arguments.length == 2
-            ) return Option.some(generic.arguments[0].copyBytes(
-              0,
-              generic.arguments[0].byteLength
-            ));
-          }
-          none => {}
-        }
-        none => {}
-      }
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.awaitExpression
-    && tree.nodes[index].children.length == 1
-  ) {
-    const task = tree.nodes[index].children[0];
-    match (staticallyResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      arena,
-      ownerName,
-      tree,
-      task
-    )) {
-      some(taskTypeName) => match (genericTypeShape(taskTypeName)) {
-        some(generic) => {
-          if (generic.base == "Task" && generic.arguments.length == 1) {
-            return Option.some(generic.arguments[0].copyBytes(
-              0,
-              generic.arguments[0].byteLength
-            ));
-          }
-        }
-        none => {}
-      }
-      none => {}
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.identifierExpression
-    || tree.nodes[index].kind == ExpressionKind.argumentBindingExpression
-  ) {
-    const name = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    const offset = tree.nodes[index].offset;
-    const named = namedValueTypeName(
-      program,
-      evidence,
-      ownerName,
-      name,
-      offset
-    );
-    match (named) {
-      some(typeName) => return Option.some(move typeName);
-      none => {}
-    }
-    let declaredType = "";
-    let declaredOffset: usize = 0;
-    let inferredDeclaration: usize = arena.nodes.length;
-    let declarationIndex: usize = 0;
-    while (declarationIndex < arena.nodes.length) {
-      if (
-        arena.nodes[declarationIndex].kind == StatementKind.variableStatement
-        && arena.nodes[declarationIndex].name == name
-        && arena.nodes[declarationIndex].nameOffset <= offset
-        && (
-          declaredType.byteLength == 0
-          || arena.nodes[declarationIndex].nameOffset >= declaredOffset
-        )
-      ) {
-        match (in arena.nodes[declarationIndex].typeAnnotation) {
-          some(annotation) => {
-            declaredType = annotation.name.copyBytes(
-              0,
-              annotation.name.byteLength
-            );
-            declaredOffset = arena.nodes[declarationIndex].nameOffset;
-            inferredDeclaration = arena.nodes.length;
-          }
-          none => {
-            declaredType = "";
-            inferredDeclaration = declarationIndex;
-            declaredOffset = arena.nodes[declarationIndex].nameOffset;
-          }
-        }
-      }
-      declarationIndex = declarationIndex + 1;
-    }
-    if (declaredType.byteLength > 0) return Option.some(move declaredType);
-    if (inferredDeclaration < arena.nodes.length) {
-      match (in arena.nodes[inferredDeclaration].expression) {
-        some(initializer) => match (in initializer.tree) {
-          some(initializerTree) => {
-            const initializerRoot = initializerTree.root;
-            match (staticallyResolvedExpressionTypeName(
-              program,
-              importedTypes,
-              evidence,
-              arena,
-              ownerName,
-              initializerTree,
-              initializerRoot
-            )) {
-              some(typeName) => return Option.some(move typeName);
-              none => {}
-            }
-          }
-          none => {}
-        }
-        none => {}
-      }
-    }
-    let loopIndex: usize = 0;
-    let loopOffset: usize = 0;
-    while (loopIndex < arena.nodes.length) {
-      if (
-        arena.nodes[loopIndex].kind == StatementKind.forStatement
-        && arena.nodes[loopIndex].name == name
-        && arena.nodes[loopIndex].offset <= offset
-        && arena.nodes[loopIndex].offset >= loopOffset
-      ) {
-        match (in arena.nodes[loopIndex].expression) {
-          some(iterable) => match (in iterable.tree) {
-            some(iterableTree) => {
-              const iterableRoot = iterableTree.root;
-              match (staticallyResolvedExpressionTypeName(
-                program,
-                importedTypes,
-                evidence,
-                arena,
-                ownerName,
-                iterableTree,
-                iterableRoot
-              )) {
-                some(iterableType) => {
-                  match (fixedArrayShape(iterableType)) {
-                    some(shape) => return Option.some(shape.elementType.copyBytes(
-                      0,
-                      shape.elementType.byteLength
-                    ));
-                    none => {}
-                  }
-                  match (genericTypeShape(iterableType)) {
-                    some(generic) => {
-                      if (
-                        generic.base == "Array"
-                        && generic.arguments.length == 1
-                      ) {
-                        return Option.some(generic.arguments[0].copyBytes(
-                          0,
-                          generic.arguments[0].byteLength
-                        ));
-                      }
-                    }
-                    none => {}
-                  }
-                  if (
-                    stringStartsWith(iterableType, "__z_Array_")
-                    && iterableType.byteLength > 10
-                  ) {
-                    return Option.some(iterableType.copyBytes(
-                      10,
-                      iterableType.byteLength
-                    ));
-                  }
-                }
-                none => {}
-              }
-            }
-            none => {}
-          }
-          none => {}
-        }
-        loopOffset = arena.nodes[loopIndex].offset;
-      }
-      loopIndex = loopIndex + 1;
-    }
-    return Option<String>.none;
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.indexExpression
-    && tree.nodes[index].children.length == 2
-  ) {
-    const receiver = tree.nodes[index].children[0];
-    match (staticallyResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      arena,
-      ownerName,
-      tree,
-      receiver
-    )) {
-      some(resolvedReceiverTypeName) => {
-        let receiverTypeName = move resolvedReceiverTypeName;
-        if (stringStartsWith(receiverTypeName, "view ")) {
-          receiverTypeName = receiverTypeName.copyBytes(5, receiverTypeName.byteLength);
-        }
-        if (stringStartsWith(receiverTypeName, "readonly ")) {
-          receiverTypeName = receiverTypeName.copyBytes(9, receiverTypeName.byteLength);
-        }
-        match (fixedArrayShape(receiverTypeName)) {
-          some(array) => return Option.some(copy array.elementType);
-          none => {}
-        }
-        match (genericTypeShape(receiverTypeName)) {
-          some(generic) => {
-            if (
-              (generic.base == "Array" || generic.base == "Slice")
-              && generic.arguments.length == 1
-            ) return Option.some(generic.arguments[0].copyBytes(
-              0,
-              generic.arguments[0].byteLength
-            ));
-          }
-          none => {}
-        }
-        if (
-          stringStartsWith(receiverTypeName, "__z_Array_")
-          && receiverTypeName.byteLength > 10
-        ) return Option.some(receiverTypeName.copyBytes(
-          10,
-          receiverTypeName.byteLength
-        ));
-      }
-      none => {}
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.memberExpression
-    && tree.nodes[index].children.length == 1
-  ) {
-    const receiver = tree.nodes[index].children[0];
-    const fieldName = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    match (staticallyResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      arena,
-      ownerName,
-      tree,
-      receiver
-    )) {
-      some(ownerTypeName) => return fieldTypeNameForOwner(
-        program,
-        importedTypes,
-        ownerTypeName,
-        fieldName
-      );
-      none => {}
-    }
-  }
-  return Option<String>.none;
-}
-
 // The payload type of `endpoint.operation()` on a channel endpoint of this
 // kind, or "".
 function awaitedChannelPayload(
-  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in program: Program, in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree, call: usize, in kind: String, in operation: String
+
 ): String {
   if (!programUsesChannels(program) || tree.nodes[call].kind != ExpressionKind.callExpression
     || tree.nodes[call].children.length == 0) return "";
   const callee = tree.nodes[call].children[0];
   if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1
     || tree.nodes[callee].value != operation) return "";
-  let name = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, tree.nodes[callee].children[0])) {
+  let name = match (resolvedExpressionTypeName(evidence, tree, tree.nodes[callee].children[0])) {
     some(found) => found;
     none => return "";
   };
@@ -18003,8 +17347,8 @@ function treeAwaitsChannel(
   const node = view tree.nodes[index];
   if (node.kind == ExpressionKind.closureExpression) return false;
   if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1) {
-    const received = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Receiver", "receive");
-    const sent = awaitedChannelPayload(program, importedTypes, evidence, tree, node.children[0], "Sender", "send");
+    const received = awaitedChannelPayload(program, evidence, tree, node.children[0], "Receiver", "receive");
+    const sent = awaitedChannelPayload(program, evidence, tree, node.children[0], "Sender", "send");
     if (received.byteLength > 0 || sent.byteLength > 0) return true;
   }
   for (const child of node.children) {
@@ -18094,7 +17438,7 @@ function argumentLendsObject(
     if (first && !inside) return false;
     // `steps.fetch` names a function, not a value some object holds.
     if (namesNamespaceMember(program, evidence, tree, node)) return false;
-    const typeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, node)) {
+    const typeName = match (resolvedExpressionTypeName(evidence, tree, node)) {
       some(name) => name;
       none => "";
     };
@@ -18137,131 +17481,6 @@ function lowerChannelSend(
   const senderType = intrinsicChannelType("Sender", payload);
   return pushExpression(inout output, kind, senderType.name, Array<usize>(endpoint, message),
     Array<String>("channel-send"));
-}
-
-function evidenceResolvedExpressionTypeName(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
-  in evidence: ModuleSemanticEvidence,
-  in tree: ExpressionTree,
-  index: usize
-): Option<String> {
-  match (resolvedExpressionTypeName(evidence, tree, index)) {
-    some(name) => {
-      if (
-        tree.nodes[index].kind != ExpressionKind.memberExpression
-        || name != tree.nodes[index].value
-      ) return Option.some(move name);
-    }
-    none => {}
-  }
-  // The name under `inout name` or `in name` is a binding like any other.
-  if (tree.nodes[index].kind == ExpressionKind.identifierExpression
-    || tree.nodes[index].kind == ExpressionKind.argumentBindingExpression) {
-    const name = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    const offset = tree.nodes[index].offset;
-    return namedValueTypeName(program, evidence, "", name, offset);
-  }
-  if (tree.nodes[index].kind == ExpressionKind.callExpression) {
-    match (resolvedCallReturnTypeName(evidence, tree, index)) {
-      some(returnType) => return Option.some(move returnType);
-      none => {}
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.arrayExpression
-    && tree.nodes[index].children.length > 0
-  ) {
-    const first = tree.nodes[index].children[0];
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      first
-    )) {
-      some(elementType) => return Option.some(
-        `${elementType}[${tree.nodes[index].children.length}]`
-      );
-      none => {}
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.indexExpression
-    && tree.nodes[index].children.length == 2
-  ) {
-    const receiver = tree.nodes[index].children[0];
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiver
-    )) {
-      some(resolvedReceiverTypeName) => {
-        let receiverTypeName = move resolvedReceiverTypeName;
-        if (stringStartsWith(receiverTypeName, "view ")) {
-          receiverTypeName = receiverTypeName.copyBytes(5, receiverTypeName.byteLength);
-        }
-        if (stringStartsWith(receiverTypeName, "readonly ")) {
-          receiverTypeName = receiverTypeName.copyBytes(9, receiverTypeName.byteLength);
-        }
-        match (fixedArrayShape(receiverTypeName)) {
-          some(array) => return Option.some(copy array.elementType);
-          none => {}
-        }
-        match (genericTypeShape(receiverTypeName)) {
-          some(generic) => {
-            if (
-              (generic.base == "Array" || generic.base == "Slice")
-              && generic.arguments.length == 1
-            ) return Option.some(generic.arguments[0].copyBytes(
-              0,
-              generic.arguments[0].byteLength
-            ));
-          }
-          none => {}
-        }
-        if (
-          stringStartsWith(receiverTypeName, "__z_Array_")
-          && receiverTypeName.byteLength > 10
-        ) return Option.some(receiverTypeName.copyBytes(
-          10,
-          receiverTypeName.byteLength
-        ));
-      }
-      none => {}
-    }
-  }
-  if (
-    tree.nodes[index].kind == ExpressionKind.memberExpression
-    && tree.nodes[index].children.length == 1
-  ) {
-    const receiver = tree.nodes[index].children[0];
-    const fieldName = tree.nodes[index].value.copyBytes(
-      0,
-      tree.nodes[index].value.byteLength
-    );
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiver
-    )) {
-      some(ownerTypeName) => return fieldTypeNameForOwner(
-        program,
-        importedTypes,
-        ownerTypeName,
-        fieldName
-      );
-      none => {}
-    }
-  }
-  return Option<String>.none;
 }
 
 function lowerPlacedDirectCall(
@@ -18396,7 +17615,7 @@ function lowerValueExpression(
   index: usize,
   inout output: Array<LoweredExpression>
 ): usize throws String {
-  const sourceType = loweringExpressionTypeName(program, evidence, tree, index);
+  const sourceType = resolvedExpressionTypeName(evidence, tree, index);
   const read = scalarViewRead(sourceType);
   if (read.byteLength > 0) {
     return try lowerExpressionExpected(program, importedTypes, evidence, tree, index, read, inout output);
@@ -18528,13 +17747,7 @@ function lowerAsyncMethodTailCall(
     index
   );
   const receiverInput = tree.nodes[calleeInput].children[0];
-  const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-    program,
-    importedTypes,
-    evidence,
-    tree,
-    receiverInput
-  )) {
+  const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
     some(name) => name;
     none => throw "native async method tail lowering could not resolve its receiver type";
   };
@@ -18737,13 +17950,7 @@ function lowerLentValueCall(
     throw `native ${method} closure parameters require \`in\` or \`inout\``;
   }
   const callbackTypeName = match (
-    evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      closureInput
-    )
+    resolvedExpressionTypeName(evidence, tree, closureInput)
   ) {
     some(name) => name;
     none => throw `native ${method} lowering requires a resolved callback signature`;
@@ -19017,13 +18224,7 @@ function lowerSliceArgument(
         expected.base == "Slice"
         && expected.arguments.length == 1
       ) {
-        match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          argumentInput
-        )) {
+        match (resolvedExpressionTypeName(evidence, tree, argumentInput)) {
           some(actualTypeName) => {
             let actualStorageTypeName = actualTypeName.copyBytes(
               0,
@@ -19216,7 +18417,7 @@ function valueIsLentView(
   if (tree.nodes[input].kind == ExpressionKind.templateExpression) return false;
   const lent = tree.nodes[input].kind == ExpressionKind.argumentReferenceExpression
     && tree.nodes[input].children.length == 1 ? tree.nodes[input].children[0] : input;
-  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, lent)) {
+  return match (resolvedExpressionTypeName(evidence, tree, lent)) {
     some(typeName) => isPointerViewTypeName(typeName) && !viewReadsAsValue(program, importedTypes, typeName);
     none => output[value].labels.length > 0 && isPointerViewTypeName(output[value].labels[0])
       && !viewReadsAsValue(program, importedTypes, output[value].labels[0]);
@@ -19305,7 +18506,7 @@ function lowerExpressionContextual(
   );
   try holdOperandPlaces(program, importedTypes, evidence, tree, index, value, inout output);
   if (tree.nodes[index].kind == ExpressionKind.callExpression) {
-    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+    match (resolvedExpressionTypeName(evidence, tree, index)) {
       some(typeName) => {
         if (isZStructViewTypeName(program, importedTypes, typeName)) output[value].resultView = true;
       }
@@ -19489,11 +18690,10 @@ function optionalAccessInnerTypeName(
 // access: a binding, or a field or element reached from one or through a
 // view. Anything else is a value the receiver expression made.
 function optionalReceiverIsPlace(
-  in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
   index: usize
+
 ): boolean {
   let current = index;
   while (
@@ -19511,7 +18711,7 @@ function optionalReceiverIsPlace(
     || tree.nodes[current].kind == ExpressionKind.argumentReferenceExpression
   ) return true;
   if (current == index) return false;
-  return match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, current)) {
+  return match (resolvedExpressionTypeName(evidence, tree, current)) {
     some(rootType) => stringStartsWith(rootType, "view ");
     none => false;
   };
@@ -19534,9 +18734,7 @@ function lowerOptionalAccess(
   const call = tree.nodes[index].kind == ExpressionKind.callExpression;
   const member = call ? tree.nodes[index].children[0] : index;
   const receiverInput = tree.nodes[member].children[0];
-  const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-    program, importedTypes, evidence, tree, receiverInput
-  )) {
+  const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
     some(name) => name;
     none => throw "native optional access lowering could not resolve its receiver type";
   };
@@ -19610,7 +18808,7 @@ function lowerOptionalAccess(
 
   let sourceForm = "place";
   if (stringStartsWith(sourceType.name, "__z_NicheViewOption_")) sourceForm = "temporary";
-  else if (!optionalReceiverIsPlace(program, importedTypes, evidence, tree, receiverInput)) {
+  else if (!optionalReceiverIsPlace(evidence, tree, receiverInput)) {
     if (mode == "address" || mode == "lend" || mode == "pointer") {
       throw "native optional access lowering cannot return a view of a temporary receiver";
     }
@@ -19692,7 +18890,7 @@ function lowerOptionalFallback(
   if (tree.nodes[index].children.length != 2) throw "native lowering received a malformed `??`";
   const leftInput = tree.nodes[index].children[0];
   const fallbackInput = tree.nodes[index].children[1];
-  let optionTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, leftInput)) {
+  let optionTypeName = match (resolvedExpressionTypeName(evidence, tree, leftInput)) {
     some(name) => name;
     none => throw "native `??` lowering could not resolve the type of its left side";
   };
@@ -19739,7 +18937,7 @@ function lowerOptionalFallback(
     if (output[fallback].resultView || output[fallback].kind == LoweredExpressionKind.viewProjection) {
       fallbackForm = "pointer";
     }
-    match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, fallbackInput)) {
+    match (resolvedExpressionTypeName(evidence, tree, fallbackInput)) {
       some(name) => {
         if (isPointerViewTypeName(name)) fallbackForm = "pointer";
       }
@@ -19948,24 +19146,12 @@ function lowerExpressionNode(
     && tree.nodes[index].children.length == 1
   ) {
     const targetInput: usize = tree.nodes[index].children[0];
-    let targetTypeName = match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      targetInput
-    )) {
+    let targetTypeName = match (resolvedExpressionTypeName(evidence, tree, targetInput)) {
       some(name) => name;
       none => "";
     };
     if (targetTypeName.byteLength == 0) {
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        index
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, index)) {
         some(weakTypeName) => match (genericTypeShape(weakTypeName)) {
           some(generic) => {
             if (generic.base == "Weak" && generic.arguments.length == 1) {
@@ -20271,13 +19457,7 @@ function lowerExpressionNode(
       bindingOffset
     )) {
       some(typeName) => referencedType = move typeName;
-      none => match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        index
-      )) {
+      none => match (resolvedExpressionTypeName(evidence, tree, index)) {
         some(typeName) => referencedType = move typeName;
         none => {}
       }
@@ -20316,13 +19496,7 @@ function lowerExpressionNode(
   }
   if (tree.nodes[index].kind == ExpressionKind.numberExpression) {
     let labels = Array<String>();
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      index
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, index)) {
       some(typeName) => labels.push(try concreteLiteralTypeName(program, importedTypes, typeName));
       none => {}
     }
@@ -20493,13 +19667,7 @@ function lowerExpressionNode(
     );
   }
   if (tree.nodes[index].kind == ExpressionKind.arrayExpression) {
-    const typeName = match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      index
-    )) {
+    const typeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
       some(name) => name;
       none => throw "native fixed-array literal lowering could not resolve its type";
     };
@@ -20770,7 +19938,7 @@ function lowerExpressionNode(
     // read first.
     const operatesOnValue = tree.nodes[index].value == "-" || tree.nodes[index].value == "+"
       || tree.nodes[index].value == "!" || tree.nodes[index].value == "~";
-    const operandSourceType = loweringExpressionTypeName(program, evidence, tree, operandInput);
+    const operandSourceType = resolvedExpressionTypeName(evidence, tree, operandInput);
     const operandRead = operatesOnValue ? scalarViewRead(operandSourceType) : "";
     let operand: usize = 0;
     if (operandRead.byteLength > 0) {
@@ -20802,13 +19970,7 @@ function lowerExpressionNode(
     else if (tree.nodes[index].value == "move") kind = LoweredExpressionKind.moveValue;
     else if (tree.nodes[index].value == "copy") {
       const operandTypeName = match (
-        evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          operandInput
-        )
+        resolvedExpressionTypeName(evidence, tree, operandInput)
       ) {
         some(name) => viewedTypeName(name);
         none => throw "native copy lowering could not resolve its operand type";
@@ -20864,13 +20026,7 @@ function lowerExpressionNode(
       kind = LoweredExpressionKind.copyValue;
     }
     else if (tree.nodes[index].value == "view") {
-      const operandTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        operandInput
-      )) {
+      const operandTypeName = match (resolvedExpressionTypeName(evidence, tree, operandInput)) {
         some(name) => name;
         none => throw "native view lowering could not resolve its projected type";
       };
@@ -20925,13 +20081,7 @@ function lowerExpressionNode(
       operation = checkedIntegerTypeName(program, evidence, tree, index);
     } else if (kind == LoweredExpressionKind.copyValue) {
       const operandTypeName = match (
-        evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          operandInput
-        )
+        resolvedExpressionTypeName(evidence, tree, operandInput)
       ) {
         some(name) => name;
         none => throw "native copy lowering lost its operand type";
@@ -20968,7 +20118,7 @@ function lowerExpressionNode(
         throw "native instanceof lowering lost its Objective-C class target";
       }
       // On a trait value: one compare of its vtable with the implementor's.
-      match (loweringExpressionTypeName(program, evidence, tree, leftInput)) {
+      match (resolvedExpressionTypeName(evidence, tree, leftInput)) {
         some(leftTypeName) => {
           const leftType = try lowerModuleTypeName(program, importedTypes, leftTypeName);
           if (leftType.kind == LoweredTypeKind.traitType) {
@@ -21021,18 +20171,8 @@ function lowerExpressionNode(
     if (vector.byteLength > 0) return try lowerVectorOperator(
       program, importedTypes, evidence, tree, index, vector, inout output
     );
-    let leftType = loweringExpressionTypeName(
-      program,
-      evidence,
-      tree,
-      leftInput
-    );
-    let rightType = loweringExpressionTypeName(
-      program,
-      evidence,
-      tree,
-      rightInput
-    );
+    let leftType = resolvedExpressionTypeName(evidence, tree, leftInput);
+    let rightType = resolvedExpressionTypeName(evidence, tree, rightInput);
     // An operand that is a view of a number or boolean is read first: the
     // operation is on the two values, never on where they are stored.
     const leftRead = scalarViewRead(leftType);
@@ -21311,7 +20451,7 @@ function lowerExpressionNode(
       Array<String>()
     );
     output[chosen].resultView = expectedTypeName == "view String"
-      || expressionIsPointerView(program, importedTypes, evidence, tree, tree.nodes[index].children[1]);
+      || expressionIsPointerView(evidence, tree, tree.nodes[index].children[1]);
     return chosen;
   }
   if (tree.nodes[index].kind == ExpressionKind.spawnExpression) {
@@ -21329,7 +20469,7 @@ function lowerExpressionNode(
     ) throw "native callable task lowering requires a direct call";
     const callableInput = tree.nodes[taskInput].children[0];
     // `task sender.send(x)` starts the send leaf an await would.
-    const spawnedSendPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Sender", "send");
+    const spawnedSendPayload = awaitedChannelPayload(program, evidence, tree, taskInput, "Sender", "send");
     if (spawnedSendPayload.byteLength > 0) {
       return try lowerChannelSend(program, importedTypes, evidence, tree, taskInput, spawnedSendPayload,
         LoweredExpressionKind.asyncFunctionTask, inout output);
@@ -21490,13 +20630,7 @@ function lowerExpressionNode(
       ) {
         const receiverInput = tree.nodes[joinCallee].children[0];
         const receiverTypeName = match (
-          evidenceResolvedExpressionTypeName(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            receiverInput
-          )
+          resolvedExpressionTypeName(evidence, tree, receiverInput)
         ) {
           some(name) => name;
           none => "";
@@ -21533,7 +20667,7 @@ function lowerExpressionNode(
       if (tree.nodes[nextCallee].kind == ExpressionKind.memberExpression && tree.nodes[nextCallee].value == "next"
         && tree.nodes[nextCallee].children.length == 1) {
         const streamInput: usize = tree.nodes[nextCallee].children[0];
-        const streamTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, streamInput)) {
+        const streamTypeName = match (resolvedExpressionTypeName(evidence, tree, streamInput)) {
           some(name) => name;
           none => "";
         };
@@ -21552,13 +20686,13 @@ function lowerExpressionNode(
       }
     }
     // `await sender.send(x)` starts the channel's send leaf, which owns x.
-    const sentPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Sender", "send");
+    const sentPayload = awaitedChannelPayload(program, evidence, tree, taskInput, "Sender", "send");
     if (sentPayload.byteLength > 0) {
       return try lowerChannelSend(program, importedTypes, evidence, tree, taskInput, sentPayload,
         LoweredExpressionKind.asyncFunctionAwait, inout output);
     }
     // `await receiver.receive()` starts the channel's receive leaf.
-    const receivedPayload = awaitedChannelPayload(program, importedTypes, evidence, tree, taskInput, "Receiver", "receive");
+    const receivedPayload = awaitedChannelPayload(program, evidence, tree, taskInput, "Receiver", "receive");
     if (receivedPayload.byteLength > 0) {
       const payload = try lowerModuleTypeName(program, importedTypes, receivedPayload);
       const endpoint = try lowerExpression(program, importedTypes, evidence, tree,
@@ -21617,13 +20751,7 @@ function lowerExpressionNode(
         }
       }
       let callableTypeName = "";
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        callableInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, callableInput)) {
         some(name) => callableTypeName = move name;
         none => {}
       }
@@ -21736,13 +20864,7 @@ function lowerExpressionNode(
       }
     }
     let taskName = "";
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      taskInput
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, taskInput)) {
       some(taskTypeName) => match (genericTypeShape(taskTypeName)) {
         some(generic) => {
           if (
@@ -22012,13 +21134,7 @@ function lowerExpressionNode(
       && tree.nodes[index].children.length == 3
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => "";
       };
@@ -22035,13 +21151,7 @@ function lowerExpressionNode(
         const asyncOperation = tree.nodes[operationInput].labels.length > 3
           && tree.nodes[operationInput].labels[3] == "async";
         const operationTypeName = match (
-          evidenceResolvedExpressionTypeName(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            operationInput
-          )
+          resolvedExpressionTypeName(evidence, tree, operationInput)
         ) {
           some(name) => name;
           none => asyncOperation ? "async () => void" : "() => void";
@@ -22088,13 +21198,7 @@ function lowerExpressionNode(
       && tree.nodes[index].children.length == 1
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => "";
       };
@@ -22125,7 +21229,7 @@ function lowerExpressionNode(
       }
     }
     // Calling an async generator function only makes its cold stream.
-    const callTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+    const callTypeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
       some(name) => name;
       none => "";
     };
@@ -22320,13 +21424,7 @@ function lowerExpressionNode(
       && tree.nodes[index].children.length == 1
     ) {
       const receiverInput: usize = tree.nodes[calleeInput].children[0];
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => "";
       };
@@ -22371,9 +21469,7 @@ function lowerExpressionNode(
       && tree.nodes[index].children.length == 1
     ) {
       const generatorInput: usize = tree.nodes[calleeInput].children[0];
-      const generatorTypeName = match (evidenceResolvedExpressionTypeName(
-        program, importedTypes, evidence, tree, generatorInput
-      )) {
+      const generatorTypeName = match (resolvedExpressionTypeName(evidence, tree, generatorInput)) {
         some(name) => name;
         none => "";
       };
@@ -22423,7 +21519,7 @@ function lowerExpressionNode(
         let workerErrorName = copy tree.nodes[closureInput].labels[1];
         // An undeclared worker result is its inferred handle's: Task<T, E>.
         if (resultTypeName.byteLength == 0) {
-          match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+          match (resolvedExpressionTypeName(evidence, tree, index)) {
             some(handleName) => match (genericTypeShape(handleName)) {
               some(handle) => {
                 if (handle.base == "Task" && handle.arguments.length >= 1) {
@@ -22623,13 +21719,7 @@ function lowerExpressionNode(
         if (tree.nodes[index].children.length != 3) {
           throw "native replace lowering expects exactly two arguments";
         }
-        const valueTypeName = match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          index
-        )) {
+        const valueTypeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
           some(name) => name;
           none => throw "native replace lowering could not resolve its value type";
         };
@@ -22732,7 +21822,7 @@ function lowerExpressionNode(
         // The factory returns the Array type its receiver names; a call with
         // no recorded type, such as an object literal's field, uses that.
         let typeName = "";
-        match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+        match (resolvedExpressionTypeName(evidence, tree, index)) {
           some(recorded) => typeName = move recorded;
           none => typeName = copy tree.nodes[receiverInput].value;
         }
@@ -22751,7 +21841,7 @@ function lowerExpressionNode(
       && programUsesChannels(program)) {
       const receiverInput = tree.nodes[calleeInput].children[0];
       const method = view tree.nodes[calleeInput].value;
-      let receiverName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+      let receiverName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => copy tree.nodes[receiverInput].value;
       };
@@ -22834,13 +21924,7 @@ function lowerExpressionNode(
         }
         const valueInput = tree.nodes[index].children[1];
         if (valueTypeName.byteLength == 0) {
-          match (evidenceResolvedExpressionTypeName(
-            program,
-            importedTypes,
-            evidence,
-            tree,
-            valueInput
-          )) {
+          match (resolvedExpressionTypeName(evidence, tree, valueInput)) {
             some(name) => valueTypeName = move name;
             none => {
               if (
@@ -22991,13 +22075,7 @@ function lowerExpressionNode(
       && tree.nodes[calleeInput].children.length == 1
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => "";
       };
@@ -23030,13 +22108,7 @@ function lowerExpressionNode(
           }
           const valueInput = tree.nodes[index].children[1];
           const resultTypeName = match (
-            evidenceResolvedExpressionTypeName(
-              program,
-              importedTypes,
-              evidence,
-              tree,
-              index
-            )
+            resolvedExpressionTypeName(evidence, tree, index)
           ) {
             some(name) => name;
             none => throw "native Arena.create could not resolve its result type";
@@ -23454,7 +22526,7 @@ function lowerExpressionNode(
         tree.nodes[index].children.length == 2
         && tree.nodes[calleeInput].value == "wrappingShiftLeft"
       ) {
-        const receiverName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+        const receiverName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
           some(name) => name;
           none => throw "native wrapping shift could not resolve its receiver type";
         };
@@ -23484,7 +22556,7 @@ function lowerExpressionNode(
         )
       ) {
         const receiverName = match (
-          evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)
+          resolvedExpressionTypeName(evidence, tree, receiverInput)
         ) {
           some(name) => name;
           none => throw "native wrapping arithmetic could not resolve its receiver type";
@@ -23550,7 +22622,7 @@ function lowerExpressionNode(
         )
       ) {
         const receiverName = match (
-          evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)
+          resolvedExpressionTypeName(evidence, tree, receiverInput)
         ) {
           some(name) => name;
           none => throw "native saturating arithmetic could not resolve its receiver type";
@@ -23670,11 +22742,11 @@ function lowerExpressionNode(
       const textArguments = tree.nodes[index].children.length - 1;
       if (textSearch.byteLength > 0 && (textArguments == 1 || (textOffset && textArguments == 2))) {
         const affixInput = tree.nodes[index].children[1];
-        const textTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+        const textTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
           some(name) => name;
           none => "";
         };
-        const affixTypeName = match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, affixInput)) {
+        const affixTypeName = match (resolvedExpressionTypeName(evidence, tree, affixInput)) {
           some(name) => name;
           none => "String";
         };
@@ -23731,13 +22803,7 @@ function lowerExpressionNode(
         throw "native collection freeze lowering requires zero arguments";
       }
       const receiverInput = tree.nodes[calleeInput].children[0];
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => throw "native collection freeze could not resolve its receiver type";
       };
@@ -23782,13 +22848,7 @@ function lowerExpressionNode(
       )
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(receiverTypeName) => {
           let receiverValueTypeName = receiverTypeName.copyBytes(
             0,
@@ -23832,13 +22892,7 @@ function lowerExpressionNode(
                 inout output
               );
               if (tree.nodes[calleeInput].value == "add") {
-                match (evidenceResolvedExpressionTypeName(
-                  program,
-                  importedTypes,
-                  evidence,
-                  tree,
-                  argumentInput
-                )) {
+                match (resolvedExpressionTypeName(evidence, tree, argumentInput)) {
                   some(argumentTypeName) => {
                     const argumentType = try lowerModuleTypeName(
                       program,
@@ -23901,13 +22955,7 @@ function lowerExpressionNode(
       )
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(receiverTypeName) => {
           let receiverValueTypeName = receiverTypeName.copyBytes(
             0,
@@ -23981,13 +23029,7 @@ function lowerExpressionNode(
               if (storedType.byteLength > 0) {
                 value = try wrapOwnedStorage(program, importedTypes, tree, argumentInput, storedType, value, inout output);
               } else if (stored) {
-                match (evidenceResolvedExpressionTypeName(
-                  program,
-                  importedTypes,
-                  evidence,
-                  tree,
-                  argumentInput
-                )) {
+                match (resolvedExpressionTypeName(evidence, tree, argumentInput)) {
                   some(argumentTypeName) => {
                     const argumentType = try lowerModuleTypeName(
                       program,
@@ -24061,13 +23103,7 @@ function lowerExpressionNode(
       && tree.nodes[index].children.length == 1
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(receiverTypeName) => {
           const receiverType = try lowerModuleTypeName(
             program,
@@ -25461,13 +24497,7 @@ function lowerExpressionNode(
       && tree.nodes[calleeInput].children.length == 1
     ) {
       const inferredReceiverInput = tree.nodes[calleeInput].children[0];
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        inferredReceiverInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, inferredReceiverInput)) {
         some(inferredReceiverName) => {
           const inferredReceiver = attempt lowerModuleTypeName(
             program,
@@ -25505,13 +24535,7 @@ function lowerExpressionNode(
       && tree.nodes[calleeInput].children.length == 1
     ) {
       const receiverInput = tree.nodes[calleeInput].children[0];
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(name) => name;
         none => throw "native method-call lowering could not resolve its receiver type";
       };
@@ -25616,7 +24640,7 @@ function lowerExpressionNode(
         index
       );
       let labels = Array<String>();
-      labels.push(methodReceiverLabel(program, importedTypes, evidence, tree, receiverInput, receiverType));
+      labels.push(methodReceiverLabel(evidence, tree, receiverInput, receiverType));
       if (receiverMode.byteLength > 0) {
         labels.push(receiverMode.copyBytes(0, receiverMode.byteLength));
       } else labels.push("in");
@@ -26026,13 +25050,7 @@ function lowerExpressionNode(
       else if (
         tree.nodes[argumentInput].kind
           == ExpressionKind.closureExpression
-      ) match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        argumentInput
-      )) {
+      ) match (resolvedExpressionTypeName(evidence, tree, argumentInput)) {
         some(expectedType) => value = try lowerExpressionExpected(
           program,
           importedTypes,
@@ -26145,13 +25163,7 @@ function lowerExpressionNode(
         && callLabels[argument - 1] == "in"
       ) {
         let storedHandle = false;
-        match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          borrowedInput
-        )) {
+        match (resolvedExpressionTypeName(evidence, tree, borrowedInput)) {
           some(argumentType) => {
             storedHandle = foreignTarget.byteLength == 0 && viewStoresHandle(program, importedTypes, argumentType);
             if (stringStartsWith(argumentType, "view ") && !storedHandle) {
@@ -26188,7 +25200,7 @@ function lowerExpressionNode(
         && parameterTypes[argument - 1] == "cstring"
       ) {
         const viewed = valueIsTextView(output, value)
-          || expressionIsTextView(program, importedTypes, evidence, tree, borrowedInput);
+          || expressionIsTextView(evidence, tree, borrowedInput);
         if (output[value].kind == LoweredExpressionKind.stringValue
           || tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
           || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
@@ -26218,7 +25230,7 @@ function lowerExpressionNode(
         // A C variadic argument is passed by value; a String is lent to the
         // call as a cstring, and a template's String is destroyed after it.
         const viewed = valueIsTextView(output, value)
-          || expressionIsTextView(program, importedTypes, evidence, tree, borrowedInput);
+          || expressionIsTextView(evidence, tree, borrowedInput);
         if (tree.nodes[argumentInput].kind == ExpressionKind.stringExpression
           || tree.nodes[argumentInput].kind == ExpressionKind.templateExpression
           || expressionIsText(program, importedTypes, evidence, tree, borrowedInput)
@@ -26390,13 +25402,7 @@ function lowerExpressionNode(
       && tree.nodes[callableBinding].children.length == 1
     ) {
       const receiver = tree.nodes[callableBinding].children[0];
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiver
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, receiver)) {
         some(ownerTypeName) => match (fieldTypeNameForOwner(
           program,
           importedTypes,
@@ -26458,13 +25464,7 @@ function lowerExpressionNode(
     }
     let resultMode = "";
     if (foreignTarget.byteLength > 0) {
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        index
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, index)) {
         some(resultType) => {
           if (
             resultType == "cstring"
@@ -26535,13 +25535,7 @@ function lowerExpressionNode(
       throw "native lowering received a malformed index expression";
     }
     const receiverInput = tree.nodes[index].children[0];
-    const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiverInput
-    )) {
+    const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
       some(name) => name;
       none => throw `native lowering could not resolve indexed storage at ${tree.nodes[receiverInput].line}:${tree.nodes[receiverInput].column}`;
     };
@@ -26665,13 +25659,7 @@ function lowerExpressionNode(
         none => {}
       }
     }
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiverInput
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
       some(receiverTypeName) => {
         if (
           importedAsyncHandleBinding(program, receiverTypeName, "TaskControl")
@@ -26713,13 +25701,7 @@ function lowerExpressionNode(
       }
       none => {}
     }
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiverInput
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
       some(receiverTypeName) => match (objectiveCGetterForOwner(
         importedTypes,
         receiverTypeName,
@@ -26877,13 +25859,7 @@ function lowerExpressionNode(
       // aggregate field that happens to use the same name.
       let stringProperty = true;
       let stringValueReceiver = false;
-      match (evidenceResolvedExpressionTypeName(
-        program,
-        importedTypes,
-        evidence,
-        tree,
-        receiverInput
-      )) {
+      match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(receiverTypeName) => {
           let receiverValueTypeName = receiverTypeName.copyBytes(
             0,
@@ -27051,7 +26027,7 @@ function lowerExpressionNode(
     // hidden owner holds it and releases it after, as a lent argument is.
     if (!heldByPreludeLocal(output, receiver) && (tree.nodes[receiverInput].kind == ExpressionKind.callExpression
       || tree.nodes[receiverInput].kind == ExpressionKind.newExpression)) {
-      match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiverInput)) {
+      match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
         some(receiverTypeName) => {
           match (attempt lowerModuleTypeName(program, importedTypes, receiverTypeName)) {
             success(type) => if (type.kind == LoweredTypeKind.classType) {
@@ -27068,13 +26044,7 @@ function lowerExpressionNode(
     children.push(receiver);
     let labels = Array<String>();
     let fieldClass = "";
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiverInput
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
       some(receiverType) => {
         if (stringStartsWith(receiverType, "view ")) labels.push("view");
         {
@@ -27101,13 +26071,7 @@ function lowerExpressionNode(
       }
       none => {}
     }
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      index
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, index)) {
       some(resultType) => {
         if (
           stringStartsWith(resultType, "view ")
@@ -27276,13 +26240,7 @@ function expressionProducesZString(
     tree.nodes[index].kind == ExpressionKind.stringExpression
     || tree.nodes[index].kind == ExpressionKind.templateExpression
   ) return true;
-  match (evidenceResolvedExpressionTypeName(
-    program,
-    importedTypes,
-    evidence,
-    tree,
-    index
-  )) {
+  match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(actualTypeName) => {
       if (actualTypeName == "String") return true;
     }
@@ -27468,7 +26426,7 @@ function traitImplementorType(
     some(_) => callTyped = true;
     none => {}
   }
-  if (!callTyped) actualType = evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index);
+  if (!callTyped) actualType = resolvedExpressionTypeName(evidence, tree, index);
   // A construction has no call evidence: its type is the one it names.
   let constructionTyped = false;
   match (in actualType) {
@@ -27609,7 +26567,7 @@ function throwingWideningSource(
   // A call shares its callee's offset; its own result type is the call's.
   const evidenceName = tree.nodes[typed].kind == ExpressionKind.callExpression
     ? resolvedCallReturnTypeName(evidence, tree, typed)
-    : loweringExpressionTypeName(program, evidence, tree, typed);
+    : resolvedExpressionTypeName(evidence, tree, typed);
   let actualName = match (evidenceName) {
     some(name) => name;
     none => return Option<ModuleFunctionSignature>.none;
@@ -27713,7 +26671,7 @@ function lowerExpressionExpected(
       Array<String>());
   }
   if (isPlainValueTypeName(expectedTypeName)) {
-    match (loweringExpressionTypeName(program, evidence, tree, index)) {
+    match (resolvedExpressionTypeName(evidence, tree, index)) {
       some(actualType) => {
         if (stringStartsWith(actualType, "view ")) {
           const projectedType = actualType.copyBytes(5, actualType.byteLength);
@@ -27904,7 +26862,7 @@ function lowerExpressionExpected(
         Array<String>()
       );
       output[chosen].resultView = expectedTypeName == "view String"
-        || expressionIsPointerView(program, importedTypes, evidence, tree, thenInput);
+        || expressionIsPointerView(evidence, tree, thenInput);
       return chosen;
     }
   }
@@ -28770,13 +27728,7 @@ function lowerExpressionExpected(
               );
               if (stringStartsWith(generic.arguments[0], "view ")) {
                 let payloadAlreadyView = false;
-                match (evidenceResolvedExpressionTypeName(
-                  program,
-                  importedTypes,
-                  evidence,
-                  tree,
-                  payloadIndex
-                )) {
+                match (resolvedExpressionTypeName(evidence, tree, payloadIndex)) {
                   some(actualType) => payloadAlreadyView = stringStartsWith(
                     actualType,
                     "view "
@@ -28900,7 +27852,7 @@ function isExplicitOptionExpression(
 ): boolean {
   // A binding's or a call result's type is not in the expression evidence;
   // it is recovered from the binding or the call.
-  match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, index)) {
+  match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(spelledTypeName) => {
       const typeName = resolvedLocalTypeAlias(program, spelledTypeName);
       if (stringStartsWith(typeName, "__z_Option_")) return true;
@@ -29208,7 +28160,7 @@ function directThrowingCallResult(
     if (tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].value == "send"
       && tree.nodes[callee].children.length == 1) {
       const receiver = tree.nodes[callee].children[0];
-      match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiver)) {
+      match (resolvedExpressionTypeName(evidence, tree, receiver)) {
         some(name) => match (genericTypeShape(name)) {
           some(shape) => if ((channelTypeKind(program, shape.base) == "Sender"
             || channelTypeKind(program, shape.base) == "SyncSender"
@@ -29224,7 +28176,7 @@ function directThrowingCallResult(
     if (tree.nodes[callee].kind == ExpressionKind.memberExpression && tree.nodes[callee].value == "next"
       && tree.nodes[callee].children.length == 1 && tree.nodes[index].children.length == 1) {
       const receiver = tree.nodes[callee].children[0];
-      match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, receiver)) {
+      match (resolvedExpressionTypeName(evidence, tree, receiver)) {
         some(name) => match (genericTypeShape(name)) {
           some(shape) => if (shape.base == "Generator" && shape.arguments.length == 3) {
             const stepName = generatorStepTypeName(shape.arguments);
@@ -29269,13 +28221,7 @@ function directThrowingCallResult(
       }
       throw "native placed block lost its lifted main-executor function";
     }
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      task
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, task)) {
       some(taskTypeName) => match (genericTypeShape(taskTypeName)) {
         some(generic) => {
           if (generic.base == "Task" && generic.arguments.length == 2) {
@@ -29355,18 +28301,14 @@ function directThrowingCallResult(
   ) {
     const receiver = tree.nodes[intrinsicCallee].children[0];
     const operation = tree.nodes[index].children[tree.nodes[index].children.length - 1];
-    const receiverType = match (evidenceResolvedExpressionTypeName(
-      program, importedTypes, evidence, tree, receiver
-    )) {
+    const receiverType = match (resolvedExpressionTypeName(evidence, tree, receiver)) {
       some(name) => name;
       none => "";
     };
     match (genericTypeShape(receiverType)) {
       some(shape) => if ((shape.base == "Mutex" && shape.arguments.length == 1)
         || (shape.base == "Map" && shape.arguments.length == 2)) {
-        const callbackType = match (evidenceResolvedExpressionTypeName(
-          program, importedTypes, evidence, tree, operation
-        )) {
+        const callbackType = match (resolvedExpressionTypeName(evidence, tree, operation)) {
           some(name) => name;
           none => "";
         };
@@ -29417,13 +28359,7 @@ function directThrowingCallResult(
     && tree.nodes[index].children.length == 1
   ) {
     const receiver = tree.nodes[intrinsicCallee].children[0];
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiver
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, receiver)) {
       some(receiverTypeName) => match (genericTypeShape(receiverTypeName)) {
         some(generic) => {
           if (generic.base == "Weak" && generic.arguments.length == 1) {
@@ -29534,13 +28470,7 @@ function directThrowingCallResult(
     && tree.nodes[callee].children.length == 1
   ) {
     const receiver = tree.nodes[callee].children[0];
-    match (evidenceResolvedExpressionTypeName(
-      program,
-      importedTypes,
-      evidence,
-      tree,
-      receiver
-    )) {
+    match (resolvedExpressionTypeName(evidence, tree, receiver)) {
       some(ownerTypeName) => match (fieldTypeNameForOwner(
         program,
         importedTypes,
@@ -29659,15 +28589,7 @@ function matchSubjectTypeName(
   in tree: ExpressionTree,
   index: usize
 ): Option<String> {
-  match (staticallyResolvedExpressionTypeName(
-    program,
-    importedTypes,
-    evidence,
-    arena,
-    ownerName,
-    tree,
-    index
-  )) {
+  match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(name) => {
       if (stringStartsWith(name, "view ")) {
         return Option.some(name.copyBytes(5, name.byteLength));
@@ -30134,13 +29056,7 @@ function lowerValueDestination(
           0,
           expectedTypeName.byteLength
         );
-        match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          root
-        )) {
+        match (resolvedExpressionTypeName(evidence, tree, root)) {
           some(actualTypeName) => storageTypeName = move actualTypeName;
           none => {}
         }
@@ -31109,7 +30025,7 @@ function lendsStoredValue(
   if (!called && tree.nodes[input].kind != ExpressionKind.binaryExpression) return false;
   const madeType = called
     ? resolvedCallReturnTypeName(evidence, tree, input)
-    : evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, input);
+    : resolvedExpressionTypeName(evidence, tree, input);
   return match (in madeType) {
     some(typeName) => stringStartsWith(typeName, "view ");
     none => false;
@@ -31222,15 +30138,7 @@ function testExpressionTypeName(
     }
     return Option.some(moduleConstantNumericType(tree.nodes[literalIndex].value));
   }
-  match (staticallyResolvedExpressionTypeName(
-    program,
-    importedTypes,
-    evidence,
-    arena,
-    ownerName,
-    tree,
-    index
-  )) {
+  match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(name) => return Option.some(testCanonicalTypeName(program, name));
     none => {}
   }
@@ -31976,9 +30884,7 @@ function collectLiftedTreeClosures(
     if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].children.length != 1) continue;
     const receiver = tree.nodes[callee].children[0];
     if (tree.nodes[callee].value == "schedule" && node.children.length == 3) {
-      const receiverTypeName = match (evidenceResolvedExpressionTypeName(
-        program, importedTypes, evidence, tree, receiver
-      )) {
+      const receiverTypeName = match (resolvedExpressionTypeName(evidence, tree, receiver)) {
         some(name) => name;
         none => "";
       };
@@ -32357,7 +31263,7 @@ function liftedMainHopCallDeclaration(
         ? ExpressionKind.argumentBindingExpression : ExpressionKind.identifierExpression,
         value: copy name, optionalAccess: false, children: Array<usize>(), statements: Array<usize>(),
         labels: Array<String>(), typeReferences: Array<TypeReference>(),
-        offset: passed.offset, line: passed.line, column: passed.column }));
+        offset: passed.offset, line: passed.line, column: passed.column, syntheticType: copy types[argument] }));
       if (lent) {
         value = called.nodes.length;
         called.nodes.push(ExpressionNode({ kind: ExpressionKind.argumentReferenceExpression, value: copy modes[argument],
@@ -33899,10 +32805,10 @@ function expressionTreeContainsAwait(
 
 function statementIsStructuredJoinAwait(
   in program: Program,
-  in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
   in arena: StatementArena,
   index: usize
+
 ): boolean {
   if (arena.nodes[index].kind != StatementKind.expressionStatement) {
     return false;
@@ -33932,13 +32838,7 @@ function statementIsStructuredJoinAwait(
         const receiver = tree.nodes[callee].children[0];
         if (tree.nodes[callee].value == "cancel"
           && isNativeThreadBinding(program, arena, tree, receiver)) return true;
-        return match (evidenceResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          tree,
-          receiver
-        )) {
+        return match (resolvedExpressionTypeName(evidence, tree, receiver)) {
           some(name) => {
             if (importedAsyncHandleBinding(program, name, "TaskScope")) return true;
             if (tree.nodes[callee].value != "cancel") return false;
@@ -34663,15 +33563,7 @@ function appendNestedConditionalPrelude(
   const conditionInput = tree.nodes[index].children[0];
   const thenInput = tree.nodes[index].children[1];
   const elseInput = tree.nodes[index].children[2];
-  const destinationTypeName = match (staticallyResolvedExpressionTypeName(
-    program,
-    importedTypes,
-    evidence,
-    arena,
-    ownerName,
-    tree,
-    index
-  )) {
+  const destinationTypeName = match (resolvedExpressionTypeName(evidence, tree, index)) {
     some(name) => name;
     none => throw `native nested conditional lowering could not resolve its result type at ${tree.nodes[index].line}:${tree.nodes[index].column}`;
   };
@@ -34873,15 +33765,7 @@ function appendNestedTryPreludeTree(
           attempted,
           ownerName
         );
-        const resolvedSuccessTypeName = staticallyResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          arena,
-          ownerName,
-          tree,
-          nestedTry
-        );
+        const resolvedSuccessTypeName = resolvedExpressionTypeName(evidence, tree, nestedTry);
         let directSuccessTypeName = Option<String>.none;
         match (in directResult) {
           some(declaration) => {
@@ -35441,7 +34325,7 @@ function appendSpilledOperand(
   if (checked < evidence.expressionResolutions.length) {
     typeName = copy evidence.expressionResolutions[checked].typeName;
   } else {
-    match (staticallyResolvedExpressionTypeName(program, importedTypes, evidence, arena, ownerName, tree, operand)) {
+    match (resolvedExpressionTypeName(evidence, tree, operand)) {
       some(name) => typeName = move name;
       none => {}
     }
@@ -35618,8 +34502,7 @@ function appendMatchPreludesUnder(
       }
       continue;
     }
-    const typeName = match (staticallyResolvedExpressionTypeName(program, importedTypes, evidence, arena,
-      ownerName, tree, site)) {
+    const typeName = match (resolvedExpressionTypeName(evidence, tree, site)) {
       some(name) => name;
       none => throw `native lowering could not resolve the type of the match value at ${tree.nodes[site].line}:${tree.nodes[site].column}`;
     };
@@ -36989,15 +35872,7 @@ function lowerStatementCore(
         some(source) => return match (in source.tree) {
           some(tree) => {
             const root = tree.root;
-            const sourceTypeName = match (staticallyResolvedExpressionTypeName(
-              program,
-              importedTypes,
-              evidence,
-              arena,
-              ownerName,
-              tree,
-              root
-            )) {
+            const sourceTypeName = match (resolvedExpressionTypeName(evidence, tree, root)) {
               some(name) => name;
               none => throw "native array destructuring could not resolve its source type";
             };
@@ -37287,15 +36162,7 @@ function lowerStatementCore(
       some(source) => return match (in source.tree) {
         some(tree) => {
         const root = tree.root;
-        const sourceTypeName = match (staticallyResolvedExpressionTypeName(
-          program,
-          importedTypes,
-          evidence,
-          arena,
-          ownerName,
-          tree,
-          root
-        )) {
+        const sourceTypeName = match (resolvedExpressionTypeName(evidence, tree, root)) {
           some(name) => name;
           none => throw "native object destructuring could not resolve its source type";
         };
@@ -37547,15 +36414,7 @@ function lowerStatementCore(
               ) {
                 const receiver = tree.nodes[callee].children[0];
                 const receiverTypeName = match (
-                  staticallyResolvedExpressionTypeName(
-                    program,
-                    importedTypes,
-                    evidence,
-                    arena,
-                    ownerName,
-                    tree,
-                    receiver
-                  )
+                  resolvedExpressionTypeName(evidence, tree, receiver)
                 ) {
                   some(name) => name;
                   none => throw "native task cancellation could not resolve its Task type";
@@ -38406,13 +37265,7 @@ function lowerStatementCore(
             && tree.nodes[root].children.length == 1
           ) {
             const receiverInput = tree.nodes[root].children[0];
-            match (evidenceResolvedExpressionTypeName(
-              program,
-              importedTypes,
-              evidence,
-              tree,
-              receiverInput
-            )) {
+            match (resolvedExpressionTypeName(evidence, tree, receiverInput)) {
               some(receiverTypeName) => match (objectiveCSetterForOwner(
                 importedTypes,
                 receiverTypeName,
@@ -38492,13 +37345,7 @@ function lowerStatementCore(
                 // Stage 0; a view value or view call is already that address.
                 let alreadyView = expressions[loweredValue].resultView
                   || expressions[loweredValue].kind == LoweredExpressionKind.viewProjection;
-                match (evidenceResolvedExpressionTypeName(
-                  program,
-                  importedTypes,
-                  evidence,
-                  tree,
-                  root
-                )) {
+                match (resolvedExpressionTypeName(evidence, tree, root)) {
                   some(actualTypeName) => {
                     if (isPointerViewTypeName(actualTypeName)) alreadyView = true;
                   }
@@ -38516,7 +37363,7 @@ function lowerStatementCore(
                 // lent, a field of one, or a literal is those already.
                 const pointer = expressions[loweredValue].resultView
                   || expressions[loweredValue].kind == LoweredExpressionKind.viewProjection
-                  || expressionIsTextView(program, importedTypes, evidence, tree, root);
+                  || expressionIsTextView(evidence, tree, root);
                 if (pointer) loweredValue = pushExpression(
                   inout expressions, LoweredExpressionKind.textViewValue, "", Array<usize>(loweredValue), Array<String>()
                 );
@@ -38525,13 +37372,7 @@ function lowerStatementCore(
                   0,
                   expectedTypeName.byteLength
                 );
-                match (evidenceResolvedExpressionTypeName(
-                  program,
-                  importedTypes,
-                  evidence,
-                  tree,
-                  root
-                )) {
+                match (resolvedExpressionTypeName(evidence, tree, root)) {
                   some(actualTypeName) => storageTypeName = move actualTypeName;
                   none => {}
                 }
@@ -38649,7 +37490,7 @@ function lowerStatementCore(
             some(tree) => {
               const root = tree.root;
               if (tree.nodes[root].kind == ExpressionKind.callExpression) {
-                match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, root)) {
+                match (resolvedExpressionTypeName(evidence, tree, root)) {
                   some(resultName) => {
                     const resultType = try lowerModuleTypeName(program, importedTypes, resultName);
                     if ((resultType.kind == LoweredTypeKind.structType || resultType.kind == LoweredTypeKind.enumType)
@@ -38683,7 +37524,7 @@ function lowerStatementCore(
               const root = tree.root;
               // The value leaves as a returned one does: a conditional gives
               // up only the arm it selects, and a stored reference is shared.
-              match (evidenceResolvedExpressionTypeName(program, importedTypes, evidence, tree, root)) {
+              match (resolvedExpressionTypeName(evidence, tree, root)) {
                 some(typeName) => loweredValue = try wrapOwnedStorage(program, importedTypes, tree, root,
                   typeName, loweredValue, inout expressions);
                 none => loweredValue = wrapImplicitOwnedTransfer(tree, root, loweredValue, inout expressions);
@@ -38991,15 +37832,7 @@ function lowerStatementCore(
         some(tree) => {
           const root = tree.root;
           let typeName = "";
-          match (staticallyResolvedExpressionTypeName(
-            program,
-            importedTypes,
-            evidence,
-            arena,
-            ownerName,
-            tree,
-            root
-          )) {
+          match (resolvedExpressionTypeName(evidence, tree, root)) {
             some(resolved) => typeName = move resolved;
             none => {}
           }
@@ -39739,7 +38572,7 @@ function lowerFunction(
     );
     let joins = Array<usize>();
     for (const root of declaration.body.roots) {
-      if (statementIsStructuredJoinAwait(program, importedTypes, evidence, declaration.body, root)) joins.push(root);
+      if (statementIsStructuredJoinAwait(program, evidence, declaration.body, root)) joins.push(root);
     }
     const firstTierLinearAwait = functionUsesFirstTierLinearAwait(declaration, joins)
       || (executorAffinity != "thread.main" && functionUsesFirstTierPlacedLinearAwait(declaration, false));
@@ -39834,13 +38667,7 @@ function lowerFunction(
       && position < declaration.body.roots.length
     ) {
       const root = declaration.body.roots[position];
-      if (statementIsStructuredJoinAwait(
-        program,
-        importedTypes,
-        evidence,
-        declaration.body,
-        root
-      )) {
+      if (statementIsStructuredJoinAwait(program, evidence, declaration.body, root)) {
         position = position + 1;
         continue;
       }
@@ -39952,9 +38779,7 @@ function lowerFunction(
       continue;
     }
     let delay = "";
-    if (delayCount > 0 && !statementIsStructuredJoinAwait(
-      program, importedTypes, evidence, declaration.body, root
-    )) {
+    if (delayCount > 0 && !statementIsStructuredJoinAwait(program, evidence, declaration.body, root)) {
       delay = try mainDelayMillisecondsAtStatement(
         program,
         declaration.body,

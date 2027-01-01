@@ -10851,6 +10851,9 @@ function inferSignatureCallType(
         try recordChildTaskCapabilityLoan(module, tree, nodeIndex, spawnNode, mode, bindingName,
           inout bindings);
       }
+      if (projectedFieldCount(tree, nodeIndex) == 0) {
+        recordNodeType(tree.nodes[bindingIndex].number, bindingType, inout evidence);
+      }
       argumentTypes.push(move bindingType);
     } else {
       if (access.byteLength > 0 && !(mode == "in" && access == "in")) {
