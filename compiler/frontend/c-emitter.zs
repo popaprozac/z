@@ -35751,6 +35751,8 @@ function emitLoweredC(
   try appendFormatRuntime(inout output, program);
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
+  // A constructor or a deinit may schedule work too.
+  try appendTaskScopeScheduleHelpers(inout output, program);
   try appendFunctionValueAdapters(inout output, program, true);
   for (const aggregate of program.structs) {
     if (aggregate.referenceType && classHasDeinitializer(aggregate)) try appendClassRelease(inout output, program, aggregate);
@@ -35760,7 +35762,6 @@ function emitLoweredC(
   // Callable bodies can pass another closure to a native Objective-C block
   // parameter. Emit these adapters before every body that can reference them.
   try appendObjCBlockArgumentHelpers(inout output, program, false);
-  try appendTaskScopeScheduleHelpers(inout output, program);
   try appendAsyncMethodAwaitStartPrototypes(inout output, program);
   appendGeneratorHandleHelpers(inout output, program);
   // The body of a closure or an async function is a C function of its own,
