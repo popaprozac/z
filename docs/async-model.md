@@ -779,9 +779,10 @@ live suspension storage transfers once and cancellation destroys any active
 selected work. The native compiler also takes a suspending `&&`, `||`, or `?:`
 inside a larger expression, such as a call's argument, a field, or a template:
 an operand that awaits and may not run becomes a value-producing
-`async scope`. An `await` in the arguments of another `await` still needs a
-`const` of its own there. The next Phase 1 layers add broader foreign-call
-shapes and brace-local value cleanup.
+`async scope`. What the arguments of an `await`, a `task`, or `delay` wait for
+runs first, in the order written. An `await` for the function to call, as in
+`await (await pick())()`, still needs a `const` of its own there. The next
+Phase 1 layers add broader foreign-call shapes and brace-local value cleanup.
 
 A syntactic child-task site currently has one fixed child slot in its owning
 task frame, so a child may not stay live across a loop back-edge. In the native

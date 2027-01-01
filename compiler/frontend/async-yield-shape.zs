@@ -210,8 +210,8 @@ export function statementInitializesFromScope(in arena: StatementArena, index: u
 
 // Collects the value-producing scopes under `index` that their statement
 // runs ahead of itself, in evaluation order. A scope in a lazy or selected
-// branch, under `try`, `attempt`, `await`, `task`, or a placement, or as a
-// closure's expression body cannot be run ahead: the result is then false
+// branch, under a `try` or `attempt` that doesn't await, or a placement, or as
+// a closure's expression body cannot be run ahead: the result is then false
 // and that scope is the last one collected.
 function collectHoistedScopes(in tree: ExpressionTree, index: usize, hoistable: boolean, inout found: Array<usize>): boolean {
   const node = view tree.nodes[index];
@@ -262,8 +262,8 @@ function collectHoistedScopes(in tree: ExpressionTree, index: usize, hoistable: 
     || node.kind == ExpressionKind.unsafeExpression || node.kind == ExpressionKind.valueBlockExpression
     || node.kind == ExpressionKind.whileExpression || node.kind == ExpressionKind.forExpression
     || (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||"))
-    || node.kind == ExpressionKind.spawnExpression || node.kind == ExpressionKind.tryExpression
-    || node.kind == ExpressionKind.attemptExpression || node.kind == ExpressionKind.awaitExpression
+    || ((node.kind == ExpressionKind.tryExpression || node.kind == ExpressionKind.attemptExpression)
+      && (node.children.length != 1 || tree.nodes[node.children[0]].kind != ExpressionKind.awaitExpression))
     || node.kind == ExpressionKind.executorPlacementExpression
     || node.kind == ExpressionKind.executorOnExpression;
   let position: usize = 0;
@@ -942,9 +942,10 @@ export function programPlacesWorkFromThreads(in program: Program): boolean {
   return places && spawns;
 }
 
-// An await, a task, or a hop (a placement) outside closure bodies.
+// An await, a task, a scope, or a hop (a placement) outside closure bodies.
 function operandSuspends(in tree: ExpressionTree, index: usize): boolean {
-  if (tree.nodes[index].kind == ExpressionKind.executorPlacementExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.executorPlacementExpression
+    || tree.nodes[index].kind == ExpressionKind.asyncScopeExpression) return true;
   if (frameExpressionSuspends(tree, index)) return true;
   if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
   for (const child of tree.nodes[index].children) {
@@ -1478,7 +1479,6 @@ export function isFrameDelay(
           || tree.nodes[call].children.length != 2) return false;
         const callee = tree.nodes[call].children[0];
         if (tree.nodes[callee].kind != ExpressionKind.identifierExpression) return false;
-        if (!frameExpressionIsSynchronous(tree, tree.nodes[call].children[1])) return false;
         for (const imported of program.imports) {
           if (imported.header != "std/time") continue;
           for (const binding of imported.bindings) {
@@ -1487,6 +1487,19 @@ export function isFrameDelay(
           }
         }
         select false;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function frameDelayArgumentRunsAhead(in arena: StatementArena, index: usize): boolean {
+  return match (in arena.nodes[index].expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        const call = tree.nodes[tree.root].children[0];
+        select frameArgumentRunsAhead(tree, tree.nodes[call].children[1]);
       }
       none => false;
     }
@@ -1632,8 +1645,14 @@ function frameCalleeIsSupported(in tree: ExpressionTree, callee: usize): boolean
     && frameExpressionIsSynchronous(tree, tree.nodes[callee].children[0]);
 }
 
-// An await that a frame can run before its statement: a named call with
-// synchronous arguments, or a task-local join.
+// Whether what an awaited call is given runs before the call starts: without
+// waiting, or with awaits of its own, which run first.
+function frameArgumentRunsAhead(in tree: ExpressionTree, index: usize): boolean {
+  return frameExpressionIsSynchronousAroundMatches(tree, index) || frameExpressionHoistsAwaits(tree, index);
+}
+
+// An await that a frame can run before its statement: a named call, or a
+// task-local join.
 function frameAwaitOperandIsSupported(in tree: ExpressionTree, index: usize): boolean {
   if (tree.nodes[index].children.length != 1) return false;
   const operand = tree.nodes[index].children[0];
@@ -1644,7 +1663,7 @@ function frameAwaitOperandIsSupported(in tree: ExpressionTree, index: usize): bo
     || tree.nodes[operand].children.length == 0) return false;
   if (!frameCalleeIsSupported(tree, tree.nodes[operand].children[0])) return false;
   for (const child of tree.nodes[operand].children) {
-    if (!frameExpressionIsSynchronousAroundMatches(tree, child)) return false;
+    if (!frameArgumentRunsAhead(tree, child)) return false;
   }
   return true;
 }
@@ -1730,7 +1749,7 @@ export function frameExpressionHoistsAwaits(in tree: ExpressionTree, index: usiz
   return true;
 }
 
-// `task f(args)`: a named callee with synchronous arguments.
+// `task f(args)`: a named callee, whose arguments run before it starts.
 function frameSpawnIsSupported(in tree: ExpressionTree, index: usize): boolean {
   if (tree.nodes[index].children.length != 1) return false;
   const call = tree.nodes[index].children[0];
@@ -1740,7 +1759,7 @@ function frameSpawnIsSupported(in tree: ExpressionTree, index: usize): boolean {
   const callee = tree.nodes[call].children[0];
   if (!frameCalleeIsSupported(tree, callee)) return false;
   for (const child of tree.nodes[call].children) {
-    if (!frameExpressionIsSynchronousAroundMatches(tree, child)) return false;
+    if (!frameArgumentRunsAhead(tree, child)) return false;
   }
   return true;
 }
@@ -1792,7 +1811,7 @@ function frameExpressionIsSupported(in tree: ExpressionTree, index: usize): bool
   // A named function or a method, with already checked arguments.
   if (!frameCalleeIsSupported(tree, callee)) return false;
   for (const child of tree.nodes[call].children) {
-    if (!frameExpressionIsSynchronousAroundMatches(tree, child)) return false;
+    if (!frameArgumentRunsAhead(tree, child)) return false;
   }
   return true;
 }
@@ -1825,8 +1844,8 @@ function frameStatementIsSupported(
   in program: Program, in arena: StatementArena, index: usize,
   nested: boolean, synchronousOnly: boolean
 ): boolean {
-  if (isFrameSchedulerYield(program, arena, index)
-    || isFrameDelay(program, arena, index)) return !synchronousOnly;
+  if (isFrameSchedulerYield(program, arena, index)) return !synchronousOnly;
+  if (isFrameDelay(program, arena, index)) return !synchronousOnly && frameDelayArgumentRunsAhead(arena, index);
   const kind = arena.nodes[index].kind;
   // An async generator's `yield` completes the current advancement and
   // suspends the frame until the next `next()`.
@@ -2260,18 +2279,6 @@ function firstSuspension(in tree: ExpressionTree, index: usize): usize {
   return tree.nodes.length;
 }
 
-// Whether the await at `inner` is in what another await or a `task` at or
-// under `index` takes.
-function awaitTakes(in tree: ExpressionTree, index: usize, inner: usize, taken: boolean): boolean {
-  if (index == inner) return taken;
-  const kind = tree.nodes[index].kind;
-  const takes = taken || kind == ExpressionKind.awaitExpression || kind == ExpressionKind.spawnExpression;
-  for (const child of tree.nodes[index].children) {
-    if (awaitTakes(tree, child, inner, takes)) return true;
-  }
-  return false;
-}
-
 function expressionRefusal(in tree: ExpressionTree, index: usize): FrameRefusal {
   const part = unhoistedPart(tree, index);
   if (part == tree.nodes.length) return noFrameRefusal();
@@ -2280,17 +2287,13 @@ function expressionRefusal(in tree: ExpressionTree, index: usize): FrameRefusal 
   if (awaits || node.kind == ExpressionKind.spawnExpression) {
     const nested = node.children.length == 1 ? firstSuspension(tree, node.children[0]) : tree.nodes.length;
     if (nested < tree.nodes.length) {
-      return frameRefusalAt("an `await` in the arguments of another", "bind its value to a const first",
+      return frameRefusalAt("an `await` for the function to call", "bind its value to a const first",
         tree.nodes[nested], 5);
     }
     return awaits ? frameRefusalAt("this `await`", "", node, 5) : frameRefusalAt("this `task`", "", node, 4);
   }
   const at = firstSuspension(tree, part);
   if (at == tree.nodes.length) return noFrameRefusal();
-  if (awaitTakes(tree, index, at, false)) {
-    return frameRefusalAt("an `await` in the arguments of another", "bind its value to a const first",
-      tree.nodes[at], 5);
-  }
   const starts = tree.nodes[at].kind == ExpressionKind.spawnExpression;
   const word = starts ? "a `task`" : "an `await`";
   const length: usize = starts ? 4 : 5;
@@ -2811,6 +2814,41 @@ export function functionRunsMatchPrelude(in declaration: FunctionDeclaration): b
       none => false;
     };
     if (first || second) return true;
+  }
+  return false;
+}
+
+// Whether what an await or a `task` is given waits itself. Only the general
+// frame has a place for what that gives.
+export function functionAwaitsInArguments(in declaration: FunctionDeclaration): boolean {
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let index: usize = 0;
+  while (index < declaration.body.nodes.length) {
+    const statement = view declaration.body.nodes[index];
+    index = index + 1;
+    if (closureOwned[index - 1]) continue;
+    if (syntaxAwaitsInArguments(statement.expression) || syntaxAwaitsInArguments(statement.secondExpression)) return true;
+  }
+  return false;
+}
+
+function syntaxAwaitsInArguments(in value: Option<ExpressionSyntax>): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => treeAwaitsInArguments(tree, tree.root, false);
+      none => false;
+    }
+    none => false;
+  };
+}
+
+function treeAwaitsInArguments(in tree: ExpressionTree, index: usize, inside: boolean): boolean {
+  const kind = tree.nodes[index].kind;
+  if (kind == ExpressionKind.closureExpression) return false;
+  if (inside && (kind == ExpressionKind.awaitExpression || kind == ExpressionKind.asyncScopeExpression)) return true;
+  const awaits = kind == ExpressionKind.awaitExpression || kind == ExpressionKind.spawnExpression;
+  for (const child of tree.nodes[index].children) {
+    if (treeAwaitsInArguments(tree, child, inside || awaits)) return true;
   }
   return false;
 }

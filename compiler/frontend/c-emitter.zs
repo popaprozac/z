@@ -15984,21 +15984,6 @@ function appendYieldFrameStatement(
     output.append(`return;\n_z_resume_${index}:;\n`);
     return;
   }
-  if (statement.kind == LoweredStatementKind.delayStatement) {
-    const milliseconds = match (in statement.expression) {
-      some(value) => value;
-      none => throw "native async frame received a detached delay statement";
-    };
-    appendIndent(inout output, depth);
-    output.append(`frame->state = ${index + 1};\n`);
-    appendIndent(inout output, depth);
-    output.append("z_stage1_async_schedule_delay(task, (uint64_t)(");
-    try appendExpression(inout output, declaration, milliseconds);
-    output.append("));\n");
-    appendIndent(inout output, depth);
-    output.append(`return;\n_z_resume_${index}:;\n`);
-    return;
-  }
   // Awaits nested in this statement's expressions run first. Then the
   // statement owns their results: it moves each owned one on, or holds it in
   // a borrowed temporary it releases.
@@ -16014,6 +15999,23 @@ function appendYieldFrameStatement(
     if (!loweredTypeNeedsDeinit(program, resultType)) continue;
     appendIndent(inout output, depth);
     output.append(`_z_await_value_${site}_live = false;\n`);
+  }
+  if (statement.kind == LoweredStatementKind.delayStatement) {
+    const milliseconds = match (in statement.expression) {
+      some(value) => value;
+      none => throw "native async frame received a detached delay statement";
+    };
+    try appendBorrowedTemporaryInitializers(inout output, declaration, milliseconds, depth);
+    appendIndent(inout output, depth);
+    output.append(`frame->state = ${index + 1};\n`);
+    appendIndent(inout output, depth);
+    output.append("z_stage1_async_schedule_delay(task, (uint64_t)(");
+    try appendExpression(inout output, declaration, milliseconds);
+    output.append("));\n");
+    appendBorrowedTemporaryCleanups(inout output, declaration, milliseconds, depth);
+    appendIndent(inout output, depth);
+    output.append(`return;\n_z_resume_${index}:;\n`);
+    return;
   }
   if (scopeSelect) {
     try appendYieldFrameScopeSelect(inout output, program, declaration, index, leftScopes, depth);
