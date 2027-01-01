@@ -127,6 +127,25 @@ children and operations are cancelled and joined. A future synchronous bridge fo
 starting an async root will be an explicit blocking runtime API, not ordinary
 `async scope` syntax.
 
+In the native compiler an ordinary block makes the same promise for what it
+starts. A task or worker started in an `if`, a loop's body, or a `match` arm is
+joined at that block's closing brace, however control leaves the block, so a
+loop may start one on each pass:
+
+```z
+for (const size of sizes) {
+  const worker = thread.spawn(move (): i32 => measure(size));
+  if (size == 0) continue; // waits for the worker first
+  total = total + await worker;
+}
+```
+
+The function suspends while it waits, as at any `await`, so a worker that needs
+the main thread can finish when the function runs there. The function's own end
+waits in the same way. A failure or a cancellation that leaves the block cancels
+the workers first. A handle that is moved on, into an `Array` for example,
+belongs to its new place instead, which blocks its thread when it is released.
+
 A scope can also produce a value: the value of the `select` that leaves it,
 handed over once every child it started has joined:
 
@@ -153,11 +172,11 @@ does; the handle is visible inside the block only.
 
 The scope may also sit inside a larger statement: `return async scope { ... }`,
 an assignment, an argument, an operand, or an `if` condition. It then runs
-ahead of that statement, as a nested `await` does, and scopes in one statement
-run in source order, each joined before the next starts. In a branch that may
-not run (an arm of `?:`, the right operand of `&&` or `||`) the scope runs
-exactly when its branch would: the operator runs ahead as one unit, its
-condition first and then only the branch taken. Its value may also be the
+ahead of that statement, as a nested `await` does. The scopes and awaits of
+one statement run in source order, each finished before the next starts. In a
+branch that may not run (an arm of `?:`, the right operand of `&&` or `||`)
+the scope runs exactly when its branch would: the operator runs ahead as one
+unit, its condition first and then only the branch taken. Its value may also be the
 source of an object pattern. A loop condition, a positional pattern, and a
 closure's expression body have no place to run it first and are rejected;
 bind it first. Only the native compiler implements the value form.
@@ -686,6 +705,7 @@ native shapes. Growable arrays keep their native pointer/length/capacity
 descriptor in the frame, and fixed arrays or errors containing non-trivial C++
 values use aligned placement storage. Live flags make struct, enum, error, and
 collection moves explicit, ARC copies retain,
+a `view` local is a pointer to what it looks at, which the frame does not release,
 awaited results transfer between frames, and active `Option<T>`/`Result<T, E>`
 payloads are destroyed by tag. Frame destruction releases every value still
 owned on success or failure. Task frames also lower `throw`, `try await`,
@@ -712,9 +732,9 @@ first, and then destroys the values in reverse declaration order. `return` and
 `throw` transfer their expression before final frame teardown, while
 `break`/`continue` crossing the scope perform the same join-before-cleanup
 unwind. Cancellation leaves any still-live value to the idempotent frame
-destructor. Cleanup-bearing locals nested in an ordinary `if`, loop body, or
-match arm without their own `async scope` remain diagnosed until those
-brace-local cleanup states and child-borrow boundaries land. Propagated failures
+destructor. In the native compiler an ordinary `if`, loop body, or match arm in
+a scope releases what it declared when it ends; a statement that leaves the
+scope from there releases it before the scope joins its children. Propagated failures
 now request structural cancellation of live siblings and descendants,
 redirecting their state machines through deterministic child and frame cleanup
 before failure completes. The
@@ -752,17 +772,19 @@ logic, and statement `if`/`while` conditions use the same path. Only the
 selected branch starts or awaits work. Direct binding and return destinations
 accept scalar or ownership-bearing values plus typed `try await` propagation;
 live suspension storage transfers once and cancellation destroys any active
-selected work. Arbitrary embedding of a suspending lazy expression inside a
-larger call or aggregate remains diagnosed while hidden branch-result storage
-is added. The next Phase 1 layers add broader foreign-call shapes and
-brace-local value cleanup.
+selected work. The native compiler also takes a suspending `&&`, `||`, or `?:`
+inside a larger expression, such as a call's argument, a field, or a template:
+an operand that awaits and may not run becomes a value-producing
+`async scope`. An `await` in the arguments of another `await` still needs a
+`const` of its own there. The next Phase 1 layers add broader foreign-call
+shapes and brace-local value cleanup.
 
 A syntactic child-task site currently has one fixed child slot in its owning
-task frame. Z therefore rejects `task` and `thread.spawn` when that
-child could remain live across a loop back-edge. Direct `await` is valid for
-sequential iteration. Multiple children may be started inside an
-`async scope` created within the loop body, because that scope joins them
-before the next iteration. Cross-iteration fan-out requires a future dynamic
+task frame, so a child may not stay live across a loop back-edge. In the native
+compiler the loop's body joins the children started in it before the next
+iteration. Stage 0 rejects such a `task` or `thread.spawn` unless an
+`async scope` within the body holds it. Direct `await` is valid for
+sequential iteration. Cross-iteration fan-out requires a future dynamic
 child group rather than overwriting a fixed slot.
 
 Later phases add broader channel shapes, broader sendability, actors, native cancellation

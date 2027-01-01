@@ -783,6 +783,14 @@ export function constructedTypeKey(offset: usize): usize {
   return 2251799813685248 + offset;
 }
 
+// Where an operand that awaits and may not run, a branch of `? :` or the right
+// side of `&&` or `||`, records its type, which its own first operand may not
+// have: the operand's offset, lifted above any source offset
+// and below the constructed-type keys, and exact as they are.
+export function awaitedBranchKey(offset: usize): usize {
+  return 1125899906842624 + offset;
+}
+
 // Where `attempt async scope` records the error type the scope fails with.
 export function asyncScopeErrorOffset(offset: usize): usize {
   return offset + 2;

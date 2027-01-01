@@ -1,0 +1,44 @@
+released inner 0
+outer 0, inner 1
+released inner 1
+once 0
+released once 0
+end of pass
+released outer 0
+released inner 0
+outer 1, inner 1
+released inner 1
+end of pass
+released outer 1
+released kept 0
+released kept 1
+still kept 2
+released kept 2
+released deepest 0
+released within 0
+released between 0
+released around 0
+released before 0
+released deepest 1
+released within 1
+released between 1
+released around 1
+released before 1
+left
+released deepest 0
+released within 0
+released between 0
+released around 0
+released before 0
+left
+0
+released used 0
+released opened 0
+gave 10
+released used 1
+released opened 1
+failed 1
+released tried 0
+released tried 1
+released opened 5
+21

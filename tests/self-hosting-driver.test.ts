@@ -1894,56 +1894,45 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "",
     ].join("\n"));
   }
-  // A `try await` before a value-producing scope would run after it, and a
-  // closure body the frame cannot run yet is refused as the same body is in a
-  // named function, as is one in generic code, which no frame lifts: located
+  // A closure body the frame cannot run yet is refused as the same body is in
+  // a named function, as is one in generic code, which no frame lifts: located
   // errors, never an internal compiler error.
-  const nestedTryLimit = resolve(directory, "nested-try-limit.zs");
-  const nestedTryHead = [
-    "enum Problem { bad }",
-    'async function name(): String throws Problem { return "Ada"; }',
-    "async function one(): i32 { return 1; }",
-    "function measure(in text: String, count: i32): String { return copy text; }",
-  ];
+  const awaitLimit = resolve(directory, "await-limit.zs");
+  const one = "async function one(): i32 { return 1; }";
   for (const [source, location, message] of [
     [[
-      ...nestedTryHead,
-      "async function greet(): String throws Problem {",
-      "  return measure(try await name(), async scope { select 1; });",
-      "}",
-      "async function main(): i32 { const greeting = attempt await greet(); return 0; }",
-    ], "6:18", "a `try await` before a value-producing async scope in the same expression is not executable in the native compiler yet; bind one of them to a const first"],
-    [[
-      ...nestedTryHead,
+      one,
+      "async function next(n: i32): i32 { return n + 1; }",
       "async function pick(flag: boolean): i32 {",
-      "  return flag ? await one() : 2;",
+      "  return 1 + await next(flag ? await one() : 2);",
       "}",
       "async function main(): i32 { const value = await pick(true); return 0; }",
-    ], "6:17", "an `await` inside `? :` is not executable in the native compiler yet; use an `if`"],
+    ], "4:32", "an `await` in the arguments of another is not executable in the native compiler yet; bind its value to a const first"],
     [[
-      ...nestedTryHead,
+      one,
       "async function run(work: async () => i32): void { const value = await work(); }",
+      "async function next(n: i32): i32 { return n + 1; }",
       "async function main(): i32 {",
       "  const flag = true;",
       "  await run(async move (): i32 => {",
-      "    return flag ? await one() : 2;",
+      "    return 1 + await next(flag ? await one() : 2);",
       "  });",
       "  return 0;",
       "}",
-    ], "9:19", "an `await` inside `? :` is not executable in the native compiler yet; use an `if`"],
+    ], "7:34", "an `await` in the arguments of another is not executable in the native compiler yet; bind its value to a const first"],
     [[
-      ...nestedTryHead,
+      one,
       "async function run(work: async () => i32): void { const value = await work(); }",
       "async function twice<T>(value: T): void {",
       "  await run(async move () => (await one()) + 1);",
       "}",
       "async function main(): i32 { await twice<i32>(1); return 0; }",
-    ], "7:13", "a suspending async closure in generic code is not executable in the native compiler yet"],
+    ], "4:13", "a suspending async closure in generic code is not executable in the native compiler yet"],
   ] as const) {
-    writeFileSync(nestedTryLimit, `${source.join("\n")}\n`);
-    const rejection = spawnSync(driver, ["run", nestedTryLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    writeFileSync(awaitLimit, `${source.join("\n")}\n`);
+    const rejection = spawnSync(driver, ["run", awaitLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
     assert.equal(rejection.status, 1, rejection.stderr);
-    assert.ok(rejection.stderr.includes(`${nestedTryLimit}:${location}: error[Z0700]: ${message}`), rejection.stderr);
+    assert.ok(rejection.stderr.includes(`${awaitLimit}:${location}: error[Z0700]: ${message}`), rejection.stderr);
     assert.doesNotMatch(rejection.stderr, /internal compiler error/);
   }
   // A generic instance's Result of a stored async closure owns its payload
@@ -2134,18 +2123,17 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ["@thread(main)\nasync function start(in run: @thread(main) async (input: i32) => i32, input: i32): i32 {\n"
       + "  const loading = task run(input);\n  return await loading;\n}",
       "8:19: error[Z0700]: `task` on a function kept in a local or a parameter is not executable in the native compiler yet"],
-    ["async function run(n: i32): i32 {\n  if (n == 1) {\n    const worker = thread.spawn(move (): i32 => n);\n"
-      + "    return await worker;\n  }\n  return 0;\n}",
-      "8:20: error[Z0700]: a `thread.spawn` inside a block is not executable in the native compiler yet; move the block to a function of its own"],
+    // What waits in a block or in an operand is not what keeps these out.
     ...([
-      ["  if (n > 1 || await ask(n)) return true;\n  return false;",
-        "8:16: error[Z0700]: an `await` beside `||` is not executable in the native compiler yet; use an `if`"],
-      ["  while (await ask(n)) {}\n  return false;",
-        "8:10: error[Z0700]: an `await` in the head of a loop is not executable in the native compiler yet; await in the body of a `while (true)` and `break`"],
-      ["  if (n > 1) { const asked = task ask(n); return await asked; }\n  return false;",
-        "8:30: error[Z0700]: a `task` inside a block is not executable in the native compiler yet; move the block to a function of its own"],
+      ["  if (n > 1 || await ask(n)) return true;\n  return await ask(n > 2 ? await add(n) : 0);",
+        "10:28: error[Z0700]: an `await` in the arguments of another is not executable in the native compiler yet; bind its value to a const first"],
+      ["  if (n > 1) { const asked = task ask(n); const other = move asked; return await other; }\n  return false;",
+        "9:62: error[Z0700]: using a task other than by awaiting or cancelling it is not executable in the native compiler yet"],
+      ["  if (n > 1) { const work = thread.spawn(move (): i32 => n); const other = move work; const got = await other; }\n  return false;",
+        "9:99: error[Z0700]: an `await` on a task not kept in the local it was started in is not executable in the native compiler yet"],
     ] as const).map(([body, message]) => [
-      `async function ask(n: i32): boolean { await delay(1); return n == 1; }\nasync function run(n: i32): boolean {\n${body}\n}`,
+      "async function ask(n: i32): boolean { await delay(1); return n == 1; }\n"
+        + `async function add(n: i32): i32 { await delay(1); return n + 1; }\nasync function run(n: i32): boolean {\n${body}\n}`,
       message,
     ] as const),
   ] as const) {
@@ -5063,6 +5051,42 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "patterns 303", "pair 1 2", "fields 34", "steps 37", "streams 4646", "scopes 24", "chosen 1 2",
     "first", "second", "captured 3", "closures 895", "load 6", "load 100", "scheduled 1", "scheduled 2", "",
   ].join("\n"));
+  // A view looks at the same value before and after its function waits.
+  const waitingViews = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-waiting-views.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(waitingViews.status, 0, waitingViews.stderr);
+  assert.equal(waitingViews.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-views.txt"), "utf8"));
+  // What a block inside a waiting block declares goes when that block ends, and
+  // before the blocks around it wait when a statement leaves several.
+  const waitingReleases = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-waiting-block-releases.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(waitingReleases.status, 0, waitingReleases.stderr);
+  assert.equal(waitingReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-block-releases.txt"), "utf8"));
+  // What waits in a block, in an operand that may not run and in a loop's head:
+  // workers and tasks end before their block does, however it is left.
+  const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(waitingBlocks.status, 0, waitingBlocks.stderr);
+  assert.equal(waitingBlocks.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), [
+    "ask 2", "ask 0", "either true true false", "ask 2", "ask 1", "ask 3", "ask 2", "both false true false",
+    "ask 2", "ask 2", "ask -2", "mixed 1 1 1 0", "same false true false", "text none name 2",
+    "deep 4 20 4 call 11 7", "released held 1", "gave 7", "released held 2", "gave 2", "released held 3",
+    "failed three", "pass 1", "pass 3", "ask 3", "ask 2", "ask 1", "count 3 1", "end of block", "released block 1",
+    "after block 1", "after block 1", "left 0 0", "joined 2 7", "loops 8 7", "ask 1", "arm ends", "armed 4 -1 -1",
+    "gave 6", "left by a throw", "done 9", "ask 4", "page true true 8", "ask 1", "closure 4 0", "picked 2",
+    "say 1", "tell 5", "ordered 105", "say 2", "say 4", "tell 5", "ordered 245", "say 1", "tell 3", "say 6",
+    "scoped 136", "say 3", "tell 9", "nine", "tell 1", "tried true", "tell 8",
+    "tell 9", "nine", "tell 9", "nine", "ask 1", "ask 2", "ask 3", "first 0 0 1", "ask 2", "ask 3",
+    "pair 3 true name 3 and true", "given 12", "given 14", "given 124 0", "matched nothing found 3", "ask 1",
+    "worker 0 4 10", "ask 2", "short false true", "shown 1", "shown 2", "shown 9", "leaves 2", "released gives 2",
+    "gives up", "shown 5", "desk 5", "released slow", "released block", "released parked",
+    "cancelled", "noted 6", "ask 2", "main's block ends", "main waited 17", "",
+  ].join("\n"));
   // A closure captures the variable outside it, not another closure's or
   // another function's local of the same name.
   const captureNames = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-capture-names.zs")], {
@@ -7649,6 +7673,9 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   const asyncLoopProgram = (declarations: string) => `
     import { AsyncGenerator, Generator } from "std/iteration";
     import { delay } from "std/time";
+    import { Map } from "std/collections";
+    import { thread } from "std/thread";
+    import { TaskScope } from "std/async";
     struct Pair { left: i32; right: i32; }
     class Box {
       items: Array<String>;
@@ -7676,6 +7703,41 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     // The wait may be in a loop inside the one that borrows.
     ["async function each(box: Box, rounds: Array<i32>): i32 { let count = 0; for (const item of box.items) { for (const round of rounds) { await delay(1); count = count + round; } } return count; }",
       sharedLoop("await", "box")],
+    // So may the end of a block that started a worker or a task, and a scope's.
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { const worker = thread.spawn(move (): i32 => 1); count = count + 1; } return count; }",
+      sharedLoop("wait for this at the end of its block", "box")],
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { if (count == 0) { task delay(1); continue; } count = count + 1; } return count; }",
+      sharedLoop("wait for this at the end of its block", "box")],
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { async scope { task delay(1); } count = count + 1; } return count; }",
+      sharedLoop("wait for this at the end of its block", "box")],
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { async scope jobs { } count = count + 1; } return count; }",
+      sharedLoop('wait for "jobs" at its end', "box")],
+    ["async function each(box: Box): i32 { let count = 0; for (const item of box.items) { count = if (item.byteLength > 0) { task delay(1); select count + 1; } else { select count; }; } return count; }",
+      sharedLoop("wait for this at the end of its block", "box")],
+    ["async function each(box: Box, some: Option<i32>): i32 { let count = 0; for (const item of box.items) { match (some) { some(one) => { task delay(1); count = count + one; } none => {} } } return count; }",
+      sharedLoop("wait for this at the end of its block", "box")],
+    ["class Slot { last: Option<String>; } async function read(slot: Slot): usize { return match (in slot.last) { some(held) => { if (held.byteLength > 0) { task delay(1); } select held.byteLength; } none => 0; }; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while borrowed storage "slot" is live; this match looks at a value through a class reference/],
+    ["class Shelf { boxes: Map<String, Pair>; } async function read(shelf: Shelf): i32 { return match (shelf.boxes.get(\"a\")) { some(pair) => { if (pair.left > 0) { task delay(1); } select pair.right; } none => 0; }; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "pair" is live; it was found through a class reference/],
+    // A view that looks through a class reference is done with before a wait.
+    ["async function read(box: Box): usize { const first = view box.items[0]; await delay(1); return first.byteLength; }",
+      /error\[Z0704\]: cannot await while view "first" is live; it was found through a class reference/],
+    ["method:async function read(): usize { const first = view this.items[0]; await delay(1); return first.byteLength; }",
+      /error\[Z0704\]: cannot await while view "first" is live; it was found through a class reference/],
+    ["async function read(holder: Holder): usize { const first = view holder.box.items[0]; if (first.byteLength > 0) { const worker = thread.spawn(move (): i32 => 1); } return first.byteLength; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "first" is live; it was found through a class reference/],
+    // So is one that a function found there, and one that looks into such a view.
+    ["function head(in box: Box): view String { return box.items[0]; } async function read(box: Box): usize { const first = head(box); await delay(1); return first.byteLength; }",
+      /error\[Z0704\]: cannot await while view "first" is live; it was found through a class reference/],
+    ["class Deck { names: Array<Named>; } struct Named { name: String; } async function read(deck: Deck): usize { const named = view deck.names[0]; const name = view named.name; await delay(1); return name.byteLength; }",
+      /error\[Z0704\]: cannot await while view "name" is live; it was found through a class reference/],
+    // The rest of an expression reads it after the block in it, and a loop's
+    // next pass does.
+    ["async function read(box: Box): usize { const first = view box.items[0]; const size = (async scope { const worker = thread.spawn(move (): i32 => 1); select usize(1); }) + first.byteLength; return size; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "first" is live; it was found through a class reference/],
+    ["async function read(box: Box): usize { const first = view box.items[0]; let size: usize = 0; for (const at of [1, 2]) { const one = if (at > 0) { const worker = thread.spawn(move (): i32 => 1); select first.byteLength; } else { select usize(0); }; size = size + one; } return size; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "first" is live; it was found through a class reference/],
     ["async function total(): i32 { let sum = 0; for (const value of numbers()) { await delay(1); sum = sum + value; } return sum; }",
       persistentLoop],
     ["async function total(): i32 { await delay(1); let sum = 0; for (const value of numbers()) { sum = sum + value; } return sum; }",

@@ -40,6 +40,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   viewPayloadLoadsAsValue,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
+  localHoldsView,
   collectStatementTree,
   reportsForeignError,
   userMethodTarget,
@@ -5655,7 +5656,7 @@ function appendCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
-  if (cleanup.ownsNothing) return;
+  if (cleanup.ownsNothing || cleanup.leavesScope) return;
   appendIndent(inout output, depth);
   // The object a failed constructor was building: nothing else holds it, and
   // it was never complete, so its storage goes without its `deinit`.
@@ -5725,7 +5726,7 @@ function appendAsyncFrameCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
-  if (cleanup.endsRead || cleanup.resets || cleanup.ownsNothing) {
+  if (cleanup.endsRead || cleanup.resets || cleanup.ownsNothing || cleanup.leavesScope) {
     appendCleanup(inout output, cleanup, depth);
     return;
   }
@@ -5770,15 +5771,25 @@ function yieldFrameTaskSlotLocal(in declaration: LoweredFunction, in name: Strin
   return false;
 }
 
+// A statement that leaves several async scopes releases some of its cleanups
+// before the first of them exits, some between two exits, and the rest after
+// the last: `exits` says how many scopes have exited.
 function appendFrameScopeExitCleanups(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   in cleanups: Array<LoweredCleanup>,
+  exits: usize,
   depth: usize
 ): void {
+  let passed: usize = 0;
   let remaining = cleanups.length;
   while (remaining > 0) {
     remaining = remaining - 1;
+    if (cleanups[remaining].leavesScope) {
+      passed = passed + 1;
+      continue;
+    }
+    if (passed != exits) continue;
     // A frame's task local is its spawn's slot: the scope that joins the
     // child releases it, not the statement that leaves.
     if (yieldFrameTaskSlotLocal(declaration, cleanups[remaining].name)) continue;
@@ -9573,6 +9584,41 @@ function containsTextPart(in declaration: LoweredFunction, index: usize): boolea
   return false;
 }
 
+// Whether a view local may look at a part of a text, which has no storage of
+// its own.
+function localHoldsTextPart(in declaration: LoweredFunction, index: usize): boolean {
+  const text = match (in declaration.statements[index].type) {
+    some(type) => type.kind == LoweredTypeKind.stringType;
+    none => false;
+  };
+  if (!text) return false;
+  return match (in declaration.statements[index].expression) {
+    some(initializer) => containsTextPart(declaration, initializer);
+    none => false;
+  };
+}
+
+// The room for a part is its statement's. A frame's local outlives that, so the
+// frame keeps the part.
+function appendFrameTextPart(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in field: String, depth: usize
+): void {
+  if (!containsTextPart(declaration, index)) return;
+  const kind = declaration.expressions[index].kind;
+  if (kind == LoweredExpressionKind.stringViewBytes || kind == LoweredExpressionKind.returnedTextView) {
+    appendIndent(inout output, depth);
+    output.append(`if (frame->${field} == &_z_stage1_part_${index}) { frame->${field}_part = _z_stage1_part_${index}; `);
+    output.append(`frame->${field} = &frame->${field}_part; }\n`);
+  }
+  if (kind == LoweredExpressionKind.optionalChain) {
+    appendFrameTextPart(inout output, declaration, declaration.expressions[index].children[0], field, depth);
+    return;
+  }
+  for (const child of declaration.expressions[index].children) {
+    appendFrameTextPart(inout output, declaration, child, field, depth);
+  }
+}
+
 // Room for what each `viewBytes` in a statement finds, and each call that
 // returns a text view. A part owns nothing,
 // so its room is the statement's even inside an operand that may not run: the
@@ -10421,22 +10467,7 @@ function appendLocalStatementStorage(
     some(_) => true;
     none => false;
   };
-  const viewStorage = match (in declaration.statements[index].expression) {
-    some(initializer) => declaration.expressions[initializer].resultView
-      || declaration.expressions[initializer].kind
-        == LoweredExpressionKind.viewProjection
-      || declaration.expressions[initializer].kind
-        == LoweredExpressionKind.arenaCreate
-      || (
-        declaration.expressions[initializer].kind
-          == LoweredExpressionKind.fieldValue
-        && labelsContain(
-          declaration.expressions[initializer].labels,
-          "resultView"
-        )
-      );
-    none => false;
-  };
+  const viewStorage = localHoldsView(declaration.statements, declaration.expressions, index);
   const classStorage = match (in declaration.statements[index].type) {
     some(storageType) => storageType.kind == LoweredTypeKind.classType
       || storageType.kind == LoweredTypeKind.foreignObjCType;
@@ -11966,7 +11997,8 @@ function appendStatementItself(
       output.append("}\n");
     }
     if (declaration.asyncFrameBindings.length > 0) {
-      appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[index].cleanups, depth);
+      const left = yieldFrameLeftScopes(declaration, index);
+      appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[index].cleanups, left.length, depth);
     } else appendCleanups(inout output, declaration.statements[index].cleanups, depth);
     // In a dispatch handler, the loop's own break leaves it and its own
     // continue jumps to the next instruction's handler.
@@ -14055,18 +14087,29 @@ function appendYieldFrameArguments(
   }
 }
 
-// Which statements declare a local the frame holds: the locals under its
-// roots. A closure's or a block helper's statements are not under them; that
-// callable is its own C function and keeps its locals there.
-function frameHeldLocals(in declaration: LoweredFunction): Array<boolean> {
-  let held = Array<boolean>();
-  while (held.length < declaration.statements.length) {
-    held.push(false);
+// Which statements the frame runs itself: those under its roots. A closure's,
+// a worker's or a block helper's are not under them; that callable is its own
+// C function, which waits and keeps its locals there.
+function frameOwnStatements(in declaration: LoweredFunction): Array<boolean> {
+  let own = Array<boolean>();
+  while (own.length < declaration.statements.length) {
+    own.push(false);
   }
-  let own = Array<usize>();
-  collectStatementTree(declaration.statements, declaration.roots, inout own);
-  for (const index of own) {
-    held[index] = declaration.statements[index].kind == LoweredStatementKind.localStatement;
+  let found = Array<usize>();
+  collectStatementTree(declaration.statements, declaration.roots, inout found);
+  for (const index of found) {
+    own[index] = true;
+  }
+  return own;
+}
+
+// Which statements declare a local the frame holds.
+function frameHeldLocals(in declaration: LoweredFunction): Array<boolean> {
+  let held = frameOwnStatements(declaration);
+  let index: usize = 0;
+  while (index < held.length) {
+    held[index] = held[index] && declaration.statements[index].kind == LoweredStatementKind.localStatement;
+    index = index + 1;
   }
   return held;
 }
@@ -14238,7 +14281,7 @@ function yieldFrameStatementSuspends(in declaration: LoweredFunction, index: usi
   if (yieldFrameAwaitExpression(declaration, index) < none || yieldFrameJoinExpression(declaration, index) < none
     || yieldFrameCancelExpression(declaration, index) < none || yieldFrameSpawnExpression(declaration, index) < none) return true;
   const hoisted = yieldFrameHoistedAwaits(declaration, index);
-  if (hoisted.length > 0) return true;
+  if (hoisted.length > 0 || yieldFrameScopeJoins(declaration, index)) return true;
   for (const child of statement.children) {
     if (yieldFrameStatementSuspends(declaration, child)) return true;
   }
@@ -14552,17 +14595,49 @@ function yieldFrameJoinSlot(in declaration: LoweredFunction, expression: usize):
   return try yieldFrameTaskSlotNamed(declaration, declaration.expressions[task].value);
 }
 
-// Spawn statements directly inside an unnamed `async scope` statement.
+function yieldFrameIsScope(in declaration: LoweredFunction, index: usize): boolean {
+  const statement = view declaration.statements[index];
+  return statement.kind == LoweredStatementKind.blockStatement
+    && labelsContain(statement.labels, "async-scope") && statement.children.length == 1;
+}
+
+// Spawn statements directly inside an `async scope` statement.
 function yieldFrameScopeSpawns(in declaration: LoweredFunction, scopeIndex: usize): Array<usize> {
   let sites = Array<usize>();
-  const statement = view declaration.statements[scopeIndex];
-  if (statement.kind != LoweredStatementKind.blockStatement
-    || !labelsContain(statement.labels, "async-scope")
-    || statement.children.length != 1) return sites;
-  for (const child of declaration.statements[statement.children[0]].children) {
+  if (!yieldFrameIsScope(declaration, scopeIndex)) return sites;
+  for (const child of declaration.statements[declaration.statements[scopeIndex].children[0]].children) {
     if (yieldFrameSpawnExpression(declaration, child) < declaration.expressions.length) sites.push(child);
   }
   return sites;
+}
+
+// A local that holds a worker. Where its scope ends, or else the function,
+// the frame waits for the worker as it does for a task it started.
+function yieldFrameWorker(in declaration: LoweredFunction, index: usize): boolean {
+  const statement = view declaration.statements[index];
+  if (statement.kind != LoweredStatementKind.localStatement || statement.liveFlag.byteLength == 0
+    || yieldFrameSpawnExpression(declaration, index) < declaration.expressions.length) return false;
+  return match (in statement.type) {
+    some(type) => type.kind == LoweredTypeKind.taskType;
+    none => false;
+  };
+}
+
+function yieldFrameScopeWorkers(in declaration: LoweredFunction, scopeIndex: usize): Array<usize> {
+  let sites = Array<usize>();
+  if (!yieldFrameIsScope(declaration, scopeIndex)) return sites;
+  for (const child of declaration.statements[declaration.statements[scopeIndex].children[0]].children) {
+    if (yieldFrameWorker(declaration, child)) sites.push(child);
+  }
+  return sites;
+}
+
+// Whether leaving a scope has something to wait for.
+function yieldFrameScopeJoins(in declaration: LoweredFunction, scopeIndex: usize): boolean {
+  if (yieldFrameScopeHandle(declaration, scopeIndex)) return true;
+  const spawns = yieldFrameScopeSpawns(declaration, scopeIndex);
+  const workers = yieldFrameScopeWorkers(declaration, scopeIndex);
+  return spawns.length > 0 || workers.length > 0;
 }
 
 function yieldFrameScopeJoinState(in declaration: LoweredFunction, site: usize): usize {
@@ -14627,6 +14702,42 @@ function appendYieldFrameHandleJoin(
   output.append("}\n");
 }
 
+// Waits for the worker in the local at `site` and lets go of what it gave. The
+// frame suspends: the worker may need the executor the frame runs on. One that
+// was cancelled, or fails, cancels the worker.
+function appendYieldFrameWorkerJoin(
+  inout output: TextBuffer, in declaration: LoweredFunction, site: usize,
+  state: usize, in label: String, depth: usize
+): void throws String {
+  const local = view declaration.statements[site];
+  const taskName = match (in local.type) {
+    some(type) => copy type.name;
+    none => throw "native async frame lost a worker's type";
+  };
+  appendIndent(inout output, depth);
+  output.append(`if (${local.liveFlag} && Z_${taskName}_runs(&`);
+  appendAsyncFrameBindingName(inout output, declaration, local.name);
+  output.append(")) {\n");
+  appendIndent(inout output, depth + 1);
+  output.append("if (frame->child.task != NULL) abort();\n");
+  appendIndent(inout output, depth + 1);
+  output.append(`frame->child = z_stage1_async_thread_join_${taskName}_start(task->executor, &`);
+  appendAsyncFrameBindingName(inout output, declaration, local.name);
+  output.append(", frame->cancel_children);\n");
+  appendIndent(inout output, depth + 1);
+  output.append(`frame->state = ${state};\n`);
+  appendIndent(inout output, depth + 1);
+  output.append("frame->child.task->waiter = task;\n");
+  appendIndent(inout output, depth + 1);
+  output.append("z_stage1_async_enqueue(task->executor, frame->child.task);\n");
+  appendIndent(inout output, depth + 1);
+  output.append(`return;\n${label}:;\n`);
+  appendIndent(inout output, depth + 1);
+  output.append(`${yieldFrameName(declaration)}_release_child(frame);\n`);
+  appendIndent(inout output, depth);
+  output.append("}\n");
+}
+
 // The statement holding `index` directly, or the statement count for a root.
 function yieldFrameStatementParent(in declaration: LoweredFunction, index: usize): usize {
   let candidate: usize = 0;
@@ -14664,8 +14775,9 @@ function yieldFrameHasAttemptedScope(in declaration: LoweredFunction): boolean {
 }
 
 // The `async scope` statements a `break` or `continue` leaves on its way to
-// its loop, innermost first: each joins what it started before control moves
-// on, so the loop never re-enters a scope whose children still run.
+// its loop, innermost first: each joins what it started and releases what it
+// declared before control moves on, so the loop never re-enters a scope whose
+// children still run.
 function yieldFrameLeftScopes(in declaration: LoweredFunction, index: usize): Array<usize> {
   let scopes = Array<usize>();
   const statement = view declaration.statements[index];
@@ -14684,9 +14796,8 @@ function yieldFrameLeftScopes(in declaration: LoweredFunction, index: usize): Ar
   let ancestor = yieldFrameStatementParent(declaration, index);
   while (ancestor < declaration.statements.length) {
     const outer = view declaration.statements[ancestor];
+    if (yieldFrameIsScope(declaration, ancestor)) scopes.push(ancestor);
     if (selects) {
-      const joined = yieldFrameScopeSpawns(declaration, ancestor);
-      if (yieldFrameScopeHandle(declaration, ancestor) || joined.length > 0) scopes.push(ancestor);
       if (labelsContain(outer.labels, "value-scope")) return scopes;
       ancestor = yieldFrameStatementParent(declaration, ancestor);
       continue;
@@ -14696,8 +14807,6 @@ function yieldFrameLeftScopes(in declaration: LoweredFunction, index: usize): Ar
     if (loop && (statement.name.byteLength == 0 || statement.name == `_z_stage1_loop_exit_${ancestor}`)) {
       return scopes;
     }
-    const started = yieldFrameScopeSpawns(declaration, ancestor);
-    if (yieldFrameScopeHandle(declaration, ancestor) || started.length > 0) scopes.push(ancestor);
     ancestor = yieldFrameStatementParent(declaration, ancestor);
   }
   // No loop of this frame encloses it: there is nothing to leave.
@@ -14761,13 +14870,13 @@ function appendYieldFrameScopeSelect(
     appendIndent(inout output, depth);
     output.append("frame->cancel_children = true;\n");
   }
+  appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, 0, depth);
   if (leftScopes.length > 0) {
     appendIndent(inout output, depth);
     output.append(`frame->scope_leave = ${index + 1};\n`);
     appendIndent(inout output, depth);
     output.append(`goto _z_scope_exit_${leftScopes[0]};\n_z_scope_left_${index}:;\n`);
   }
-  appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, depth);
   const target = try yieldFrameSelectScope(declaration, index);
   appendIndent(inout output, depth);
   output.append(`goto _z_scope_value_${target};\n`);
@@ -15479,7 +15588,7 @@ function appendYieldFrameTry(
       appendIndent(inout output, depth + 1);
       output.append(`${owner.liveFlag} = true;\n`);
     }
-    appendYieldFrameLexicalCleanups(inout output, declaration, statement.cleanups, depth + 1);
+    appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, 0, depth + 1);
     appendIndent(inout output, depth + 1);
     output.append(`frame->cancel_children = true;\n`);
     appendIndent(inout output, depth + 1);
@@ -15762,6 +15871,7 @@ function appendYieldFrameStatement(
   // A `try` leaves its scopes only when it fails (appendYieldFrameTry).
   if (leftScopes.length > 0 && !scopeSelect && statement.kind != LoweredStatementKind.tryStatement) {
     // The scopes join what they started, then send control back here.
+    appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, 0, depth);
     appendIndent(inout output, depth);
     output.append(`frame->scope_leave = ${index + 1};\n`);
     appendIndent(inout output, depth);
@@ -15941,9 +16051,18 @@ function appendYieldFrameStatement(
     };
     const localField = yieldFrameBindingField(statement.name);
     appendIndent(inout output, depth);
-    appendYieldFrameStoreStart(inout output, program, localType, localField);
-    try appendExpression(inout output, declaration, initializer);
-    appendYieldFrameStoreEnd(inout output, program, localType);
+    if (localHoldsView(declaration.statements, declaration.expressions, index)) {
+      output.append(`frame->${localField} = `);
+      try appendExpression(inout output, declaration, initializer);
+      output.append(";\n");
+      if (localType.kind == LoweredTypeKind.stringType) {
+        appendFrameTextPart(inout output, declaration, initializer, localField, depth);
+      }
+    } else {
+      appendYieldFrameStoreStart(inout output, program, localType, localField);
+      try appendExpression(inout output, declaration, initializer);
+      appendYieldFrameStoreEnd(inout output, program, localType);
+    }
     appendBorrowedTemporaryCleanups(inout output, declaration, initializer, depth);
     if (statement.liveFlag.byteLength > 0) {
       appendIndent(inout output, depth);
@@ -16000,6 +16119,7 @@ function appendYieldFrameStatement(
     // scope each leaves (or the statement count when this is the last).
     let leavers = Array<usize>();
     let leaverNext = Array<usize>();
+    let leaverExits = Array<usize>();
     if (asyncScope) {
       let leaver: usize = 0;
       while (leaver < declaration.statements.length) {
@@ -16008,6 +16128,7 @@ function appendYieldFrameStatement(
         while (position < left.length) {
           if (left[position] == index) {
             leavers.push(leaver);
+            leaverExits.push(position + 1);
             leaverNext.push(position + 1 < left.length ? left[position + 1] : declaration.statements.length);
           }
           position = position + 1;
@@ -16074,6 +16195,12 @@ function appendYieldFrameStatement(
       appendIndent(inout output, depth);
       output.append("}\n");
     }
+    const scopeWorkers = yieldFrameScopeWorkers(declaration, index);
+    for (const site of scopeWorkers) {
+      const resume = `_z_scope_join_${site}`;
+      try appendYieldFrameWorkerJoin(inout output, declaration, site,
+        yieldFrameScopeJoinState(declaration, site), resume, depth);
+    }
     // A named scope then closes its handle and joins the operations it accepted.
     if (scopeHandle) {
       const handle = yieldFrameScopeHandleField(statement.name);
@@ -16105,7 +16232,8 @@ function appendYieldFrameStatement(
       for (const child of declared) {
         const local = view declaration.statements[child];
         if (local.kind != LoweredStatementKind.localStatement
-          || yieldFrameSpawnExpression(declaration, child) < declaration.expressions.length) continue;
+          || yieldFrameSpawnExpression(declaration, child) < declaration.expressions.length
+          || localHoldsView(declaration.statements, declaration.expressions, child)) continue;
         match (in local.type) {
           some(type) => {
             if (loweredTypeNeedsDeinit(program, type) || typeContainsObjectiveCStrongSlot(program, type)) {
@@ -16123,7 +16251,13 @@ function appendYieldFrameStatement(
     while (dispatched < leavers.length) {
       appendIndent(inout output, depth);
       if (leaverNext[dispatched] < declaration.statements.length) {
-        output.append(`if (frame->scope_leave == ${leavers[dispatched] + 1}) goto _z_scope_exit_${leaverNext[dispatched]};\n`);
+        output.append(`if (frame->scope_leave == ${leavers[dispatched] + 1}) {\n`);
+        appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[leavers[dispatched]].cleanups,
+          leaverExits[dispatched], depth + 1);
+        appendIndent(inout output, depth + 1);
+        output.append(`goto _z_scope_exit_${leaverNext[dispatched]};\n`);
+        appendIndent(inout output, depth);
+        output.append("}\n");
       } else {
         output.append(`if (frame->scope_leave == ${leavers[dispatched] + 1}) { frame->scope_leave = 0; goto _z_scope_left_${leavers[dispatched]}; }\n`);
       }
@@ -16568,7 +16702,11 @@ function appendGeneratorHelpers(
         some(value) => copy value;
         none => throw "native generator lost local type evidence";
       };
-      output.append(`  ${try cType(type)} ${yieldFrameBindingField(statement.name)};\n`);
+      const viewed = localHoldsView(source.statements, source.expressions, fieldStatement - 1);
+      output.append(`  ${viewed ? "const " : ""}${try cType(type)} ${viewed ? "*" : ""}${yieldFrameBindingField(statement.name)};\n`);
+      if (viewed && localHoldsTextPart(source, fieldStatement - 1)) {
+        output.append(`  Z_String ${yieldFrameBindingField(statement.name)}_part;\n`);
+      }
       if (statement.liveFlag.byteLength > 0) output.append(`  bool ${statement.liveFlag};\n`);
     }
     try appendFrameCollectionLoopFields(inout output, program, source);
@@ -16727,8 +16865,13 @@ function appendYieldFrameHelpers(
     let hasTimer = false;
     // Spawn sites in statement (source) order: one invocation slot each.
     let spawnSites = Array<usize>();
+    const own = frameOwnStatements(source);
     let childStatement: usize = 0;
     while (childStatement < source.statements.length) {
+      if (!own[childStatement]) {
+        childStatement = childStatement + 1;
+        continue;
+      }
       if (yieldFrameAwaitExpression(source, childStatement) < source.expressions.length) hasChild = true;
       if (source.statements[childStatement].kind == LoweredStatementKind.delayStatement) hasTimer = true;
       if (yieldFrameSpawnExpression(source, childStatement) < source.expressions.length) spawnSites.push(childStatement);
@@ -16740,7 +16883,7 @@ function appendYieldFrameHelpers(
     let scopeHandleNames = Array<String>();
     let handleStatement: usize = 0;
     while (handleStatement < source.statements.length) {
-      if (yieldFrameScopeHandle(source, handleStatement)) {
+      if (own[handleStatement] && yieldFrameScopeHandle(source, handleStatement)) {
         let named = false;
         for (const existing of scopeHandleNames) {
           if (existing == source.statements[handleStatement].name) named = true;
@@ -16752,13 +16895,19 @@ function appendYieldFrameHelpers(
     let ownedScopes = Array<usize>();
     let ownedStatement: usize = 0;
     while (ownedStatement < source.statements.length) {
-      if (yieldFrameOwnedScope(source, ownedStatement)) ownedScopes.push(ownedStatement);
+      if (own[ownedStatement] && yieldFrameOwnedScope(source, ownedStatement)) ownedScopes.push(ownedStatement);
       ownedStatement = ownedStatement + 1;
     }
-    if (scopeHandleNames.length > 0 || ownedScopes.length > 0) hasChild = true;
-    // The frame joins what it owns before it completes: spawn slots, named
-    // scopes' handles, and the scopes its locals created.
-    const ownsChildren = hasSpawns || scopeHandleNames.length > 0 || ownedScopes.length > 0
+    let workers = Array<usize>();
+    let workerStatement: usize = 0;
+    while (workerStatement < source.statements.length) {
+      if (own[workerStatement] && yieldFrameWorker(source, workerStatement)) workers.push(workerStatement);
+      workerStatement = workerStatement + 1;
+    }
+    if (scopeHandleNames.length > 0 || ownedScopes.length > 0 || workers.length > 0) hasChild = true;
+    // The frame joins what it owns before it completes: spawn slots, workers,
+    // named scopes' handles, and the scopes its locals created.
+    const ownsChildren = hasSpawns || scopeHandleNames.length > 0 || ownedScopes.length > 0 || workers.length > 0
       || yieldFrameHasAttemptedScope(source);
     let declaration = framedBody(source);
     // The frame holds its own statements' locals, not a closure's.
@@ -16834,6 +16983,10 @@ function appendYieldFrameHelpers(
     let hoistedTypes = Array<LoweredType>();
     let hoistStatement: usize = 0;
     while (hoistStatement < declaration.statements.length) {
+      if (!own[hoistStatement]) {
+        hoistStatement = hoistStatement + 1;
+        continue;
+      }
       const nestedAwaits = yieldFrameNestedAwaits(declaration, hoistStatement);
       for (const site of nestedAwaits) {
         const moved = declaration.expressions.length;
@@ -17041,6 +17194,10 @@ function appendYieldFrameHelpers(
       const fieldName = field.finish();
       // A spawned task local is its invocation slot.
       if (spawnLocal) output.append(`  Z_AsyncInvocation ${fieldName};\n`);
+      else if (localHoldsView(source.statements, source.expressions, localStatement - 1)) {
+        output.append(`  const ${try cType(type)} *${fieldName};\n`);
+        if (localHoldsTextPart(source, localStatement - 1)) output.append(`  Z_String ${fieldName}_part;\n`);
+      }
       else try appendYieldFrameField(inout output, program, type, fieldName);
       if (statement.liveFlag.byteLength > 0) {
         output.append("  bool ");
@@ -17123,7 +17280,8 @@ function appendYieldFrameHelpers(
       output.append(" (frame->_z_binding_");
       appendCBindingName(inout output, statement.name);
       const localCxx = match (in statement.type) {
-        some(type) => !spawnLocal && yieldFrameHoldsCxx(program, type);
+        some(type) => !spawnLocal && yieldFrameHoldsCxx(program, type)
+          && !localHoldsView(source.statements, source.expressions, macroStatement - 1);
         none => false;
       };
       if (localCxx) output.append(".get()");
@@ -17150,7 +17308,8 @@ function appendYieldFrameHelpers(
       const spawnLocal = yieldFrameSpawnExpression(source, cleanupStatement) < source.expressions.length;
       const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (!frameLocal || spawnLocal) continue;
+      if (!frameLocal || spawnLocal
+        || localHoldsView(source.statements, source.expressions, cleanupStatement - 1)) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost cleanup type evidence";
@@ -17209,7 +17368,8 @@ function appendYieldFrameHelpers(
     while (cxxLocal > 0) {
       cxxLocal = cxxLocal - 1;
       const statement = view source.statements[cxxLocal];
-      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
+      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length
+        || localHoldsView(source.statements, source.expressions, cxxLocal)) continue;
       match (in statement.type) {
         some(type) => {
           if (yieldFrameHoldsCxx(program, type)) {
@@ -17271,13 +17431,13 @@ function appendYieldFrameHelpers(
     } else output.append(`  if (task->cancellation_requested) { ${hasTimer ? "z_stage1_async_remove_timer(task); " : ""}${name}_cleanup(frame); task->cancelled = true; task->completed = true; return; }\n  switch (frame->state) {\n    case 0: break;\n`);
     let index: usize = 0;
     while (index < declaration.statements.length) {
-      if (declaration.statements[index].kind == LoweredStatementKind.schedulerYieldStatement
+      if (own[index] && (declaration.statements[index].kind == LoweredStatementKind.schedulerYieldStatement
         || declaration.statements[index].streamAwait > 0
         || declaration.statements[index].kind == LoweredStatementKind.yieldStatement
         || declaration.statements[index].kind == LoweredStatementKind.delayStatement
         || yieldFrameAwaitExpression(declaration, index) < declaration.expressions.length
         || yieldFrameJoinExpression(declaration, index) < declaration.expressions.length
-        || yieldFrameCancelExpression(declaration, index) < declaration.expressions.length) {
+        || yieldFrameCancelExpression(declaration, index) < declaration.expressions.length)) {
         output.append(`    case ${index + 1}: goto _z_resume_${index};\n`);
       }
       index = index + 1;
@@ -17296,10 +17456,24 @@ function appendYieldFrameHelpers(
       output.append(`    case ${declaration.statements.length + 1 + spawnSites.length + finishHandle}: goto _z_finish_scope_${finishHandle};\n`);
       finishHandle = finishHandle + 1;
     }
+    const workerState = declaration.statements.length + 1 + spawnSites.length + scopeHandleNames.length + ownedScopes.length;
+    let finishWorker: usize = 0;
+    while (finishWorker < workers.length) {
+      output.append(`    case ${workerState + finishWorker}: goto _z_finish_worker_${finishWorker};\n`);
+      finishWorker = finishWorker + 1;
+    }
     let scopeStatement: usize = 0;
     while (scopeStatement < declaration.statements.length) {
+      if (!own[scopeStatement]) {
+        scopeStatement = scopeStatement + 1;
+        continue;
+      }
       const scopeSpawns = yieldFrameScopeSpawns(declaration, scopeStatement);
+      const scopeWorkers = yieldFrameScopeWorkers(declaration, scopeStatement);
       for (const site of scopeSpawns) {
+        output.append(`    case ${yieldFrameScopeJoinState(declaration, site)}: goto _z_scope_join_${site};\n`);
+      }
+      for (const site of scopeWorkers) {
         output.append(`    case ${yieldFrameScopeJoinState(declaration, site)}: goto _z_scope_join_${site};\n`);
       }
       if (yieldFrameScopeHandle(declaration, scopeStatement)) {
@@ -17335,6 +17509,13 @@ function appendYieldFrameHelpers(
         const slot = yieldFrameSpawnSlot(source, spawnSites[site]);
         output.append(`  if (${slot}.task != NULL) {\n    if (frame->cancel_children) z_stage1_async_request_cancel(${slot}.task);\n    frame->state = ${declaration.statements.length + 1 + site};\n    if (!${slot}.task->completed) { ${slot}.task->waiter = task; return; }\n_z_finish_${site}:;\n    ${name}_release_slot(task, &${slot});\n  }\n`);
         site = site + 1;
+      }
+      // Workers come before the scopes they may still be giving work to.
+      let worker: usize = 0;
+      while (worker < workers.length) {
+        const resume = `_z_finish_worker_${worker}`;
+        try appendYieldFrameWorkerJoin(inout output, declaration, workers[worker], workerState + worker, resume, 1);
+        worker = worker + 1;
       }
       // A scope left by `return`, a failure, or cancellation still holds its
       // handle: close it (cancel it, on a failure) and join it, newest first.
@@ -25153,6 +25334,7 @@ function appendThreadTaskRuntime(
       output.append(taskName);
       output.append("_destroy, .callable_context = NULL, .release_context = NULL };\n}\n\n");
       output.append(`static __attribute__((unused)) Z_AsyncInvocation z_stage1_async_thread_join_${taskName}_start(Z_AsyncExecutor *executor, Z_${taskName} *worker, bool cancel) {\n  Z_AsyncInvocation invocation = z_stage1_async_thread_await_${taskName}_start(executor, worker);\n  z_stage1_async_thread_await_${taskName}_task *frame = (z_stage1_async_thread_await_${taskName}_task *)invocation.task;\n  frame->discard_result = true;\n  frame->cancel_worker = cancel;\n  invocation.take_result = NULL;\n  return invocation;\n}\n\n`);
+      output.append(`static __attribute__((unused)) bool Z_${taskName}_runs(Z_${taskName} *task) {\n  if (task->storage == NULL || task->storage->joined) return false;\n  Z_${taskName}_lock(task->storage);\n  const bool finished = task->storage->finished;\n  Z_${taskName}_unlock(task->storage);\n  return !finished;\n}\n\n`);
     }
   }
 }
@@ -33601,6 +33783,12 @@ function programUsesAsyncThreadAwait(
       for (const root of declaration.roots) {
         if (asyncLinearOwnedThread(declaration, root)) return true;
       }
+    }
+    if (declaration.asyncSuspension != "yield-frame") continue;
+    let index: usize = 0;
+    while (index < declaration.statements.length) {
+      if (yieldFrameWorker(declaration, index)) return true;
+      index = index + 1;
     }
   }
   return false;

@@ -12,7 +12,7 @@ These need Stage 0 for now, so run them with `bun run z run <path>`:
 | Swift | The four projects in `examples/interop/swift` |
 | Applications | `z-curl`, `z-sdl3`, `zapp-appkit` |
 | C, C++, and `unsafe` | `c/foreign-handle.zs`, `cpp/cpp-interop.zs`, `unsafe/native-boundary.zs`, `async/thread-native.zs`, `async/thread-native-errors.zs` |
-| Objective-C | `objc/protocol-conformance.zs`, `objc/desktop-ownership/ownership-boundaries.zs` |
+| Objective-C | `objc/protocol-conformance.zs` |
 | Async | `async/async-callable-tasks.zs`, `language/control-flow/async-for-await-destructuring.zs` |
 
 Applications and interop probes with `z.json` are also runnable as projects: pass

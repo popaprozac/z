@@ -133,7 +133,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -150,9 +150,10 @@ import { TextBuffer } from "std/text";
 import { internalBackendFailure } from "./native-backend-errors.zs";
 import { validateSpecializedExpressions } from "./semantic-specialization-expressions.zs";
 import { checkGenericAggregateInstance, checkGenericInstance, checkNativeObjCSubclassInstance } from "./module-resolver.zs";
-import { requireNativeInstanceCopies, validateNativeLowerability } from "./native-lowerability.zs";
+import { requireNativeInstanceCopies, scopeWaitingBlocks, validateNativeLowerability } from "./native-lowerability.zs";
 import { foldCompileTimeBranches } from "./comptime.zs";
 import { respellRepeatedLocals, withWrittenNames } from "./repeated-locals.zs";
+import { askInsideLoop } from "./waiting-blocks.zs";
 import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
 import {
   directoryName,
@@ -838,6 +839,9 @@ export struct LoweredCleanup {
   resets: boolean = false;
   // A list of plain values: there is nothing to release.
   ownsNothing: boolean = false;
+  // Releases nothing itself: here an `async scope` joins what it started and
+  // releases what its body bound.
+  leavesScope: boolean = false;
 }
 
 export struct LoweredLiveFlag {
@@ -6652,6 +6656,7 @@ function copyCleanup(in cleanup: LoweredCleanup): LoweredCleanup {
     endsRead: cleanup.endsRead,
     resets: cleanup.resets,
     ownsNothing: cleanup.ownsNothing,
+    leavesScope: cleanup.leavesScope,
   });
 }
 
@@ -7405,6 +7410,7 @@ function statementFallsThrough(in arena: StatementArena, index: usize): boolean 
   if (
     arena.nodes[index].kind == StatementKind.blockStatement
     || arena.nodes[index].kind == StatementKind.unsafeStatement
+    || arena.nodes[index].kind == StatementKind.asyncScopeStatement
   ) {
     let children = Array<usize>();
     for (const child of arena.nodes[index].children) {
@@ -7492,10 +7498,17 @@ function appendCleanupCopies(
 // What a body owns at one of its points, oldest first. A `break` or a
 // `continue` releases what the pass took since `passStart`; a `select`, what
 // its value construct took since `valueStart`; a `return`, everything.
+// A `select` that gives an `async scope` its value releases what that took
+// since `scopeStart`, and a failure what an attempted one took since
+// `attemptStart`.
 struct OwnerStack {
   cleanups: Array<LoweredCleanup>;
   passStart: usize = 0;
   valueStart: usize = 0;
+  scopeStart: usize = 0;
+  attemptStart: usize = 0;
+  // The sequence planned next is the body of an `async scope`.
+  scopeBody: boolean = false;
 }
 
 function appendStatementCleanupsSince(
@@ -8029,7 +8042,9 @@ function planCleanupStatement(
   // A value scope's `select` leaves the scope: it releases what the scope
   // declared so far, once the scope has joined its children.
   if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")) {
-    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, owners.passStart);
+    const failure = loweredStatementHasLabel(statements[loweredIndex], "scope-failure");
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups,
+      failure ? owners.attemptStart : owners.scopeStart);
     return;
   }
   // A `select` leaves its value construct: it releases what the construct
@@ -8108,20 +8123,19 @@ function planCleanupStatement(
     && statements[loweredIndex].children.length == 1
     && loweredStatementHasLabel(statements[statements[loweredIndex].children[0]], "value-scope")
   ) {
-    const scopeBody = statements[statements[loweredIndex].children[0]].children[0];
+    const scopeBlock = statements[loweredIndex].children[0];
     const scopeSource = valueScopeSourceStatements(arena, sourceIndex, statements[loweredIndex]);
-    let scopeLowered = Array<usize>();
-    for (const child of statements[scopeBody].children) {
-      scopeLowered.push(child);
-    }
     let entered = copy owners;
-    entered.passStart = entered.cleanups.length;
-    // The body never falls off its end (every path selects or returns), so
-    // the `select` that leaves carries the cleanups, not the block.
-    const unusedAtBlockEnd = try planCleanupSequence(
-      program, importedTypes, evidence, arena, ownerName, scopeSource, scopeLowered, entered,
-      expressions, moveIndex, inout statements, inout liveFlags
-    );
+    entered.scopeStart = entered.cleanups.length;
+    if (loweredStatementHasLabel(statements[scopeBlock], "attempt-scope")) entered.attemptStart = entered.cleanups.length;
+    try planScopeBody(program, importedTypes, evidence, arena, ownerName, scopeSource, scopeBlock, entered,
+      expressions, moveIndex, inout statements, inout liveFlags);
+    return;
+  }
+  if (arena.nodes[sourceIndex].kind == StatementKind.asyncScopeStatement) {
+    const scopeSource = copy arena.nodes[arena.nodes[sourceIndex].children[0]].children;
+    try planScopeBody(program, importedTypes, evidence, arena, ownerName, scopeSource, loweredIndex, owners,
+      expressions, moveIndex, inout statements, inout liveFlags);
     return;
   }
   if (
@@ -8301,6 +8315,33 @@ function planCleanupStatement(
   }
 }
 
+// The body of an `async scope` is a block of its own. What the body itself
+// binds goes when the scope exits, after the scope has joined what it started:
+// the frame does that. What blocks inside it bind goes before that.
+function planScopeBody(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in source: Array<usize>,
+  scopeBlock: usize,
+  in owners: OwnerStack,
+  in expressions: Array<LoweredExpression>,
+  in moveIndex: CleanupMoveIndex,
+  inout statements: Array<LoweredStatement>,
+  inout liveFlags: Array<LoweredLiveFlag>
+): void throws String {
+  const lowered = copy statements[statements[scopeBlock].children[0]].children;
+  let entered = copy owners;
+  entered.scopeBody = true;
+  const introduced = try planCleanupSequence(program, importedTypes, evidence, arena, ownerName, source, lowered,
+    entered, expressions, moveIndex, inout statements, inout liveFlags);
+  for (const cleanup of introduced) {
+    if (cleanup.endsRead) statements[scopeBlock].cleanups.push(copyCleanup(cleanup));
+  }
+}
+
 function planCleanupSequence(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -8316,6 +8357,7 @@ function planCleanupSequence(
   inout liveFlags: Array<LoweredLiveFlag>
 ): Array<LoweredCleanup> throws String {
   let current = copy owners;
+  current.scopeBody = false;
   let introduced = Array<LoweredCleanup>();
   let rootIndex: usize = 0;
   while (rootIndex < sourceRoots.length) {
@@ -8520,6 +8562,11 @@ function planCleanupSequence(
         loweredIndex
       );
     }
+    if (owners.scopeBody) {
+      current.cleanups.push(LoweredCleanup({
+        name: "", type: LoweredType({ kind: LoweredTypeKind.voidType, name: "" }), guard: "", leavesScope: true,
+      }));
+    }
     try planCleanupStatement(
       program,
       importedTypes,
@@ -8534,6 +8581,9 @@ function planCleanupSequence(
       inout statements,
       inout liveFlags
     );
+    if (owners.scopeBody) {
+      const exited = current.cleanups.pop();
+    }
     appendCleanupCopies(inout current.cleanups, bound);
     appendCleanupCopies(inout introduced, bound);
     rootIndex = rootIndex + 1;
@@ -15998,10 +16048,14 @@ function resolvedExpressionResolutionIndex(
   // value it names. resolvedExpressionTypeName reads a conditional's arms.
   if (tree.nodes[index].kind == ExpressionKind.conditionalExpression) return evidence.expressionResolutions.length;
   // A value-producing scope keeps its type under its own key, apart from
-  // any expression that begins with it.
-  const offset = tree.nodes[index].kind == ExpressionKind.asyncScopeExpression
-    ? asyncScopeValueOffset(tree.nodes[index].offset)
-    : tree.nodes[index].offset;
+  // any expression that begins with it. One that waiting-blocks.zs made has
+  // the type of the branch, await or `select` it stands for.
+  const offset = tree.nodes[index].offset;
+  if (tree.nodes[index].kind == ExpressionKind.asyncScopeExpression) {
+    const made = madeScopeKey(tree, index);
+    if (made == "") return evidenceResolutionAt(evidence, asyncScopeValueOffset(offset));
+    if (made == "branch") return evidenceResolutionAt(evidence, awaitedBranchKey(offset));
+  }
   return evidenceResolutionAt(evidence, offset);
 }
 
@@ -19537,7 +19591,7 @@ function lowerExpressionNode(
     ranScope = tree.nodes[ranScope].children[0];
   }
   if (tree.nodes[ranScope].kind == ExpressionKind.asyncScopeExpression) {
-    const bindingName = scopeValueBindingName(tree.nodes[ranScope].offset);
+    const bindingName = scopeValueBindingName(tree, ranScope);
     let candidate = output.length;
     while (candidate > 0) {
       candidate = candidate - 1;
@@ -29923,12 +29977,14 @@ function lowerValueArmStatement(
     arena.nodes[index].kind == StatementKind.expressionStatement
     || arena.nodes[index].kind == StatementKind.selectStatement
   ) {
-    // What the value holds inside it runs first: a `try` under the root
-    // (the root's own is the destination's) and a `match` value.
+    // What the value holds inside it runs first: a scope, a `try` under the
+    // root (the root's own is the destination's) and a `match` value.
     let preludes = Array<usize>();
     let lowered: usize = 0;
     match (in arena.nodes[index].expression) {
       some(expression) => {
+        try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context, index,
+          false, expression, inout expressions, inout statements, inout preludes);
         try appendNestedTryPreludeRoots(program, importedTypes, evidence, arena, ownerName, context, expression,
           false, inout expressions, inout statements, inout preludes);
         try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
@@ -35589,8 +35645,14 @@ function lowerScopeSelect(
 // declared without a value and the scope runs inside it as a statement scope
 // does, in the same frame, so `return` still leaves the function and nothing
 // is captured.
-function scopeValueBindingName(offset: usize): String {
-  return `_z_stage1_scope_value_${offset}`;
+function scopeValueBindingName(in tree: ExpressionTree, index: usize): String {
+  return `_z_stage1_scope_value_${madeScopeKey(tree, index)}${tree.nodes[index].offset}`;
+}
+
+// What a scope that waiting-blocks.zs made stands for, "" for a written one.
+function madeScopeKey(in tree: ExpressionTree, index: usize): String {
+  if (tree.nodes[index].labels.length != 1) return "";
+  return copy tree.nodes[index].labels[0];
 }
 
 // A value-producing scope inside a larger statement runs first, as a nested
@@ -35712,7 +35774,7 @@ function appendScopeUnitPreludes(
         tree, site, inout expressions, inout statements, inout roots);
       continue;
     }
-    const bindingName = scopeValueBindingName(tree.nodes[site].offset);
+    const bindingName = scopeValueBindingName(tree, site);
     const typeName = match (resolvedExpressionTypeName(evidence, tree, site)) {
       some(name) => name;
       none => throw "native value-producing async scope lost its checked type";
@@ -39186,10 +39248,25 @@ export function collectStatementTree(
   }
 }
 
+// Whether a local is a pointer to what it views.
+export function localHoldsView(
+  in statements: Array<LoweredStatement>, in expressions: Array<LoweredExpression>, index: usize
+): boolean {
+  return match (in statements[index].expression) {
+    some(initializer) => expressions[initializer].resultView
+      || expressions[initializer].kind == LoweredExpressionKind.viewProjection
+      || expressions[initializer].kind == LoweredExpressionKind.arenaCreate
+      || (expressions[initializer].kind == LoweredExpressionKind.fieldValue
+        && expressionHasLabel(expressions[initializer], "resultView"));
+    none => false;
+  };
+}
+
 function ensureMainFrameLocalLiveFlags(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in roots: Array<usize>,
+  in expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>,
   inout liveFlags: Array<LoweredLiveFlag>
 ): void {
@@ -39197,6 +39274,7 @@ function ensureMainFrameLocalLiveFlags(
     if (
       statements[root].kind != LoweredStatementKind.localStatement
       || statements[root].liveFlag.byteLength > 0
+      || localHoldsView(statements, expressions, root)
     ) continue;
     const frameLocalNeedsCleanup = match (in statements[root].type) {
       some(type) => moduleTypeNeedsCleanup(program, importedTypes, type);
@@ -39288,7 +39366,7 @@ function lowerFunction(
     }
   }
   if (declaration.asynchronous && declaration.name != "main") {
-    // C++ frame storage and async generator streams exist only in the
+    // C++ frame storage, views and async generator streams exist only in the
     // general frame: skip the shape tiers.
     const asyncGeneratorBody = generatorCompletionTypeName(declaration);
     // A method awaited through a trait value runs in its general frame, which
@@ -39300,11 +39378,11 @@ function lowerFunction(
       }
     }
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
-      || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
+      || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0 || declaration.holdsView
       || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
       || functionAwaitsChannel(program, importedTypes, evidence, declaration)
       || try functionAwaitLendsObject(program, importedTypes, evidence, declaration);
-    let firstTierSchedulerYield = !cxxFrame && executorAffinity != "thread.main"
+    let firstTierSchedulerYield = !cxxFrame && !declaration.holdsWorker && executorAffinity != "thread.main"
       && functionUsesFirstTierSchedulerYield(program, declaration);
     // The first tier carries cleanup-free values and no error, as the
     // lowerability pass requires; any other function takes a frame.
@@ -39352,7 +39430,9 @@ function lowerFunction(
         }
       }
     }
-    const firstTierTailAwait = !cxxFrame && ((
+    // Of these tiers only the linear one waits for a worker without blocking.
+    const waitsForWorker = !declaration.holdsWorker || (firstTierLinearAwait && !firstTierDoubleAwait);
+    const firstTierTailAwait = !cxxFrame && waitsForWorker && ((
         executorAffinity != "thread.main"
         && (
         functionUsesFirstTierTailAwait(declaration)
@@ -39699,6 +39779,7 @@ function lowerFunction(
       program,
       importedTypes,
       frameLocals,
+      expressions,
       inout statements,
       inout liveFlags
     );
@@ -39706,7 +39787,7 @@ function lowerFunction(
   if (frameOwners) {
     let frameLocals = Array<usize>();
     collectStatementTree(statements, planningRoots, inout frameLocals);
-    ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals,
+    ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals, expressions,
       inout statements, inout liveFlags);
   }
   // An async function that isn't a frame drives each wait inside one C call, so
@@ -39738,6 +39819,7 @@ function lowerFunction(
       program,
       importedTypes,
       segment.roots,
+      expressions,
       inout statements,
       inout liveFlags
     );
@@ -47616,7 +47698,8 @@ export function fillDefaultArguments(
 // Every emitting command runs these after checking and before lowering, in
 // this order: the build mode folds `build.<fact>` reads and `if comptime`
 // branches and turns awaited hops into placed calls, placing workers become
-// blocks, locals that repeat a name in a frame get their own spelling,
+// blocks, locals that repeat a name in a frame get their own spelling, what
+// an async function waits for in a block or a lazy operand gets a scope,
 // lowerability is validated, and left-off default arguments are filled in.
 export function prepareCheckedModules(
   inout modules: Array<ParsedModule>,
@@ -47626,6 +47709,7 @@ export function prepareCheckedModules(
   foldCompileTimeBranches(inout modules, graph, release);
   blockPlacingWorkers(inout modules);
   const respelled = try respellRepeatedLocals(inout modules, inout graph);
+  scopeWaitingBlocks(inout modules, graph);
   match (attempt validateNativeLowerability(modules, graph)) {
     success => {}
     failure(error) => {
@@ -47645,30 +47729,7 @@ function repeatThrowingConditions(inout arena: StatementArena): void {
   const count = arena.nodes.length;
   let index: usize = 0;
   while (index < count) {
-    if (throwingLoop(arena, index)) {
-      const asked = arena.nodes.length;
-      let ask = conditionStatement(StatementKind.ifStatement, arena.nodes[index]);
-      ask.expression = copy arena.nodes[index].expression;
-      ask.children.push(asked + 1);
-      ask.children.push(asked + 2);
-      const enter = conditionStatement(StatementKind.blockStatement, arena.nodes[index]);
-      let leave = conditionStatement(StatementKind.blockStatement, arena.nodes[index]);
-      leave.children.push(asked + 3);
-      const stop = conditionStatement(StatementKind.breakStatement, arena.nodes[index]);
-      const always = alwaysTrue(arena.nodes[index]);
-      arena.nodes.push(ask);
-      arena.nodes.push(enter);
-      arena.nodes.push(leave);
-      arena.nodes.push(stop);
-      arena.nodes[index].expression = Option.some(always);
-      const body = arena.nodes[index].children[0];
-      let children = Array<usize>();
-      children.push(asked);
-      for (const child of arena.nodes[body].children) {
-        children.push(child);
-      }
-      arena.nodes[body].children = children;
-    }
+    if (throwingLoop(arena, index)) askInsideLoop(inout arena, index);
     index = index + 1;
   }
 }
@@ -47783,49 +47844,6 @@ function repeatAggregateConditions(inout aggregate: AggregateDeclaration): void 
     }
     none => {}
   }
-}
-
-function conditionStatement(kind: StatementKind, in loop: Statement): Statement {
-  return Statement({
-    kind,
-    mutableBinding: false,
-    name: "",
-    nameOffset: 0,
-    nameLine: 0,
-    nameColumn: 0,
-    typeAnnotation: Option<TypeReference>.none,
-    expression: Option<ExpressionSyntax>.none,
-    secondExpression: Option<ExpressionSyntax>.none,
-    objectBindings: Array<ObjectBinding>(),
-    children: Array<usize>(),
-    offset: loop.offset,
-    line: loop.line,
-    column: loop.column,
-  });
-}
-
-function alwaysTrue(in loop: Statement): ExpressionSyntax {
-  let nodes = Array<ExpressionNode>();
-  nodes.push(ExpressionNode({
-    kind: ExpressionKind.booleanExpression,
-    value: "true",
-    optionalAccess: false,
-    children: Array<usize>(),
-    statements: Array<usize>(),
-    labels: Array<String>(),
-    typeReferences: Array<TypeReference>(),
-    offset: loop.offset,
-    line: loop.line,
-    column: loop.column,
-  }));
-  return ExpressionSyntax({
-    tokens: "true",
-    assignment: false,
-    tree: Option.some(ExpressionTree({ nodes, root: 0 })),
-    offset: loop.offset,
-    line: loop.line,
-    column: loop.column,
-  });
 }
 
 function fillProgramDefaultArguments(
