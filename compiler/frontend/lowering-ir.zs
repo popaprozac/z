@@ -133,7 +133,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, expressionResolutionIndex, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
 import {
   collectionMethodSignature,
   numericBitsType,
@@ -38582,6 +38582,12 @@ function lowerStatementCore(
                 );
               }
             }
+          }
+        } else if (arena.nodes[index].kind == StatementKind.yieldStatement
+          || arena.nodes[index].kind == StatementKind.throwStatement) {
+          const declared = expressionResolutionIndex(evidence, arena.nodes[index].offset);
+          if (declared < evidence.expressionResolutions.length) {
+            expectedTypeName = copy evidence.expressionResolutions[declared].typeName;
           }
         }
         if (expectedTypeName.byteLength > 0) {

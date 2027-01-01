@@ -4865,6 +4865,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(heldAwaits.status, 0, heldAwaits.stderr);
   assert.equal(heldAwaits.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-held-awaits.txt"), "utf8"));
+  // A yielded or thrown value is built as the type its function declares.
+  const declaredTypes = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-yield-throw-types.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(declaredTypes.status, 0, declaredTypes.stderr);
+  assert.equal(declaredTypes.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-yield-throw-types.txt"), "utf8"));
   // A `for await` releases what it got, and what its body declared, as each
   // pass ends: at its end, by `continue`, `break`, `return`, an error, or a
   // cancellation.

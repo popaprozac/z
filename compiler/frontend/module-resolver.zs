@@ -22059,6 +22059,9 @@ function checkStatement(
             arena.nodes[index].line, arena.nodes[index].column, actual, inout evidence);
           expectedError = copy actual;
         }
+        // Lowering builds the value as this type, as it does a returned one.
+        recordValueResolutionAt(modules, moduleIndex, arena.nodes[index].offset,
+          arena.nodes[index].line, arena.nodes[index].column, expectedError, inout evidence);
         try requireExpressionSyntaxType(
           module,
           modules,
@@ -22097,6 +22100,8 @@ function checkStatement(
           inout evidence
         );
         if (expectedYield.byteLength > 0) {
+          recordValueResolutionAt(modules, moduleIndex, arena.nodes[index].offset,
+            arena.nodes[index].line, arena.nodes[index].column, expectedYield, inout evidence);
           try requireExpressionSyntaxType(
             module,
             modules,
