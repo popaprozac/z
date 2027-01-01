@@ -4969,7 +4969,8 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   ].join("\n");
   const board = [
     "@thread(main) class Board { lines: Array<String>; function clear(inout this): void { this.lines.clear(); } }",
-    "@thread(main) async function clearBoard(board: Board): void { await delay(1); let changed = board; changed.clear(); }",
+    // Starting the job runs main's ready work, so this wait must outlast that.
+    "@thread(main) async function clearBoard(board: Board): void { await delay(50); let changed = board; changed.clear(); }",
     "@thread(main) function ping(): void {}",
     "@thread(main) function run(): void { const board = new Board({ lines: Array<String>(text(1), text(2)) }); const tasks = new TaskScope(); tasks.schedule(thread.main, async move (): void => { await clearBoard(board); }); show(board); }",
     "function main(): i32 { run(); return 0; }",
@@ -5015,10 +5016,10 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /main\.zs:10: this changes "lines", which the call at main\.zs:20 is still reading/],
     // Main runs what is queued for it while a block's end waits for a worker.
     ["worker-in-a-block", `${board}\n`
-      + "@thread(main) function show(board: Board): void { for (const line of board.lines) { if (line.byteLength > 0) { const worker = thread.spawn(async move (): i32 => { await delay(40); await ping(); return 1; }); } console.log(line); } }",
+      + "@thread(main) function show(board: Board): void { for (const line of board.lines) { if (line.byteLength > 0) { const worker = thread.spawn(async move (): i32 => { await delay(200); await ping(); return 1; }); } console.log(line); } }",
       /main\.zs:20: this changes "lines", which the loop at main\.zs:25 is still reading/],
     ["worker-in-a-called-function", `${board}\n`
-      + "@thread(main) function wait(): void { const worker = thread.spawn(async move (): i32 => { await delay(40); await ping(); return 1; }); }\n"
+      + "@thread(main) function wait(): void { const worker = thread.spawn(async move (): i32 => { await delay(200); await ping(); return 1; }); }\n"
       + "@thread(main) function show(board: Board): void { for (const line of board.lines) { wait(); console.log(line); } }",
       /main\.zs:20: this changes "lines", which the loop at main\.zs:26 is still reading/],
     // Releasing an object runs its `deinit`, and making one its constructor.
