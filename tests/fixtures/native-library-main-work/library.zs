@@ -19,19 +19,20 @@ const page = Once<Page>();
 @thread(main)
 function startPage(): OnceLifetime<Page> {
   const made = new Page();
-  made.tasks.schedule(thread.main, async move (): void => await count(2));
   // Still waiting at shutdown, which cancels it.
   made.tasks.schedule(thread.main, async move (): void => {
     await delay(120000);
     host_show("long job finished");
   });
+  // Last: scheduling runs main's ready work, a timer that came due included.
+  made.tasks.schedule(thread.main, async move (): void => await count(2));
   return page.initialize(made);
 }
 
 async function count(steps: i32): void {
   let step: i32 = 1;
   while (step <= steps) {
-    await delay(5);
+    await delay(50);
     host_show(`step ${step}`);
     step = step + 1;
   }
