@@ -4226,6 +4226,37 @@ test("checks calls to sleep and delay natively", () => {
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "done\n");
 });
 
+test("asks for a direct await on calls that only wait natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const before = `import { delay } from "std/time";
+import { thread } from "std/thread";
+import { TaskScope } from "std/async";
+import { AsyncGenerator } from "std/iteration";
+async function one(): i32 { await delay(1); return 1; }
+async function items(): AsyncGenerator<i32> { yield 1; }
+`;
+  const cases: [string, string, string][] = [
+    ["function main(): i32 { const work = thread.spawn(move (): i32 => 1); work.cancel(); return 0; }", "7:75", "Task.cancel"],
+    ["function main(): i32 { const work = thread.spawn(move (): i32 => 1); const left = work.cancel(); return 0; }",
+      "7:88", "Task.cancel"],
+    ["async function main(): i32 { const work = task one(); const stop = task work.cancel(); return 0; }",
+      "7:78", "Task.cancel"],
+    ["function main(): i32 { const jobs = new TaskScope(); jobs.cancel(); return 0; }", "7:59", "TaskScope.cancel"],
+    ["function main(): i32 { const jobs = new TaskScope(); const left = jobs.close(); return 0; }",
+      "7:72", "TaskScope.close"],
+    ["async function main(): i32 { let steps = items(); const next = task steps.next(); return 0; }",
+      "7:75", "AsyncGenerator.next"],
+  ];
+  cases.forEach(([program, place, call], position) => {
+    const input = resolve(directory, `direct-await-${position}.zs`);
+    writeFileSync(input, `${before}${program}\n`);
+    const check = spawnSync(driver, ["check", input], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(check.status, 1, check.stderr);
+    assert.ok(check.stderr.includes(`${input}:${place}: error[Z0702]: ${call} requires direct await: `
+      + "write `await` before it, inside an async function"), check.stderr);
+  });
+});
+
 test("makes oneshot channels natively", () => {
   const { directory, driver } = standaloneDriver();
   const strip = (output: string) => output.replace(/^(compiled|cache hit)[^\n]*\n/gm, "");
@@ -5178,6 +5209,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(waitingReleases.status, 0, waitingReleases.stderr);
   assert.equal(waitingReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-block-releases.txt"), "utf8"));
+  const returnedWaits = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-returned-waits.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(returnedWaits.status, 0, returnedWaits.stderr);
+  assert.equal(returnedWaits.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-returned-waits.txt"), "utf8"));
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {

@@ -10193,6 +10193,20 @@ function bindSpawnedTaskHandle(
   }
 }
 
+// Cancelling a task, ending a scope and stepping an async generator wait, so
+// the call at `index` means something only directly under an `await`.
+function requireDirectAwait(
+  in module: ParsedModule, in tree: ExpressionTree, index: usize, in handle: String, in method: String
+): void throws ModuleResolveError {
+  for (const node of tree.nodes) {
+    if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1 && node.children[0] == index) return;
+  }
+  const member = tree.nodes[index].children[0];
+  throw codedModuleResolutionError(ModuleResolveErrorKind.typeMismatch, "Z0702", module.path,
+    `${handle}.${method} requires direct await: write \`await\` before it, inside an async function`,
+    tree.nodes[member].line, tree.nodes[member].column, 1);
+}
+
 // `await child.cancel()` joins the child, so it releases the child's loans.
 function releaseCancelledTaskLoans(
   in tree: ExpressionTree,
@@ -18605,6 +18619,7 @@ function inferExpressionNodeKind(
                 node.column
               );
             }
+            try requireDirectAwait(module, tree, index, "TaskScope", methodName);
             return "Task<void>";
           }
           throw resolutionError(
@@ -18616,15 +18631,21 @@ function inferExpressionNodeKind(
           );
         }
         match (genericTypeShape(ownerType)) {
-          some(task) => if (task.base == "Task" && methodName == "cancel") {
-            const argumentNodes = callArgumentNodes(children);
-            if (argumentNodes.length != 0) throw resolutionError(
-              ModuleResolveErrorKind.typeMismatch, module.path, "Task.cancel expects no arguments", node.line, node.column
-            );
-            // It joins the task, so the handle is used up, as by await.
-            try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType, false,
-              inout bindings);
-            return "Task<void>";
+          some(task) => {
+            if (task.base == "AsyncGenerator" && methodName == "next") {
+              try requireDirectAwait(module, tree, index, "AsyncGenerator", methodName);
+            }
+            if (task.base == "Task" && methodName == "cancel") {
+              const argumentNodes = callArgumentNodes(children);
+              if (argumentNodes.length != 0) throw resolutionError(
+                ModuleResolveErrorKind.typeMismatch, module.path, "Task.cancel expects no arguments", node.line, node.column
+              );
+              try requireDirectAwait(module, tree, index, "Task", methodName);
+              // It joins the task, so the handle is used up, as by await.
+              try consumeOwnedExpressionNode(module, modules, moduleIndex, tree, receiverIndex, ownerType, false,
+                inout bindings);
+              return "Task<void>";
+            }
           }
           none => {}
         }

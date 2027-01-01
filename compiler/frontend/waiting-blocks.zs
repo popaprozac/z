@@ -8,7 +8,8 @@
 // - `a || await b()` runs as `a || async scope { select await b(); }`, and so
 //   do `&&` and the branches of `? :`.
 //
-// A `while` that awaits in its head asks inside the loop instead.
+// A `while` that awaits in its head asks inside the loop instead, and a
+// `return` of a wait that gives nothing returns after it.
 //
 // native-lowerability.zs keeps the scopes only where the frame then holds the
 // body.
@@ -437,6 +438,19 @@ export function askInsideLoop(inout arena: StatementArena, index: usize): void {
     children.push(child);
   }
   arena.nodes[body].children = children;
+}
+
+// `return await delay(1);` as `{ await delay(1); return; }`.
+export function returnAfterWait(inout arena: StatementArena, index: usize): void {
+  let wait = copy arena.nodes[index];
+  wait.kind = StatementKind.expressionStatement;
+  let block = statementAt(StatementKind.blockStatement, wait);
+  const end = statementAt(StatementKind.returnStatement, wait);
+  block.children.push(arena.nodes.length);
+  block.children.push(arena.nodes.length + 1);
+  arena.nodes.push(wait);
+  arena.nodes.push(end);
+  arena.nodes[index] = block;
 }
 
 function statementAt(kind: StatementKind, in place: Statement): Statement {
