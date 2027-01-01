@@ -8212,6 +8212,8 @@ function planCleanupStatement(
     arena.nodes[sourceIndex].kind == StatementKind.ifStatement
     || arena.nodes[sourceIndex].kind == StatementKind.whileStatement
     || arena.nodes[sourceIndex].kind == StatementKind.forStatement
+    || arena.nodes[sourceIndex].kind == StatementKind.forAwaitStatement
+    || arena.nodes[sourceIndex].kind == StatementKind.forTryAwaitStatement
   ) {
     // The binding of a loop over a generator or an iterator owns each value
     // it is given, and that of a loop over a collection its own reference to
@@ -8264,7 +8266,8 @@ function planCleanupStatement(
           const bindingName = copy statements[loweredIndex].name;
           const moved = cleanupIndexMovesBinding(moveIndex, bindingName, arena.nodes[sourceIndex].nameOffset);
           let guard = "";
-          if (moved) {
+          // The frame of a `for await` may end during any pass.
+          if (moved || loweredStatementHasLabel(statements[loweredIndex], "await")) {
             guard = ownerLiveFlag(bindingName);
             statements[loweredIndex].liveFlag = copy guard;
             liveFlags.push(LoweredLiveFlag({ owner: copy bindingName, name: copy guard, parameter: false }));
@@ -38796,9 +38799,7 @@ function lowerStatementCore(
             // pass ends (planCleanupStatement).
             match (in type) {
               some(elementType) => {
-                if (!asyncIteration && moduleTypeNeedsCleanup(program, importedTypes, elementType)) {
-                  labels.push("owned");
-                }
+                if (moduleTypeNeedsCleanup(program, importedTypes, elementType)) labels.push("owned");
               }
               none => {}
             }

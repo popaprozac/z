@@ -4877,6 +4877,15 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(heldAwaits.status, 0, heldAwaits.stderr);
   assert.equal(heldAwaits.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-held-awaits.txt"), "utf8"));
+  // A `for await` releases what it got, and what its body declared, as each
+  // pass ends: at its end, by `continue`, `break`, `return`, an error, or a
+  // cancellation.
+  const streamReleases = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-for-await-releases.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(streamReleases.status, 0, streamReleases.stderr);
+  assert.equal(streamReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-for-await-releases.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,

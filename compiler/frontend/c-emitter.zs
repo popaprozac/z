@@ -14296,11 +14296,13 @@ function withoutMatchArmBindings(in declaration: LoweredFunction, arm: usize): L
   return scoped;
 }
 
-// Payloads of match arms that suspend live in the frame; an owned one has a
-// live flag that its moves clear and frame cleanup honors.
+// Payloads of match arms that suspend live in the frame, and so does what a
+// `for await` is at; an owned one has a live flag that its moves clear and
+// frame cleanup honors.
 struct YieldFramePayloads {
   names: Array<String>;
-  // Where each binds, for cleanup order.
+  // Where each binds, for cleanup order. Of two that bind at the same
+  // statement, the later one here is around the other.
   arms: Array<usize>;
   types: Array<LoweredType>;
   owned: Array<boolean>;
@@ -14328,6 +14330,20 @@ function collectYieldFramePayloads(
   });
   let payloadMatch: usize = 0;
   while (payloadMatch < declaration.statements.length) {
+    if (yieldFrameForAwait(declaration.statements[payloadMatch])) {
+      const bindingName = copy declaration.statements[payloadMatch].name;
+      if (asyncFrameBinds(declaration, bindingName)) throw "native yield frames cannot reuse a local binding name yet";
+      declaration.asyncFrameBindings.push(copy bindingName);
+      const elementType = match (in declaration.statements[payloadMatch].type) {
+        some(type) => copy type;
+        none => throw "native async frame lost a `for await` binding type";
+      };
+      payloads.names.push(bindingName);
+      payloads.arms.push(yieldFrameEarliestStatement(declaration, payloadMatch));
+      payloads.types.push(elementType);
+      payloads.owned.push(labelsContain(declaration.statements[payloadMatch].labels, "owned"));
+      payloads.found.push(false);
+    }
     if (declaration.statements[payloadMatch].kind == LoweredStatementKind.matchStatement) {
       const looksUp = labelsContain(declaration.statements[payloadMatch].labels, "niche-view-option");
       const plainMatch = (looksUp || !declaration.statements[payloadMatch].cppPayload)
@@ -14409,8 +14425,9 @@ function appendYieldFramePayloadMacros(inout output: TextBuffer, in payloads: Yi
 function appendYieldFramePayloadCleanups(
   inout cleanup: Array<LoweredCleanup>, in payloads: YieldFramePayloads, statement: usize
 ): void {
-  let payload: usize = 0;
-  while (payload < payloads.names.length) {
+  let payload = payloads.names.length;
+  while (payload > 0) {
+    payload = payload - 1;
     const object = payloads.types[payload].kind == LoweredTypeKind.foreignObjCType && !payloads.found[payload];
     if (payloads.arms[payload] == statement && (payloads.owned[payload] || object)) {
       cleanup.push(LoweredCleanup({
@@ -14418,7 +14435,6 @@ function appendYieldFramePayloadCleanups(
         guard: payloads.owned[payload] ? `_z_stage1_live_${payloads.names[payload]}` : "",
       }));
     }
-    payload = payload + 1;
   }
 }
 
@@ -14979,15 +14995,6 @@ function appendYieldFrameCancel(
   output.append("}\n");
 }
 
-// The child function type of an `await f(...)` in a frame.
-function firstStreamLoopNamed(in declaration: LoweredFunction, in loops: Array<usize>, loop: usize): boolean {
-  for (const earlier of loops) {
-    if (earlier == loop) return true;
-    if (declaration.statements[earlier].name == declaration.statements[loop].name) return false;
-  }
-  return true;
-}
-
 function yieldFrameForAwait(in statement: LoweredStatement): boolean {
   return statement.kind == LoweredStatementKind.forStatement && labelsContain(statement.labels, "await");
 }
@@ -15054,9 +15061,14 @@ function appendYieldFrameForAwait(
   output.append(`if (${current}.tag != Z_${shape.inner}Tag_some) break;\n`);
   appendIndent(inout output, depth + 2);
   output.append(`frame->${yieldFrameBindingField(statement.name)} = ${current}.payload.some;\n`);
+  if (statement.liveFlag.byteLength > 0) {
+    appendIndent(inout output, depth + 2);
+    output.append(`${statement.liveFlag} = true;\n`);
+  }
   appendIndent(inout output, depth + 1);
   output.append("}\n");
   try appendYieldFrameStatement(inout output, program, declaration, statement.children[0], depth + 1);
+  appendYieldFrameCleanups(inout output, program, declaration, statement.cleanups, depth + 1);
   appendIndent(inout output, depth);
   output.append("}\n");
   output.append(`_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
@@ -16220,14 +16232,28 @@ function appendAsyncGeneratorCompletion(
   appendGeneratorStep(inout output, shape, finalVariant, completed);
   output.append(";\n");
   if (shape.outer.byteLength > 0) output.append("  }\n");
+  if (generatorStepOwns(program, source.returnType.name)) output.append("  frame->generator_step_waits = true;\n");
   output.append("  frame->generator_finished = true;\n  frame->generator_active = false;\n");
+}
+
+// Whether a step has something to release when nobody takes it, as when the
+// function that asked for it is cancelled.
+function generatorStepOwns(in program: LoweredProgram, in handle: String): boolean {
+  const step = generatorStepName(handle);
+  return loweredEnumNeedsDeinit(program, step);
 }
 
 // Each `next()` re-arms the persistent frame's task for one advancement; the
 // awaiting parent ends the advancement after taking its step, and dropping
 // the handle destroys the frame.
-function appendAsyncGeneratorStream(inout output: TextBuffer, in name: String): void {
-  output.append(`static void ${name}_end_advance(Z_AsyncTask *task) {\n  z_stage1_async_remove_queued(task);\n  task->waiter = NULL;\n  ((${name} *)task)->generator_active = false;\n}\n`);
+function appendAsyncGeneratorStream(
+  inout output: TextBuffer, in program: LoweredProgram, in name: String, in handle: String
+): void {
+  output.append(`static void ${name}_end_advance(Z_AsyncTask *task) {\n  ${name} *frame = (${name} *)task;\n  z_stage1_async_remove_queued(task);\n  task->waiter = NULL;\n  frame->generator_active = false;\n`);
+  if (generatorStepOwns(program, handle)) {
+    output.append(`  if (frame->generator_step_waits) Z_${generatorStepName(handle)}_deinit(&frame->generator_step);\n  frame->generator_step_waits = false;\n`);
+  }
+  output.append("}\n");
   output.append(`static Z_AsyncInvocation ${name}_start_next(void *context, Z_AsyncExecutor *executor) {\n  ${name} *frame = (${name} *)context;\n  if (executor == NULL || frame->generator_active || frame->generator_finished || frame->task.cancelled) abort();\n  frame->generator_active = true;\n  frame->task.completed = false;\n  frame->task.cancellation_requested = false;\n  frame->task.waiter = NULL;\n  frame->task.executor = executor;\n  return (Z_AsyncInvocation){ .task = &frame->task, .take_result = ${name}_take, .destroy = ${name}_end_advance };\n}\n`);
   output.append(`static void ${name}_drop(void *context) {\n  ${name} *frame = (${name} *)context;\n  if (frame->generator_active) abort();\n  ${name}_destroy(&frame->task);\n}\n\n`);
 }
@@ -16446,6 +16472,10 @@ function appendGeneratorYield(
     // The step completes this advancement; the frame waits for the next one.
     output.append("frame->generator_step = _z_generator_step;\n");
     appendIndent(inout output, depth);
+    if (generatorStepOwns(program, declaration.returnType.name)) {
+      output.append("frame->generator_step_waits = true;\n");
+      appendIndent(inout output, depth);
+    }
     output.append("frame->generator_active = false;\n");
     appendIndent(inout output, depth);
     output.append("task->completed = true;\n");
@@ -16782,8 +16812,8 @@ function appendYieldFrameHelpers(
       }
       declaration.asyncFrameBindings.push(copy handleName);
     }
-    // `for await` loops keep their binding (and a stream they own) in the
-    // frame; each step is a synthesized `await stream.next()` child.
+    // `for await` loops keep a stream they own in the frame; each step is a
+    // synthesized `await stream.next()` child.
     let streamLoops = Array<usize>();
     let loopIndex: usize = 0;
     while (loopIndex < declaration.statements.length) {
@@ -16804,25 +16834,6 @@ function appendYieldFrameHelpers(
           value: copy declaration.statements[loopIndex].labels[0], children: Array<usize>(stream),
           statements: Array<usize>(), labels: Array<String>("generator-next") }));
         declaration.statements[loopIndex].streamAwait = step + 1;
-        // Sequential loops may share a binding name, and so its frame field.
-        let sharedBinding = false;
-        for (const earlier of streamLoops) {
-          if (declaration.statements[earlier].name != declaration.statements[loopIndex].name) continue;
-          const sameType = match (in declaration.statements[earlier].type) {
-            some(earlierType) => match (in declaration.statements[loopIndex].type) {
-              some(type) => earlierType.kind == type.kind && earlierType.name == type.name;
-              none => false;
-            }
-            none => false;
-          };
-          if (!sameType) throw "native async frame `for await` loops share a binding name with different types";
-          sharedBinding = true;
-        }
-        if (!sharedBinding) {
-          const bindingName = copy declaration.statements[loopIndex].name;
-          if (asyncFrameBinds(declaration, bindingName)) throw "native yield frames cannot reuse a local binding name yet";
-          declaration.asyncFrameBindings.push(bindingName);
-        }
         streamLoops.push(loopIndex);
         hasChild = true;
       }
@@ -16863,6 +16874,7 @@ function appendYieldFrameHelpers(
     output.append(`typedef struct ${name} {\n  Z_AsyncTask task;\n  uint32_t state;\n`);
     if (streamStep.byteLength > 0) {
       output.append(`  bool generator_active;\n  bool generator_finished;\n  Z_${streamStep} generator_step;\n`);
+      if (generatorStepOwns(program, source.returnType.name)) output.append("  bool generator_step_waits;\n");
     }
     if (hasChild) output.append("  Z_AsyncInvocation child;\n");
     try appendYieldFramePayloadFields(inout output, payloads);
@@ -17049,14 +17061,6 @@ function appendYieldFrameHelpers(
       }
     }
     for (const loop of streamLoops) {
-      const elementType = match (in declaration.statements[loop].type) {
-        some(type) => copy type;
-        none => throw "native async frame lost a `for await` binding type";
-      };
-      const bindingField = yieldFrameBindingField(declaration.statements[loop].name);
-      if (firstStreamLoopNamed(declaration, streamLoops, loop)) {
-        try appendYieldFrameField(inout output, program, elementType, bindingField);
-      }
       if (yieldFrameStreamIsOwned(declaration, loop)) {
         output.append(`  Z_${declaration.statements[loop].labels[0]} _z_binding__z_stream_${loop};\n  bool _z_stream_${loop}_live;\n`);
       }
@@ -17064,11 +17068,6 @@ function appendYieldFrameHelpers(
     output.append(`} ${name};\n`);
     appendFrameKeptMacros(inout output, kept, true);
     for (const loop of streamLoops) {
-      if (firstStreamLoopNamed(declaration, streamLoops, loop)) {
-        output.append("#define _z_stage1_frame_binding_");
-        appendCBindingName(inout output, declaration.statements[loop].name);
-        output.append(` (frame->${yieldFrameBindingField(declaration.statements[loop].name)})\n`);
-      }
       if (yieldFrameStreamIsOwned(declaration, loop)) {
         output.append(`#define _z_stage1_frame_binding__z_stream_${loop} (frame->_z_binding__z_stream_${loop})\n`);
       }
@@ -17438,16 +17437,12 @@ function appendYieldFrameHelpers(
       borrowUndef = borrowUndef + 1;
     }
     for (const loop of streamLoops) {
-      if (firstStreamLoopNamed(declaration, streamLoops, loop)) {
-        output.append("#undef _z_stage1_frame_binding_");
-        appendCBindingName(inout output, declaration.statements[loop].name);
-        output.append("\n");
-      }
       if (yieldFrameStreamIsOwned(declaration, loop)) output.append(`#undef _z_stage1_frame_binding__z_stream_${loop}\n`);
     }
     output.append(`static void ${name}_take(Z_AsyncTask *task, void *output) {\n  if (!task->completed || task->cancelled) abort();\n`);
     if (streamStep.byteLength > 0) {
       output.append(`  *(Z_${streamStep} *)output = ((${name} *)task)->generator_step;\n`);
+      if (generatorStepOwns(program, source.returnType.name)) output.append(`  ((${name} *)task)->generator_step_waits = false;\n`);
     } else if (source.returnType.kind != LoweredTypeKind.voidType) {
       if (resultNeedsDeinit) output.append(`  if (!((${name} *)task)->live_result) abort();\n`);
       if (yieldFrameHoldsCxx(program, source.returnType)) {
@@ -17486,7 +17481,7 @@ function appendYieldFrameHelpers(
       argument = argument + 1;
     }
     output.append(`  return (Z_AsyncInvocation){ .task = &frame->task, .take_result = ${name}_take, .destroy = ${name}_destroy };\n}\n\n`);
-    if (streamStep.byteLength > 0) appendAsyncGeneratorStream(inout output, name);
+    if (streamStep.byteLength > 0) appendAsyncGeneratorStream(inout output, program, name, source.returnType.name);
   }
 }
 
