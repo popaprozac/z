@@ -15222,6 +15222,15 @@ test("keeps the main executor running while main waits for an async call nativel
   const run = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   assert.equal(run.signal, null, "the program hung");
   assert.equal(run.status, 0, run.stderr);
+
+  // So does a wait inside a task on main, but only for what those workers ask.
+  const serving = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/main-wait-serves-workers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(serving.signal, null, "the program hung");
+  assert.equal(serving.status, 0, serving.stderr);
+  assert.equal(serving.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/main-wait-serves-workers.txt"), "utf8"));
 }, 300_000);
 
 test("hops `await` of main-only Objective-C and C calls to thread.main natively", () => {

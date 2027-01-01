@@ -491,7 +491,9 @@ the request wins that race, the body is skipped and transferred captures are
 still destroyed. If the worker has started—or has already completed—`cancel()`
 joins it and destroys the unclaimed `T` or active `Result<T, E>` payload. A
 pending direct request to `thread.main` is completed while joining so neither
-side deadlocks, then its unclaimed outcome is destroyed. This is deliberately
+side deadlocks, then its unclaimed outcome is destroyed. What the worker awaits
+on main runs during that join too
+([executor placement](executor-placement.md#scheduling-and-cancellation)). This is deliberately
 cooperative: the first tier does not interrupt a synchronous worker body or an
 already-running main-thread operation.
 

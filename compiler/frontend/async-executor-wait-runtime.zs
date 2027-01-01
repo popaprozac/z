@@ -62,11 +62,27 @@ static bool z_stage1_async_wait_for_work(Z_AsyncExecutor *executor) {
 #endif
 `);
   }
+  output.append(conditionWait(timers, "executor->timers"));
+  output.append(`  }
+  z_stage1_async_external_unlock(executor);
+  // Timeout and spurious wakes both require another predicate check by the
+  // driver. False is reserved for no remaining source of work.
+  return true;
+}
+
+`);
+  return output.finish();
+}
+
+// Sleeps until the executor is signaled or `timer`, when there is one, is due.
+// With the executor's external lock held.
+export function conditionWait(timers: boolean, in timer: String): String {
+  let output = TextBuffer();
   if (timers) {
     output.append(`
-    if (executor->timers != NULL) {
+    if (${timer} != NULL) {
       const uint64_t now = z_stage1_async_now_ms();
-      const uint64_t deadline_ms = executor->timers->wake_at_ms;
+      const uint64_t deadline_ms = ${timer}->wake_at_ms;
       const uint64_t remaining = deadline_ms > now ? deadline_ms - now : 0;
 #if defined(_WIN32)
       const DWORD timeout = remaining >= (uint64_t)INFINITE ? INFINITE - 1 : (DWORD)remaining;
@@ -107,13 +123,6 @@ static bool z_stage1_async_wait_for_work(Z_AsyncExecutor *executor) {
       if (pthread_cond_wait(&executor->external_condition, &executor->external_mutex) != 0) abort();
 #endif
     }
-  }
-  z_stage1_async_external_unlock(executor);
-  // Timeout and spurious wakes both require another predicate check by the
-  // driver. False is reserved for no remaining source of work.
-  return true;
-}
-
 `);
   return output.finish();
 }
