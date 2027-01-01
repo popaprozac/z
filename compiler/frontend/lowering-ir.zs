@@ -17855,6 +17855,16 @@ function lowerAsyncMethodTailCall(
     }
     if (parameterModes.length >= argument) {
       value = lendStoredCallable(tree, argumentInput, parameterModes[argument - 1], value, output);
+      // A list goes to a Slice as in an awaited function's call.
+      if (parameterTypes.length >= argument) {
+        const sliceTypeName = resolvedLocalTypeAlias(program, parameterTypes[argument - 1]);
+        value = try lowerSliceArgument(program, importedTypes, evidence, tree,
+          argumentInput, sliceTypeName, value, inout output);
+        if (parameterModes[argument - 1] == "inout" || parameterModes[argument - 1] == "in") {
+          value = try lendHeldSlice(program, importedTypes, evidence, tree, argumentInput,
+            parameterTypes[argument - 1], value, inout output);
+        }
+      }
       value = try holdAwaitedPlace(program, importedTypes, evidence, tree, argumentInput,
         parameterModes[argument - 1], value, inout holds, inout output);
     }
@@ -19484,6 +19494,9 @@ function lowerExpressionNode(
         );
       }
     }
+    // The name keeps its own type: a list lent as a Slice is captured as a list.
+    if (output[lowered].kind == LoweredExpressionKind.localValue && output[lowered].labels.length == 0
+      && referencedType.byteLength > 0) output[lowered].labels.push(move referencedType);
     return lowered;
   }
   if (tree.nodes[index].kind == ExpressionKind.numberExpression) {
@@ -31040,6 +31053,45 @@ function lowerLiftedOperationAwait(
   throw "native block-bodied async closures cannot yet capture `this`, capture without `move`, place work on an executor, or be written in generic code";
 }
 
+// A frame keeps a struct written in an awaited call until the call is done. A
+// worker without one, as in generic code, holds it as a plain call does.
+function holdLentStructs(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  start: usize,
+  inout expressions: Array<LoweredExpression>
+): void throws String {
+  const end = expressions.length;
+  let index = start;
+  while (index < end) {
+    const method = expressions[index].kind == LoweredExpressionKind.methodCall;
+    if (method || expressions[index].kind == LoweredExpressionKind.asyncFunctionAwait) {
+      // A method call names its receiver's kind, mode and type first.
+      const named: usize = method ? 3 : 0;
+      let argument: usize = 1;
+      while (argument < expressions[index].children.length
+        && named + argument <= expressions[index].labels.length) {
+        const value = expressions[index].children[argument];
+        if (expressions[index].labels[named + argument - 1] == "in"
+          && expressions[value].kind == LoweredExpressionKind.structValue) {
+          const name = copy expressions[value].value;
+          const type = try lowerModuleTypeName(program, importedTypes, name);
+          let held = value;
+          if (moduleTypeNeedsCleanup(program, importedTypes, type)) {
+            held = pushExpression(inout expressions, LoweredExpressionKind.borrowedTemporary, name,
+              Array<usize>(value), Array<String>());
+          } else {
+            held = lendCleanupFreeTemporary(name, value, inout expressions);
+          }
+          expressions[index].children[argument] = held;
+        }
+        argument = argument + 1;
+      }
+    }
+    index = index + 1;
+  }
+}
+
 // The worker's spawn passes its captures and names the lifted frame instead
 // of lowering the body inline.
 function attachLiftedWorker(
@@ -32417,6 +32469,7 @@ function completeNativeClosureBlocks(
         }
         placedExpression = placedExpression + 1;
       }
+      try holdLentStructs(program, importedTypes, bodyExpressionStart, inout expressions);
       const bodyExpressionEnd = expressions.length;
       const captures = try collectThreadClosureCaptures(
         program,

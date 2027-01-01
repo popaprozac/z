@@ -1,0 +1,24 @@
+text 2, long enough to be on the heap
+text 2, long enough to be on the heap
+text 1, long enough to be on the heap
+text 2, long enough to be on the heap
+methods 10
+text 12, long enough to be on the heap
+text 14, long enough to be on the heap
+text 16, long enough to be on the heap
+text 18, long enough to be on the heap
+text 19, long enough to be on the heap
+lists 15
+text 21, long enough to be on the heap
+text 23, long enough to be on the heap
+desk text 24, long enough to be on the heap
+texts 6
+1 text 31, long enough to be on the heap
+ends 2
+text 42, long enough to be on the heap
+text 43, long enough to be on the heap
+end 43
+text 44, long enough to be on the heap
+end 44
+typed 1 43 45
+generic 7
