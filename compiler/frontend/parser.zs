@@ -290,6 +290,8 @@ export struct FunctionDeclaration {
   // still run at the function's end, only a frame waits for it without
   // blocking the thread, which the worker may need.
   holdsWorker: boolean = false;
+  // Whether one of its own locals is a view. Set with `holdsWorker`.
+  holdsView: boolean = false;
   // `@if(...)` on a class or struct method: loading keeps it only where the
   // condition holds.
   condition: Option<ExpressionSyntax> = Option<ExpressionSyntax>.none;

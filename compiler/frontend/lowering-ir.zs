@@ -39200,10 +39200,25 @@ export function collectStatementTree(
   }
 }
 
+// Whether a local is a pointer to what it views.
+export function localHoldsView(
+  in statements: Array<LoweredStatement>, in expressions: Array<LoweredExpression>, index: usize
+): boolean {
+  return match (in statements[index].expression) {
+    some(initializer) => expressions[initializer].resultView
+      || expressions[initializer].kind == LoweredExpressionKind.viewProjection
+      || expressions[initializer].kind == LoweredExpressionKind.arenaCreate
+      || (expressions[initializer].kind == LoweredExpressionKind.fieldValue
+        && expressionHasLabel(expressions[initializer], "resultView"));
+    none => false;
+  };
+}
+
 function ensureMainFrameLocalLiveFlags(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in roots: Array<usize>,
+  in expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>,
   inout liveFlags: Array<LoweredLiveFlag>
 ): void {
@@ -39211,6 +39226,7 @@ function ensureMainFrameLocalLiveFlags(
     if (
       statements[root].kind != LoweredStatementKind.localStatement
       || statements[root].liveFlag.byteLength > 0
+      || localHoldsView(statements, expressions, root)
     ) continue;
     const frameLocalNeedsCleanup = match (in statements[root].type) {
       some(type) => moduleTypeNeedsCleanup(program, importedTypes, type);
@@ -39302,7 +39318,7 @@ function lowerFunction(
     }
   }
   if (declaration.asynchronous && declaration.name != "main") {
-    // C++ frame storage and async generator streams exist only in the
+    // C++ frame storage, views and async generator streams exist only in the
     // general frame: skip the shape tiers.
     const asyncGeneratorBody = generatorCompletionTypeName(declaration);
     // A method awaited through a trait value runs in its general frame, which
@@ -39314,7 +39330,7 @@ function lowerFunction(
       }
     }
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
-      || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0
+      || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0 || declaration.holdsView
       || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
       || functionAwaitsChannel(program, importedTypes, evidence, declaration)
       || try functionAwaitLendsObject(program, importedTypes, evidence, declaration);
@@ -39715,6 +39731,7 @@ function lowerFunction(
       program,
       importedTypes,
       frameLocals,
+      expressions,
       inout statements,
       inout liveFlags
     );
@@ -39722,7 +39739,7 @@ function lowerFunction(
   if (frameOwners) {
     let frameLocals = Array<usize>();
     collectStatementTree(statements, planningRoots, inout frameLocals);
-    ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals,
+    ensureMainFrameLocalLiveFlags(program, importedTypes, frameLocals, expressions,
       inout statements, inout liveFlags);
   }
   // An async function that isn't a frame drives each wait inside one C call, so
@@ -39754,6 +39771,7 @@ function lowerFunction(
       program,
       importedTypes,
       segment.roots,
+      expressions,
       inout statements,
       inout liveFlags
     );

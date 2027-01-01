@@ -3567,12 +3567,15 @@ function validateYieldFrameStorage(
         if (binding.offset == field.bindingOffset) matches = true;
       }
       if (!matches) continue;
-      if (typeMentionsAnyParameter(binding.typeName, typeParameters)) continue;
+      const viewedBlock = stringStartsWith(binding.typeName, "view ") && initializedByBlock(statement);
+      if (!viewedBlock && typeMentionsAnyParameter(binding.typeName, typeParameters)) continue;
       const visiting = Array<String>();
       if (statement.kind == StatementKind.variableStatement
         && initializesBorrowingClosure(graph, moduleIndex, statement)) {
         throw storedBorrowingClosureBoundary(path, statement);
       }
+      // A view is a pointer in the frame. What it points at stays where it is.
+      if (!viewedBlock && frameKeepsView(modules, graph, moduleIndex, binding.typeName, typeParameters)) continue;
       if (!nativeYieldFrameStorageSupported(modules, graph, moduleIndex, binding.typeName, visiting)) {
         throw loweringBoundary(path, "Z0700",
           `native yield-frame local "${binding.name}" requires supported owned frame storage; borrowed views and other native storage remain outside this tier`,
@@ -3580,6 +3583,23 @@ function validateYieldFrameStorage(
       }
     }
   }
+}
+
+// Whether a local gets its value from a `match` or from a value block.
+function initializedByBlock(in statement: Statement): boolean {
+  return match (in statement.expression) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let held = false;
+        for (const node of tree.nodes) {
+          if (node.kind != ExpressionKind.closureExpression && node.statements.length > 0) held = true;
+        }
+        select held;
+      }
+      none => false;
+    }
+    none => false;
+  };
 }
 
 // A closure without `move` reads the locals around it where they are. While its
@@ -4004,6 +4024,41 @@ function refuseUnframedAsyncClosuresIn(
   }
 }
 
+// Whether `name` is a view that a frame can keep: a pointer to a value that
+// stays where it is. A borrowed C handle is not one.
+function frameKeepsView(
+  in modules: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in name: String,
+  in typeParameters: Array<String>
+): boolean {
+  if (!stringStartsWith(name, "view ")) return false;
+  const viewed = name.copyBytes(5, name.byteLength);
+  if (typeMentionsAnyParameter(viewed, typeParameters)) return true;
+  const visiting = Array<String>();
+  return nativeYieldFrameStorageSupported(modules, graph, moduleIndex, viewed, visiting);
+}
+
+// Whether an async function keeps a view in one of its own locals.
+function keepsView(
+  in modules: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in declaration: FunctionDeclaration,
+  in ownerTypeParameters: Array<TypeParameter>
+): boolean {
+  if (!declaration.asynchronous || moduleIndex >= graph.modules.length) return false;
+  const closureOwned = closureOwnedStatements(declaration.body);
+  const ownerNames = declaredTypeParameterNames(Array<String>(), ownerTypeParameters);
+  const typeParameters = declaredTypeParameterNames(ownerNames, declaration.typeParameters);
+  let index: usize = 0;
+  while (index < declaration.body.nodes.length) {
+    if (!closureOwned[index] && declaration.body.nodes[index].kind == StatementKind.variableStatement) {
+      for (const binding of graph.modules[moduleIndex].semanticEvidence.bindingResolutions) {
+        if (binding.offset == declaration.body.nodes[index].nameOffset
+          && frameKeepsView(modules, graph, moduleIndex, binding.typeName, typeParameters)) return true;
+      }
+    }
+    index = index + 1;
+  }
+  return false;
+}
+
 // Gives what waits inside a block, or in an operand that may not run, a scope
 // of its own (waiting-blocks.zs) wherever a frame then holds the body.
 export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph: ModuleGraph): void {
@@ -4021,6 +4076,9 @@ export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph:
       const holds = modules[moduleIndex].program.functions[index].name != "main"
         && keepsWorker(graph, inGraph, modules[moduleIndex].program, modules[moduleIndex].program.functions[index]);
       modules[moduleIndex].program.functions[index].holdsWorker = holds;
+      const views = keepsView(modules, graph, inGraph, modules[moduleIndex].program.functions[index],
+        Array<TypeParameter>());
+      modules[moduleIndex].program.functions[index].holdsView = views;
       index = index + 1;
     }
     index = 0;
@@ -4037,6 +4095,10 @@ export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph:
         const holds = keepsWorker(graph, inGraph, modules[moduleIndex].program,
           modules[moduleIndex].program.aggregates[index].methods[member]);
         modules[moduleIndex].program.aggregates[index].methods[member].holdsWorker = holds;
+        const views = keepsView(modules, graph, inGraph,
+          modules[moduleIndex].program.aggregates[index].methods[member],
+          modules[moduleIndex].program.aggregates[index].typeParameters);
+        modules[moduleIndex].program.aggregates[index].methods[member].holdsView = views;
         member = member + 1;
       }
       member = 0;
@@ -4204,12 +4266,12 @@ function validateNativeFunction(
   // A channel operation is a leaf task only the general frame awaits.
   const awaitsChannel = parsedModule < modules.length
     && functionAwaitsChannelOperation(moduleIndex, modules[parsedModule].program, graph, declaration);
-  // C++ frame storage and async generator streams exist only in the general
-  // frame (mirrors lowering's routing).
+  // C++ frame storage, views and async generator streams exist only in the
+  // general frame (mirrors lowering's routing).
   const cxxFrame = nativeAsyncSignatureHoldsCxx(graph, moduleIndex, declaration)
     || nativeAsyncGeneratorBody(declaration) || functionAwaitsStreamStep(declaration)
     || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
-    || awaitsChannel;
+    || awaitsChannel || declaration.holdsView;
   const firstTierSchedulerYield = !cxxFrame && !declaration.holdsWorker && functionHasFirstTierSchedulerYieldStorage(
     moduleIndex,
     modules,

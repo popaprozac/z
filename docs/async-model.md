@@ -705,6 +705,7 @@ native shapes. Growable arrays keep their native pointer/length/capacity
 descriptor in the frame, and fixed arrays or errors containing non-trivial C++
 values use aligned placement storage. Live flags make struct, enum, error, and
 collection moves explicit, ARC copies retain,
+a `view` local is a pointer to what it looks at, which the frame does not release,
 awaited results transfer between frames, and active `Option<T>`/`Result<T, E>`
 payloads are destroyed by tag. Frame destruction releases every value still
 owned on success or failure. Task frames also lower `throw`, `try await`,

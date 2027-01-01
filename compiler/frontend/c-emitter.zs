@@ -40,6 +40,7 @@ import { forFieldBindingField, forFieldBindingName, generatorLoopTemporaryName,
   viewPayloadLoadsAsValue,
   decodedObjCProtocolIdentity,
   asyncFrameLocalRoots,
+  localHoldsView,
   collectStatementTree,
   reportsForeignError,
   userMethodTarget,
@@ -9573,6 +9574,41 @@ function containsTextPart(in declaration: LoweredFunction, index: usize): boolea
   return false;
 }
 
+// Whether a view local may look at a part of a text, which has no storage of
+// its own.
+function localHoldsTextPart(in declaration: LoweredFunction, index: usize): boolean {
+  const text = match (in declaration.statements[index].type) {
+    some(type) => type.kind == LoweredTypeKind.stringType;
+    none => false;
+  };
+  if (!text) return false;
+  return match (in declaration.statements[index].expression) {
+    some(initializer) => containsTextPart(declaration, initializer);
+    none => false;
+  };
+}
+
+// The room for a part is its statement's. A frame's local outlives that, so the
+// frame keeps the part.
+function appendFrameTextPart(
+  inout output: TextBuffer, in declaration: LoweredFunction, index: usize, in field: String, depth: usize
+): void {
+  if (!containsTextPart(declaration, index)) return;
+  const kind = declaration.expressions[index].kind;
+  if (kind == LoweredExpressionKind.stringViewBytes || kind == LoweredExpressionKind.returnedTextView) {
+    appendIndent(inout output, depth);
+    output.append(`if (frame->${field} == &_z_stage1_part_${index}) { frame->${field}_part = _z_stage1_part_${index}; `);
+    output.append(`frame->${field} = &frame->${field}_part; }\n`);
+  }
+  if (kind == LoweredExpressionKind.optionalChain) {
+    appendFrameTextPart(inout output, declaration, declaration.expressions[index].children[0], field, depth);
+    return;
+  }
+  for (const child of declaration.expressions[index].children) {
+    appendFrameTextPart(inout output, declaration, child, field, depth);
+  }
+}
+
 // Room for what each `viewBytes` in a statement finds, and each call that
 // returns a text view. A part owns nothing,
 // so its room is the statement's even inside an operand that may not run: the
@@ -10421,22 +10457,7 @@ function appendLocalStatementStorage(
     some(_) => true;
     none => false;
   };
-  const viewStorage = match (in declaration.statements[index].expression) {
-    some(initializer) => declaration.expressions[initializer].resultView
-      || declaration.expressions[initializer].kind
-        == LoweredExpressionKind.viewProjection
-      || declaration.expressions[initializer].kind
-        == LoweredExpressionKind.arenaCreate
-      || (
-        declaration.expressions[initializer].kind
-          == LoweredExpressionKind.fieldValue
-        && labelsContain(
-          declaration.expressions[initializer].labels,
-          "resultView"
-        )
-      );
-    none => false;
-  };
+  const viewStorage = localHoldsView(declaration.statements, declaration.expressions, index);
   const classStorage = match (in declaration.statements[index].type) {
     some(storageType) => storageType.kind == LoweredTypeKind.classType
       || storageType.kind == LoweredTypeKind.foreignObjCType;
@@ -16018,9 +16039,18 @@ function appendYieldFrameStatement(
     };
     const localField = yieldFrameBindingField(statement.name);
     appendIndent(inout output, depth);
-    appendYieldFrameStoreStart(inout output, program, localType, localField);
-    try appendExpression(inout output, declaration, initializer);
-    appendYieldFrameStoreEnd(inout output, program, localType);
+    if (localHoldsView(declaration.statements, declaration.expressions, index)) {
+      output.append(`frame->${localField} = `);
+      try appendExpression(inout output, declaration, initializer);
+      output.append(";\n");
+      if (localType.kind == LoweredTypeKind.stringType) {
+        appendFrameTextPart(inout output, declaration, initializer, localField, depth);
+      }
+    } else {
+      appendYieldFrameStoreStart(inout output, program, localType, localField);
+      try appendExpression(inout output, declaration, initializer);
+      appendYieldFrameStoreEnd(inout output, program, localType);
+    }
     appendBorrowedTemporaryCleanups(inout output, declaration, initializer, depth);
     if (statement.liveFlag.byteLength > 0) {
       appendIndent(inout output, depth);
@@ -16188,7 +16218,8 @@ function appendYieldFrameStatement(
       for (const child of declared) {
         const local = view declaration.statements[child];
         if (local.kind != LoweredStatementKind.localStatement
-          || yieldFrameSpawnExpression(declaration, child) < declaration.expressions.length) continue;
+          || yieldFrameSpawnExpression(declaration, child) < declaration.expressions.length
+          || localHoldsView(declaration.statements, declaration.expressions, child)) continue;
         match (in local.type) {
           some(type) => {
             if (loweredTypeNeedsDeinit(program, type) || typeContainsObjectiveCStrongSlot(program, type)) {
@@ -16651,7 +16682,11 @@ function appendGeneratorHelpers(
         some(value) => copy value;
         none => throw "native generator lost local type evidence";
       };
-      output.append(`  ${try cType(type)} ${yieldFrameBindingField(statement.name)};\n`);
+      const viewed = localHoldsView(source.statements, source.expressions, fieldStatement - 1);
+      output.append(`  ${viewed ? "const " : ""}${try cType(type)} ${viewed ? "*" : ""}${yieldFrameBindingField(statement.name)};\n`);
+      if (viewed && localHoldsTextPart(source, fieldStatement - 1)) {
+        output.append(`  Z_String ${yieldFrameBindingField(statement.name)}_part;\n`);
+      }
       if (statement.liveFlag.byteLength > 0) output.append(`  bool ${statement.liveFlag};\n`);
     }
     try appendFrameCollectionLoopFields(inout output, program, source);
@@ -17139,6 +17174,10 @@ function appendYieldFrameHelpers(
       const fieldName = field.finish();
       // A spawned task local is its invocation slot.
       if (spawnLocal) output.append(`  Z_AsyncInvocation ${fieldName};\n`);
+      else if (localHoldsView(source.statements, source.expressions, localStatement - 1)) {
+        output.append(`  const ${try cType(type)} *${fieldName};\n`);
+        if (localHoldsTextPart(source, localStatement - 1)) output.append(`  Z_String ${fieldName}_part;\n`);
+      }
       else try appendYieldFrameField(inout output, program, type, fieldName);
       if (statement.liveFlag.byteLength > 0) {
         output.append("  bool ");
@@ -17221,7 +17260,8 @@ function appendYieldFrameHelpers(
       output.append(" (frame->_z_binding_");
       appendCBindingName(inout output, statement.name);
       const localCxx = match (in statement.type) {
-        some(type) => !spawnLocal && yieldFrameHoldsCxx(program, type);
+        some(type) => !spawnLocal && yieldFrameHoldsCxx(program, type)
+          && !localHoldsView(source.statements, source.expressions, macroStatement - 1);
         none => false;
       };
       if (localCxx) output.append(".get()");
@@ -17248,7 +17288,8 @@ function appendYieldFrameHelpers(
       const spawnLocal = yieldFrameSpawnExpression(source, cleanupStatement) < source.expressions.length;
       const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (!frameLocal || spawnLocal) continue;
+      if (!frameLocal || spawnLocal
+        || localHoldsView(source.statements, source.expressions, cleanupStatement - 1)) continue;
       const type = match (in statement.type) {
         some(value) => copy value;
         none => throw "native yield frame lost cleanup type evidence";
@@ -17307,7 +17348,8 @@ function appendYieldFrameHelpers(
     while (cxxLocal > 0) {
       cxxLocal = cxxLocal - 1;
       const statement = view source.statements[cxxLocal];
-      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length) continue;
+      if (!held[cxxLocal] || yieldFrameSpawnExpression(source, cxxLocal) < source.expressions.length
+        || localHoldsView(source.statements, source.expressions, cxxLocal)) continue;
       match (in statement.type) {
         some(type) => {
           if (yieldFrameHoldsCxx(program, type)) {

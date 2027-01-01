@@ -5051,6 +5051,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "patterns 303", "pair 1 2", "fields 34", "steps 37", "streams 4646", "scopes 24", "chosen 1 2",
     "first", "second", "captured 3", "closures 895", "load 6", "load 100", "scheduled 1", "scheduled 2", "",
   ].join("\n"));
+  // A view looks at the same value before and after its function waits.
+  const waitingViews = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-waiting-views.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(waitingViews.status, 0, waitingViews.stderr);
+  assert.equal(waitingViews.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-views.txt"), "utf8"));
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {
@@ -7705,6 +7712,24 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /error\[Z0704\]: cannot wait for this at the end of its block while borrowed storage "slot" is live; this match looks at a value through a class reference/],
     ["class Shelf { boxes: Map<String, Pair>; } async function read(shelf: Shelf): i32 { return match (shelf.boxes.get(\"a\")) { some(pair) => { if (pair.left > 0) { task delay(1); } select pair.right; } none => 0; }; }",
       /error\[Z0704\]: cannot wait for this at the end of its block while view "pair" is live; it was found through a class reference/],
+    // A view that looks through a class reference is done with before a wait.
+    ["async function read(box: Box): usize { const first = view box.items[0]; await delay(1); return first.byteLength; }",
+      /error\[Z0704\]: cannot await while view "first" is live; it was found through a class reference/],
+    ["method:async function read(): usize { const first = view this.items[0]; await delay(1); return first.byteLength; }",
+      /error\[Z0704\]: cannot await while view "first" is live; it was found through a class reference/],
+    ["async function read(holder: Holder): usize { const first = view holder.box.items[0]; if (first.byteLength > 0) { const worker = thread.spawn(move (): i32 => 1); } return first.byteLength; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "first" is live; it was found through a class reference/],
+    // So is one that a function found there, and one that looks into such a view.
+    ["function head(in box: Box): view String { return box.items[0]; } async function read(box: Box): usize { const first = head(box); await delay(1); return first.byteLength; }",
+      /error\[Z0704\]: cannot await while view "first" is live; it was found through a class reference/],
+    ["class Deck { names: Array<Named>; } struct Named { name: String; } async function read(deck: Deck): usize { const named = view deck.names[0]; const name = view named.name; await delay(1); return name.byteLength; }",
+      /error\[Z0704\]: cannot await while view "name" is live; it was found through a class reference/],
+    // The rest of an expression reads it after the block in it, and a loop's
+    // next pass does.
+    ["async function read(box: Box): usize { const first = view box.items[0]; const size = (async scope { const worker = thread.spawn(move (): i32 => 1); select usize(1); }) + first.byteLength; return size; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "first" is live; it was found through a class reference/],
+    ["async function read(box: Box): usize { const first = view box.items[0]; let size: usize = 0; for (const at of [1, 2]) { const one = if (at > 0) { const worker = thread.spawn(move (): i32 => 1); select first.byteLength; } else { select usize(0); }; size = size + one; } return size; }",
+      /error\[Z0704\]: cannot wait for this at the end of its block while view "first" is live; it was found through a class reference/],
     ["async function total(): i32 { let sum = 0; for (const value of numbers()) { await delay(1); sum = sum + value; } return sum; }",
       persistentLoop],
     ["async function total(): i32 { await delay(1); let sum = 0; for (const value of numbers()) { sum = sum + value; } return sum; }",

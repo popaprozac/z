@@ -4277,7 +4277,20 @@ the end of an `async scope`, suspend too. A loop over such a collection that
 does not suspend is accepted. The same holds for a `match` on a class object's
 field, and on a value that `get` found through a class reference: the arm cannot
 `await` and then read the value, so copy it first (`const kept = copy found;`).
-A number or a boolean is a copy already. An async function's `for...of` steps a
+A number or a boolean is a copy already. A `view` local follows the same rule.
+One that looks into a value the function owns, or was lent, can be used before
+and after a wait:
+
+```z
+async function show(rows: Array<Row>): void {
+  const first = view rows[0];
+  await delay(1);
+  console.log(first.name);
+}
+```
+
+One that looks through a class reference (`view page.rows[0]`) has to be done
+with before the wait. An async function's `for...of` steps a
 collection only; a `Generator<T>` or an `Iterator<T>` there is `Z0700`.
 
 `Map` and `Set` use open-addressed hashed buckets for amortized O(1) lookup and

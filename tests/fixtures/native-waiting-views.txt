@@ -1,0 +1,37 @@
+row 1 tag 2
+released row 2
+released row 1
+5
+row 4
+tag 5
+tag 6
+released row 6
+released row 5
+tag of row
+tag of row
+row 13
+released row 13
+b
+2
+row 14
+released row 14
+released row 7
+5
+released row 8
+2
+released row 8
+failed beside row 8
+released row 9
+6
+2
+10
+released row 10
+row 11
+tag 11
+released row 11
+6
+row 12
+released row 12
+0 left
+released row 4
+released row 3

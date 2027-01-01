@@ -741,12 +741,13 @@ function functionRunsScope(in declaration: FunctionDeclaration): boolean {
 
 // Whether a main-affine async function runs as a general frame: every one
 // that suspends, when it fits, except one whose delays and joins all come
-// ahead of any control flow, and which starts no worker and runs no scope.
+// ahead of any control flow, and which starts no worker, runs no scope and
+// keeps no view.
 // The caller decides the function is main-affine: by its own `@thread(main)`,
 // or as a method, by its type's.
 export function mainAffineUsesGeneralFrame(in program: Program, in declaration: FunctionDeclaration): boolean {
   if (!declaration.asynchronous) return false;
-  if (!declaration.holdsWorker && !functionRunsScope(declaration)
+  if (!declaration.holdsWorker && !declaration.holdsView && !functionRunsScope(declaration)
     && functionContainsFrameDelay(program, declaration) && straightLineWaits(program, declaration, false)) return false;
   return functionUsesGeneralFrame(program, declaration);
 }
