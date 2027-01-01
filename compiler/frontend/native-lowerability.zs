@@ -27,7 +27,7 @@ import {
   statementFirstTierTailAwaitCount, statementIsFirstTierAwaitLocal,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
-import { isThreadSpawnCall, asyncClosureRefusal, callWritesStruct, closureExpressionBody, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
+import { isThreadSpawnCall, asyncClosureRefusal, callWritesStruct, closureExpressionBody, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionAwaitsInArguments, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine } from "./async-yield-shape.zs";
 import { holdsAsyncClosure, scopeAsyncClosures, scopeStatements } from "./waiting-blocks.zs";
 import {
   fixedArrayShape,
@@ -4303,7 +4303,7 @@ function validateNativeFunction(
   // general frame (mirrors lowering's routing).
   const cxxFrame = nativeAsyncSignatureHoldsCxx(graph, moduleIndex, declaration)
     || nativeAsyncGeneratorBody(declaration) || functionAwaitsStreamStep(declaration)
-    || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
+    || functionRunsMatchPrelude(declaration) || functionAwaitsInArguments(declaration) || traitDispatched || functionSpawnsTask(declaration)
     || awaitsChannel || declaration.holdsView;
   const firstTierSchedulerYield = !cxxFrame && !declaration.holdsWorker && functionHasFirstTierSchedulerYieldStorage(
     moduleIndex,

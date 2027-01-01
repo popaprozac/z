@@ -1902,24 +1902,23 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   for (const [source, location, message] of [
     [[
       one,
-      "async function next(n: i32): i32 { return n + 1; }",
-      "async function pick(flag: boolean): i32 {",
-      "  return 1 + await next(flag ? await one() : 2);",
+      "async function pick(): async () => i32 { return one; }",
+      "async function run(): i32 {",
+      "  return 1 + await (await pick())();",
       "}",
-      "async function main(): i32 { const value = await pick(true); return 0; }",
-    ], "4:32", "an `await` in the arguments of another is not executable in the native compiler yet; bind its value to a const first"],
+      "async function main(): i32 { const value = await run(); return 0; }",
+    ], "4:21", "an `await` for the function to call is not executable in the native compiler yet; bind its value to a const first"],
     [[
       one,
       "async function run(work: async () => i32): void { const value = await work(); }",
-      "async function next(n: i32): i32 { return n + 1; }",
+      "async function pick(): async () => i32 { return one; }",
       "async function main(): i32 {",
-      "  const flag = true;",
       "  await run(async move (): i32 => {",
-      "    return 1 + await next(flag ? await one() : 2);",
+      "    return 1 + await (await pick())();",
       "  });",
       "  return 0;",
       "}",
-    ], "7:34", "an `await` in the arguments of another is not executable in the native compiler yet; bind its value to a const first"],
+    ], "6:23", "an `await` for the function to call is not executable in the native compiler yet; bind its value to a const first"],
     [[
       one,
       "async function run(work: async () => i32): void { const value = await work(); }",
@@ -2134,15 +2133,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "8:19: error[Z0700]: `task` on a function kept in a local or a parameter is not executable in the native compiler yet"],
     // What waits in a block or in an operand is not what keeps these out.
     ...([
-      ["  if (n > 1 || await ask(n)) return true;\n  return await ask(n > 2 ? await add(n) : 0);",
-        "10:28: error[Z0700]: an `await` in the arguments of another is not executable in the native compiler yet; bind its value to a const first"],
+      ["  if (n > 1 || await ask(n)) return true;\n  return await (await pick())(n);",
+        "10:17: error[Z0700]: an `await` for the function to call is not executable in the native compiler yet; bind its value to a const first"],
       ["  if (n > 1) { const asked = task ask(n); const other = move asked; return await other; }\n  return false;",
         "9:62: error[Z0700]: using a task other than by awaiting or cancelling it is not executable in the native compiler yet"],
       ["  if (n > 1) { const work = thread.spawn(move (): i32 => n); const other = move work; const got = await other; }\n  return false;",
         "9:99: error[Z0700]: an `await` on a task not kept in the local it was started in is not executable in the native compiler yet"],
     ] as const).map(([body, message]) => [
       "async function ask(n: i32): boolean { await delay(1); return n == 1; }\n"
-        + `async function add(n: i32): i32 { await delay(1); return n + 1; }\nasync function run(n: i32): boolean {\n${body}\n}`,
+        + `async function pick(): async (n: i32) => boolean { return ask; }\nasync function run(n: i32): boolean {\n${body}\n}`,
       message,
     ] as const),
   ] as const) {
@@ -4927,6 +4926,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(workerLent.status, 0, workerLent.stderr);
   assert.equal(workerLent.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-worker-lent-arguments.txt"), "utf8"));
+  // What the arguments of an `await`, a `task` or a `delay` wait for runs first.
+  const nestedAwaits = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-nested-awaits.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(nestedAwaits.status, 0, nestedAwaits.stderr);
+  assert.equal(nestedAwaits.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-nested-awaits.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,

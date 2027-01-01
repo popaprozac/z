@@ -296,9 +296,7 @@ function collectAwaitSites(
   in tree: ExpressionTree, index: usize, inOperator: boolean, inout sites: Array<AwaitSite>, inout lastScope: usize
 ): void {
   const node = view tree.nodes[index];
-  // The arguments of an await can't run ahead of it.
-  if (runsElsewhere(node.kind) || node.kind == ExpressionKind.awaitExpression
-    || node.kind == ExpressionKind.spawnExpression) return;
+  if (runsElsewhere(node.kind)) return;
   const skips = isLazyOperator(node) && frameTreeContainsAwait(tree, index);
   const lazy = inOperator || skips;
   let position: usize = 0;
@@ -309,6 +307,8 @@ function collectAwaitSites(
       if (tree.nodes[child].offset > lastScope) lastScope = tree.nodes[child].offset;
       sites.push(AwaitSite({ parent: index, position, key: "branch", lazy }));
     } else if (awaitsHere(tree, child) && !isAttempt(node.kind)) {
+      // What the await is given runs before it, and so gets its scope first.
+      collectAwaitSites(tree, child, false, inout sites, inout lastScope);
       sites.push(AwaitSite({ parent: index, position, key: "await", lazy }));
     } else {
       collectAwaitSites(tree, child, lazy, inout sites, inout lastScope);

@@ -1,0 +1,48 @@
+text of 1
+text of 2
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap
+plain 2
+text of 1
+text of 2
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap!
+larger 3
+text of 1
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap
+deep 2
+text of 1
+text of 2
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap
+chosen 2
+text of 2
+both
+text 3, long enough to be on the heap and text 2, long enough to be on the heap
+skipped 2
+text of 5
+text 5, long enough to be on the heap
+end of text 5, long enough to be on the heap
+lent 1
+text of 1
+text of 2
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap
+started 2
+wait
+wait
+text of 1
+later 1
+text of 1
+may -1
+failed: no
+text of 1
+both
+text 1, long enough to be on the heap and text 2, long enough to be on the heap
+worker 2
+text of 1
+slow 2
+cancelled

@@ -153,7 +153,7 @@ import { requireNativeInstanceCopies, scopeWaitingBlocks, validateNativeLowerabi
 import { foldCompileTimeBranches } from "./comptime.zs";
 import { respellRepeatedLocals, withWrittenNames } from "./repeated-locals.zs";
 import { askInsideLoop } from "./waiting-blocks.zs";
-import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, callWritesStruct, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
+import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, callWritesStruct, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionAwaitsInArguments, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -35752,9 +35752,6 @@ function lowerStatementWithResult(
     statements[placeholder].kind = LoweredStatementKind.schedulerYieldStatement;
     return placeholder;
   }
-  if (isFrameDelay(program, arena, index)) {
-    return try lowerFrameDelay(program, importedTypes, evidence, arena, index, inout expressions, inout statements);
-  }
   match (in arena.nodes[index].expression) {
     some(syntax) => try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context,
       index, false, syntax, inout expressions, inout statements, inout preludeRoots);
@@ -35900,6 +35897,9 @@ function lowerStatementCore(
   inout expressions: Array<LoweredExpression>,
   inout statements: Array<LoweredStatement>
 ): usize throws String {
+  if (isFrameDelay(program, arena, index)) {
+    return try lowerFrameDelay(program, importedTypes, evidence, arena, index, inout expressions, inout statements);
+  }
   if (arena.nodes[index].kind == StatementKind.destructureStatement) {
     if (arena.nodes[index].arrayBindings.length > 0) {
       if (arena.nodes[index].objectBindings.length > 0) {
@@ -38584,7 +38584,7 @@ function lowerFunction(
     }
     const cxxFrame = asyncSignatureHoldsCxx(program, importedTypes, declaration) || isSomeString(asyncGeneratorBody)
       || functionAwaitsStreamStep(declaration) || declaration.liftedFromOffset != 0 || declaration.holdsView
-      || functionRunsMatchPrelude(declaration) || traitDispatched || functionSpawnsTask(declaration)
+      || functionRunsMatchPrelude(declaration) || functionAwaitsInArguments(declaration) || traitDispatched || functionSpawnsTask(declaration)
       || functionAwaitsChannel(program, importedTypes, evidence, declaration)
       || try functionAwaitLendsObject(program, importedTypes, evidence, declaration);
     let firstTierSchedulerYield = !cxxFrame && !declaration.holdsWorker && executorAffinity != "thread.main"
