@@ -104,6 +104,7 @@ import {
   recordValueResolutionAt,
   asyncScopeErrorOffset,
   asyncScopeValueOffset,
+  awaitedBranchKey,
   operandTypeKey,
   vectorOperandKey,
   iteratorStepKey,
@@ -316,6 +317,8 @@ import {
   requireVisibleFieldAt,
   viewsNumber,
 } from "./semantic-pattern-validation.zs";
+import { frameTreeContainsAwait, mainPlacementThreadNames } from "./async-yield-shape.zs";
+import { startedWork } from "./waiting-blocks.zs";
 import {
   binaryOperatorType,
   keyTypeProblem,
@@ -2724,6 +2727,8 @@ function storagePlaceType(
 const sharedLoopRootBinding = "__z_native_shared_loop_root";
 // The name of a value that a lookup through a class reference found.
 const sharedFoundBinding = "__z_native_shared_found";
+// The root of what a match arm looks at in place through a class reference.
+const sharedMatchRootBinding = "__z_native_shared_match_root";
 
 function requireNoSharedReadAtSuspension(
   in module: ParsedModule,
@@ -2744,6 +2749,18 @@ function requireNoSharedReadAtSuspension(
       5
     );
   }
+  const matched = valueBindingType(bindings, sharedMatchRootBinding);
+  if (matched.byteLength > 0) {
+    throw codedModuleResolutionError(
+      ModuleResolveErrorKind.typeMismatch,
+      "Z0704",
+      module.path,
+      `cannot ${action} while borrowed storage "${matched}" is live; this match looks at a value through a class reference, which another holder can change meanwhile`,
+      line,
+      column,
+      5
+    );
+  }
   const root = valueBindingType(bindings, sharedLoopRootBinding);
   if (root.byteLength == 0) return;
   throw codedModuleResolutionError(
@@ -2755,6 +2772,37 @@ function requireNoSharedReadAtSuspension(
     column,
     5
   );
+}
+
+// Whether an arm's names, from `first` on, look at what was matched in place.
+function looksAtStorage(in bindings: Array<NativeValueBinding>, first: usize): boolean {
+  let index = first;
+  while (index < bindings.length) {
+    if (bindings[index].suspensionBorrowRoot.byteLength > 0) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
+// A block of an async function waits at its end for what it started, and other
+// work runs meanwhile, as during an `await`. Inside an expression, the rest of
+// that expression may still read what it found.
+function requireNoSharedReadAtBlockEnd(
+  in module: ParsedModule,
+  in arena: StatementArena,
+  in statements: Array<usize>,
+  insideExpression: boolean,
+  in bindings: Array<NativeValueBinding>
+): void throws ModuleResolveError {
+  const asyncContext = valueBindingType(bindings, "__z_native_async_context");
+  if (asyncContext.byteLength == 0) return;
+  const threadNames = mainPlacementThreadNames(module.program);
+  const started = startedWork(arena, statements, threadNames);
+  if (started == arena.nodes.length) return;
+  let after = copyValueBindings(bindings);
+  if (!insideExpression) releaseUnusedViewBindings(arena, statements, statements.length, 0, inout after);
+  try requireNoSharedReadAtSuspension(module, after, "wait for this at the end of its block",
+    arena.nodes[started].line, arena.nodes[started].column);
 }
 
 function requireNoLexicalBorrowAtSuspension(
@@ -3437,6 +3485,10 @@ function checkMatchArmStatement(
           valueType,
           inout bindings
         );
+        if (kind == StatementKind.selectStatement && valueType.byteLength > 0) {
+          recordValueResolutionAt(modules, moduleIndex, arena.nodes[statementIndex].offset,
+            arena.nodes[statementIndex].line, arena.nodes[statementIndex].column, valueType, inout evidence);
+        }
         return valueType;
       }
       none => "";
@@ -4558,6 +4610,13 @@ function inferMatchExpressionNodeType(
   const asyncContext = valueBindingType(bindings, "__z_native_async_context");
   const foundShared = lookup.owner.byteLength > 0 && asyncContext.byteLength > 0
     && looksUpShared(module, modules, moduleIndex, tree, subjectIndex, lookup.owner, bindings);
+  // An async generator asks at run time.
+  let sharedSubject = false;
+  const returnType = valueBindingType(bindings, "__z_native_return_type");
+  if (borrowedMatch && subjectRoot.byteLength > 0 && asyncContext.byteLength > 0
+    && !stringStartsWith(returnType, "AsyncGenerator<")) {
+    const placeType = storagePlaceType(module, modules, moduleIndex, tree, subjectIndex, bindings, inout sharedSubject);
+  }
   if (
     storedViewEnum
     && (
@@ -4763,8 +4822,18 @@ function inferMatchExpressionNodeType(
       const pattern = tree.nodes[armIndex].children[0];
       addValueBinding(inout armBindings, sharedFoundBinding, tree.nodes[pattern].value);
     }
+    if (sharedSubject && looksAtStorage(armBindings, armBindingIndex)) {
+      addValueBinding(inout armBindings, sharedMatchRootBinding, subjectRoot);
+    }
     if (usesFailedBinding(arena, tree, subjectIndex, bindings)) markFailed(armBindingIndex, inout armBindings);
     const statements = copyIndices(tree.nodes[armIndex].statements);
+    if (statements.length == 1 && arena.nodes[statements[0]].kind == StatementKind.blockStatement) {
+      // What the arm itself found isn't read after it. What is around the
+      // match may be.
+      const armStatements = copyIndices(arena.nodes[statements[0]].children);
+      const insideExpression = !matchIsStatement(arena, tree, index);
+      try requireNoSharedReadAtBlockEnd(module, arena, armStatements, insideExpression, bindings);
+    }
     let armType = "";
     // A value match's arm written as a block is a value block: a `select`
     // anywhere in it gives the arm its value.
@@ -14589,6 +14658,7 @@ function inferExpressionNodeKind(
         inout evidence
       );
       try requireSettledExpressionType(module, tree, children[1], right);
+      recordAwaitedBranch(modules, moduleIndex, tree, children[1], right, inout evidence);
       mergeBindingFlowStates(inout bindings, beforeRight, rightBindings);
       const result = try binaryOperatorType(
         module,
@@ -14743,6 +14813,7 @@ function inferExpressionNodeKind(
       );
       releaseHeldViews(heldViews, inout blockBindings);
       if (!continues) {
+        try requireNoSharedReadAtBlockEnd(module, arena, statements, true, blockBindings);
         // Every path through this statement gave a value or left the
         // function; what follows it in the block cannot run.
         const leftValue = try valueBlockLeftEarly(module, modules, moduleIndex, arena, statements,
@@ -14772,6 +14843,7 @@ function inferExpressionNodeKind(
       inout evidence
     );
     try requireSelectedBlockValue(module, arena, statements[statements.length - 1], lastValue);
+    try requireNoSharedReadAtBlockEnd(module, arena, statements, true, blockBindings);
     const result = try valueBlockType(module, modules, moduleIndex, arena, statements, lastValue, expectedType,
       evidence);
     const resultOwner = storedViewOwnerForStatement(
@@ -15297,6 +15369,8 @@ function inferExpressionNodeKind(
       recordExpressionResolution(
         modules, moduleIndex, tree, children[2], elseType, inout evidence
       );
+      recordAwaitedBranch(modules, moduleIndex, tree, children[1], thenType, inout evidence);
+      recordAwaitedBranch(modules, moduleIndex, tree, children[2], elseType, inout evidence);
       try consumeOwnedExpressionNode(
         module,
         modules,
@@ -22470,6 +22544,11 @@ function checkStatement(
       inout evidence,
       expectedReturn
     );
+    if (arena.nodes[index].name.byteLength > 0) {
+      releaseUnusedViewBindings(arena, statementChildren, statementChildren.length, 0, inout scopeBindings);
+      try requireNoSharedReadAtSuspension(module, scopeBindings, `wait for "${arena.nodes[index].name}" at its end`,
+        arena.nodes[index].line, arena.nodes[index].column);
+    }
     if (scopeContinues) copyBindingFlowStates(inout bindings, scopeBindings);
     return scopeContinues;
   }
@@ -23216,9 +23295,13 @@ function inferStatementSequence(
       expectedReturn
     );
     releaseHeldViews(heldViews, inout bindings);
-    if (!continues) return false;
+    if (!continues) {
+      try requireNoSharedReadAtBlockEnd(module, arena, indices, false, bindings);
+      return false;
+    }
     position = position + 1;
   }
+  try requireNoSharedReadAtBlockEnd(module, arena, indices, false, bindings);
   return true;
 }
 
@@ -24062,6 +24145,15 @@ function requireDispatchCarriedSyntax(
     }
     none => {}
   }
+}
+
+function recordAwaitedBranch(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in tree: ExpressionTree, branch: usize, in typeName: String,
+  inout evidence: ModuleSemanticEvidence
+): void {
+  if (!frameTreeContainsAwait(tree, branch)) return;
+  recordValueResolutionAt(modules, moduleIndex, awaitedBranchKey(tree.nodes[branch].offset),
+    tree.nodes[branch].line, tree.nodes[branch].column, typeName, inout evidence);
 }
 
 // The type of a constant as `moduleIndex` names it: the module that declares

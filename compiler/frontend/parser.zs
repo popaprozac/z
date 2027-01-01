@@ -286,6 +286,10 @@ export struct FunctionDeclaration {
   // Nonzero when lowering synthesized this function from a closure body: the
   // closure's source offset. Such a function always runs as a general frame.
   liftedFromOffset: usize = 0;
+  // An async function that keeps a worker in a local. Where the worker may
+  // still run at the function's end, only a frame waits for it without
+  // blocking the thread, which the worker may need.
+  holdsWorker: boolean = false;
   // `@if(...)` on a class or struct method: loading keeps it only where the
   // condition holds.
   condition: Option<ExpressionSyntax> = Option<ExpressionSyntax>.none;

@@ -4272,12 +4272,13 @@ In either kind of async function the native compiler rejects a loop that
 suspends when its collection is reached through a class reference
 (`for (const item of cart.items) { await ...; }`, or `this.items` in a class
 method): another holder of the reference can change the collection during the
-wait. This is `Z0704`. A loop over such a collection that does not suspend is
-accepted. The same holds for a `match` on a value that `get` found through a
-class reference: the arm cannot `await` and then read the value, so copy it
-first (`const kept = copy found;`). A number or a boolean is a copy already. An
-async function's `for...of` steps a collection only; a `Generator<T>` or an
-`Iterator<T>` there is `Z0700`.
+wait. This is `Z0704`. The end of a block that started a worker or a task, and
+the end of an `async scope`, suspend too. A loop over such a collection that
+does not suspend is accepted. The same holds for a `match` on a class object's
+field, and on a value that `get` found through a class reference: the arm cannot
+`await` and then read the value, so copy it first (`const kept = copy found;`).
+A number or a boolean is a copy already. An async function's `for...of` steps a
+collection only; a `Generator<T>` or an `Iterator<T>` there is `Z0700`.
 
 `Map` and `Set` use open-addressed hashed buckets for amortized O(1) lookup and
 membership. Owned entries remain in compact storage, while rehashing moves only

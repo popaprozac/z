@@ -30,6 +30,8 @@ export function closureOwnedStatements(in arena: StatementArena): Array<boolean>
     for (const child of arena.nodes[statement].children) {
       pending.push(child);
     }
+    collectOptionalHeldStatements(arena.nodes[statement].expression, inout pending);
+    collectOptionalHeldStatements(arena.nodes[statement].secondExpression, inout pending);
   }
   return owned;
 }
@@ -70,8 +72,40 @@ export function spawnedWorkerStatements(in arena: StatementArena, in threadNames
     for (const child of arena.nodes[statement].children) {
       pending.push(child);
     }
+    collectOptionalHeldStatements(arena.nodes[statement].expression, inout pending);
+    collectOptionalHeldStatements(arena.nodes[statement].secondExpression, inout pending);
   }
   return owned;
+}
+
+// Where the closures given to `thread.spawn` in an arena are written.
+export function spawnedClosureOffsets(in arena: StatementArena, in threadNames: Array<String>): Array<usize> {
+  let offsets = Array<usize>();
+  for (const statement of arena.nodes) {
+    collectSpawnedClosures(statement.expression, threadNames, inout offsets);
+    collectSpawnedClosures(statement.secondExpression, threadNames, inout offsets);
+  }
+  return offsets;
+}
+
+function collectSpawnedClosures(
+  in value: Option<ExpressionSyntax>, in threadNames: Array<String>, inout offsets: Array<usize>
+): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2) {
+            offsets.push(tree.nodes[tree.nodes[index].children[1]].offset);
+          }
+          index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
 }
 
 function collectSpawnedStatements(
@@ -88,6 +122,60 @@ function collectSpawnedStatements(
             }
           }
           index = index + 1;
+        }
+      }
+      none => {}
+    }
+    none => {}
+  }
+}
+
+// A closure's body and a block placed on an executor have frames of their own.
+export function runsElsewhere(kind: ExpressionKind): boolean {
+  return kind == ExpressionKind.closureExpression || kind == ExpressionKind.executorPlacementExpression
+    || kind == ExpressionKind.executorOnExpression;
+}
+
+// Which statements a frame runs: the function's own when `framed`, and those of
+// an async closure when that closure has a frame. The closures at `unlifted`
+// have none.
+export function framedStatements(
+  in program: Program, in arena: StatementArena, framed: boolean, in unlifted: Array<usize>
+): Array<boolean> {
+  let runs = Array<boolean>();
+  while (runs.length < arena.nodes.length) { runs.push(framed); }
+  for (const statement of arena.nodes) {
+    markClosureStatements(program, arena, statement.expression, unlifted, inout runs);
+    markClosureStatements(program, arena, statement.secondExpression, unlifted, inout runs);
+  }
+  return runs;
+}
+
+function markClosureStatements(
+  in program: Program, in arena: StatementArena, in value: Option<ExpressionSyntax>, in unlifted: Array<usize>,
+  inout runs: Array<boolean>
+): void {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let index: usize = 0;
+        while (index < tree.nodes.length) {
+          const closure = index;
+          index = index + 1;
+          if (tree.nodes[closure].kind != ExpressionKind.closureExpression) continue;
+          let framed = asyncClosureBodyRunsAsFrame(tree, closure)
+            && asyncClosureFrameHoldsBody(program, arena, tree, closure);
+          for (const offset of unlifted) { if (offset == tree.nodes[closure].offset) framed = false; }
+          let pending = copy tree.nodes[closure].statements;
+          let cursor: usize = 0;
+          while (cursor < pending.length) {
+            const statement = pending[cursor];
+            cursor = cursor + 1;
+            runs[statement] = framed;
+            for (const child of arena.nodes[statement].children) { pending.push(child); }
+            collectOptionalHeldStatements(arena.nodes[statement].expression, inout pending);
+            collectOptionalHeldStatements(arena.nodes[statement].secondExpression, inout pending);
+          }
         }
       }
       none => {}
@@ -165,6 +253,9 @@ function collectHoistedScopes(in tree: ExpressionTree, index: usize, hoistable: 
     if (rightUnits.length > 0) found.push(index);
     return true;
   }
+  // What a `match` looks at runs before any of its arms.
+  if (node.kind == ExpressionKind.matchExpression && node.children.length > 0
+    && !collectHoistedScopes(tree, node.children[0], hoistable, inout found)) return false;
   const blocks = node.kind == ExpressionKind.closureExpression
     || node.kind == ExpressionKind.ifExpression || node.kind == ExpressionKind.matchExpression
     || node.kind == ExpressionKind.conditionalExpression
@@ -175,7 +266,10 @@ function collectHoistedScopes(in tree: ExpressionTree, index: usize, hoistable: 
     || node.kind == ExpressionKind.attemptExpression || node.kind == ExpressionKind.awaitExpression
     || node.kind == ExpressionKind.executorPlacementExpression
     || node.kind == ExpressionKind.executorOnExpression;
+  let position: usize = 0;
   for (const child of node.children) {
+    position = position + 1;
+    if (position == 1 && node.kind == ExpressionKind.matchExpression) continue;
     if (!collectHoistedScopes(tree, child, hoistable && !blocks, inout found)) return false;
   }
   return true;
@@ -207,8 +301,7 @@ function appendUnitScopeStatements(in tree: ExpressionTree, index: usize, inout 
 // tree nodes in evaluation order: value-producing scopes, and conditionals
 // with scopes in their branches. False when a scope sits where this
 // statement cannot run it first (it is then the last one collected): a loop
-// condition re-runs, and a positional pattern or `match` statement has no
-// place for it yet.
+// condition re-runs, and a positional pattern has no place for it yet.
 export function statementHoistedScopes(
   in arena: StatementArena, index: usize, second: boolean, inout found: Array<usize>
 ): boolean {
@@ -220,7 +313,7 @@ export function statementHoistedScopes(
     || kind == StatementKind.returnStatement
     || kind == StatementKind.selectStatement || kind == StatementKind.throwStatement
     || kind == StatementKind.expressionStatement || kind == StatementKind.assignmentStatement
-    || kind == StatementKind.ifStatement;
+    || kind == StatementKind.ifStatement || kind == StatementKind.matchStatement;
   if (second) {
     return match (in arena.nodes[index].secondExpression) {
       some(syntax) => match (in syntax.tree) {
@@ -634,13 +727,27 @@ function straightLineWaits(
   return true;
 }
 
+// Whether a function's own statements run a scope, which waits at its end.
+function functionRunsScope(in declaration: FunctionDeclaration): boolean {
+  const closureOwned = closureOwnedStatements(declaration.body);
+  let index: usize = 0;
+  while (index < declaration.body.nodes.length) {
+    if (!closureOwned[index] && (declaration.body.nodes[index].kind == StatementKind.asyncScopeStatement
+      || statementRunsValueScope(declaration.body, index))) return true;
+    index = index + 1;
+  }
+  return false;
+}
+
 // Whether a main-affine async function runs as a general frame: every one
 // that suspends, when it fits, except one whose delays and joins all come
-// ahead of any control flow. The caller decides the function is main-affine:
-// by its own `@thread(main)`, or as a method, by its type's.
+// ahead of any control flow, and which starts no worker and runs no scope.
+// The caller decides the function is main-affine: by its own `@thread(main)`,
+// or as a method, by its type's.
 export function mainAffineUsesGeneralFrame(in program: Program, in declaration: FunctionDeclaration): boolean {
   if (!declaration.asynchronous) return false;
-  if (functionContainsFrameDelay(program, declaration) && straightLineWaits(program, declaration, false)) return false;
+  if (!declaration.holdsWorker && !functionRunsScope(declaration)
+    && functionContainsFrameDelay(program, declaration) && straightLineWaits(program, declaration, false)) return false;
   return functionUsesGeneralFrame(program, declaration);
 }
 
@@ -922,7 +1029,7 @@ export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
   while (moduleIndex < modules.length) {
     const threadNames = mainPlacementThreadNames(modules[moduleIndex].program);
     let index: usize = 0;
-    while (threadNames.length > 0 && index < modules[moduleIndex].program.functions.length) {
+    while (index < modules[moduleIndex].program.functions.length) {
       if (arenaHasPlacingWorker(modules[moduleIndex].program.functions[index].body, threadNames)) {
         let body = copy modules[moduleIndex].program.functions[index].body;
         blockPlacingWorkerExpressions(inout body, threadNames);
@@ -931,7 +1038,7 @@ export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
       index = index + 1;
     }
     index = 0;
-    while (threadNames.length > 0 && index < modules[moduleIndex].program.aggregates.length) {
+    while (index < modules[moduleIndex].program.aggregates.length) {
       let methodIndex: usize = 0;
       while (methodIndex < modules[moduleIndex].program.aggregates[index].methods.length) {
         if (arenaHasPlacingWorker(modules[moduleIndex].program.aggregates[index].methods[methodIndex].body, threadNames)) {
@@ -1005,8 +1112,10 @@ function blockPlacingWorkerExpressions(inout body: StatementArena, in threadName
   }
 }
 
-// The outermost expression workers in a value that need a block: one that
-// holds a `try`, and an async one that places work on thread.main.
+// The outermost closures written as an expression in a value that need a
+// block: a worker that holds a `try`, an async one that places work on
+// thread.main, and any async closure with an await that may not run, whose
+// scope (waiting-blocks.zs) only a statement can run ahead of.
 function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Array<usize> {
   let workers = Array<usize>();
   match (in value) {
@@ -1017,6 +1126,10 @@ function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadN
         while (cursor < pending.length) {
           const index = pending[cursor];
           cursor = cursor + 1;
+          if (closureSkipsAwaits(tree, index)) {
+            workers.push(index);
+            continue;
+          }
           if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2) {
             const closure = tree.nodes[index].children[1];
             const node = view tree.nodes[closure];
@@ -1048,6 +1161,29 @@ function treePlacesWork(in tree: ExpressionTree, index: usize): boolean {
     if (treePlacesWork(tree, child)) return true;
   }
   return false;
+}
+
+function closureSkipsAwaits(in tree: ExpressionTree, index: usize): boolean {
+  const node = view tree.nodes[index];
+  return node.kind == ExpressionKind.closureExpression && node.labels.length >= 4
+    && node.labels[2] == "expression" && node.labels[3] == "async"
+    && treeSkipsAwaits(tree, node.children[node.children.length - 1]);
+}
+
+// Whether an operator under `index` holds an await and may skip an operand.
+function treeSkipsAwaits(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  if (isLazyOperator(tree.nodes[index]) && frameTreeContainsAwait(tree, index)) return true;
+  for (const child of tree.nodes[index].children) {
+    if (treeSkipsAwaits(tree, child)) return true;
+  }
+  return false;
+}
+
+// `&&`, `||`, or `? :`, which run some of their operands only sometimes.
+export function isLazyOperator(in node: ExpressionNode): boolean {
+  return node.kind == ExpressionKind.conditionalExpression
+    || (node.kind == ExpressionKind.binaryExpression && (node.value == "&&" || node.value == "||"));
 }
 
 function treeHoldsTry(in tree: ExpressionTree, index: usize): boolean {
@@ -1509,7 +1645,7 @@ function frameAwaitOperandIsSupported(in tree: ExpressionTree, index: usize): bo
   return true;
 }
 
-function frameTreeContainsAwait(in tree: ExpressionTree, index: usize): boolean {
+export function frameTreeContainsAwait(in tree: ExpressionTree, index: usize): boolean {
   if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
   if (tree.nodes[index].kind == ExpressionKind.awaitExpression
     || tree.nodes[index].kind == ExpressionKind.spawnExpression) return true;
@@ -1961,15 +2097,15 @@ export function functionUsesGeneralFrame(
   if (!declaration.asynchronous || (declaration.executorAffinity.byteLength != 0
     && declaration.executorAffinity != "thread.main")) return false;
   const closureOwned = closureOwnedStatements(declaration.body);
-  let suspends = false;
+  let suspends = declaration.holdsWorker;
   let suspendIndex: usize = 0;
   for (const statement of declaration.body.nodes) {
     suspendIndex = suspendIndex + 1;
     if (closureOwned[suspendIndex - 1]) continue;
     if (statement.kind == StatementKind.yieldStatement || statement.kind == StatementKind.forAwaitStatement
       || statement.kind == StatementKind.forTryAwaitStatement) suspends = true;
-    // A named scope joins its handle's operations when it exits.
-    if (statement.kind == StatementKind.asyncScopeStatement && statement.name.byteLength != 0) suspends = true;
+    // A scope joins what it started when it exits.
+    if (statement.kind == StatementKind.asyncScopeStatement) suspends = true;
     // A value-producing scope joins before it hands its value over.
     if (statementRunsValueScope(declaration.body, suspendIndex - 1)) suspends = true;
     if (syntaxSuspends(statement.expression) || syntaxSuspends(statement.secondExpression)) suspends = true;
@@ -2097,6 +2233,18 @@ function firstSuspension(in tree: ExpressionTree, index: usize): usize {
   return tree.nodes.length;
 }
 
+// Whether the await at `inner` is in what another await or a `task` at or
+// under `index` takes.
+function awaitTakes(in tree: ExpressionTree, index: usize, inner: usize, taken: boolean): boolean {
+  if (index == inner) return taken;
+  const kind = tree.nodes[index].kind;
+  const takes = taken || kind == ExpressionKind.awaitExpression || kind == ExpressionKind.spawnExpression;
+  for (const child of tree.nodes[index].children) {
+    if (awaitTakes(tree, child, inner, takes)) return true;
+  }
+  return false;
+}
+
 function expressionRefusal(in tree: ExpressionTree, index: usize): FrameRefusal {
   const part = unhoistedPart(tree, index);
   if (part == tree.nodes.length) return noFrameRefusal();
@@ -2112,6 +2260,10 @@ function expressionRefusal(in tree: ExpressionTree, index: usize): FrameRefusal 
   }
   const at = firstSuspension(tree, part);
   if (at == tree.nodes.length) return noFrameRefusal();
+  if (awaitTakes(tree, index, at, false)) {
+    return frameRefusalAt("an `await` in the arguments of another", "bind its value to a const first",
+      tree.nodes[at], 5);
+  }
   const starts = tree.nodes[at].kind == ExpressionKind.spawnExpression;
   const word = starts ? "a `task`" : "an `await`";
   const length: usize = starts ? 4 : 5;
@@ -2140,14 +2292,15 @@ function optionalExpressionRefusal(in value: Option<ExpressionSyntax>, whole: bo
   };
 }
 
-// The statements an expression holds: match arms, value branches and scopes.
+// The statements an expression holds that run in the frame around it: match
+// arms, value branches and scopes.
 function collectHeldStatements(in tree: ExpressionTree, index: usize, inout statements: Array<usize>): void {
-  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return;
+  if (runsElsewhere(tree.nodes[index].kind)) return;
   for (const statement of tree.nodes[index].statements) { statements.push(statement); }
   for (const child of tree.nodes[index].children) { collectHeldStatements(tree, child, inout statements); }
 }
 
-function collectOptionalHeldStatements(in value: Option<ExpressionSyntax>, inout statements: Array<usize>): void {
+export function collectOptionalHeldStatements(in value: Option<ExpressionSyntax>, inout statements: Array<usize>): void {
   match (in value) {
     some(syntax) => match (in syntax.tree) {
       some(tree) => collectHeldStatements(tree, tree.root, inout statements);
@@ -2190,6 +2343,8 @@ function statementRefusal(
     some(syntax) => match (in syntax.tree) {
       some(tree) => {
         if (starts) {
+          const handed = handedOnRefusal(arena, statement.name);
+          if (handed.what.byteLength > 0) return handed;
           return frameRefusalAt("a `task` inside a block", "move the block to a function of its own",
             tree.nodes[tree.root], 4);
         }
@@ -2294,7 +2449,8 @@ function nameIsLocalBinding(in declaration: FunctionDeclaration, in name: String
   return false;
 }
 
-function strayTaskUse(in tree: ExpressionTree, in name: String): usize {
+// The first use of a task other than to join it, or the tree's length.
+export function strayTaskUse(in tree: ExpressionTree, in name: String): usize {
   let index: usize = 0;
   while (index < tree.nodes.length) {
     const use = index;
@@ -2315,7 +2471,7 @@ function strayTaskUse(in tree: ExpressionTree, in name: String): usize {
 // tiers own), and a task local is used only by `await t` / `await t.cancel()`:
 // its storage is the frame's invocation slot, not a thread-task handle.
 // `const t = thread.spawn(...)`: a worker the frame joins like a child.
-function isThreadSpawnCall(in tree: ExpressionTree, index: usize, in threadNames: Array<String>): boolean {
+export function isThreadSpawnCall(in tree: ExpressionTree, index: usize, in threadNames: Array<String>): boolean {
   if (tree.nodes[index].kind != ExpressionKind.callExpression || tree.nodes[index].children.length == 0) return false;
   const callee = tree.nodes[index].children[0];
   if (tree.nodes[callee].kind != ExpressionKind.memberExpression || tree.nodes[callee].value != "spawn"
@@ -2342,6 +2498,24 @@ function taskUseRefusal(in use: ExpressionNode): FrameRefusal {
   return frameRefusalAt("using a task other than by awaiting or cancelling it", "", use, use.value.byteLength);
 }
 
+// What does more with the task or worker kept in `name` than wait for it.
+function handedOnRefusal(in arena: StatementArena, in name: String): FrameRefusal {
+  if (name.byteLength == 0) return noFrameRefusal();
+  for (const statement of arena.nodes) {
+    match (in statement.expression) {
+      some(syntax) => match (in syntax.tree) {
+        some(tree) => {
+          const stray = strayTaskUse(tree, name);
+          if (stray < tree.nodes.length) return taskUseRefusal(tree.nodes[stray]);
+        }
+        none => {}
+      }
+      none => {}
+    }
+  }
+  return noFrameRefusal();
+}
+
 // An await of a task the frame did not start: the `thread.spawn` in a block
 // that did, or else the await.
 function joinRefusal(
@@ -2354,6 +2528,8 @@ function joinRefusal(
       some(syntax) => match (in syntax.tree) {
         some(tree) => {
           if (isThreadSpawnCall(tree, tree.root, threadNames)) {
+            const handed = handedOnRefusal(declaration.body, joined);
+            if (handed.what.byteLength > 0) return handed;
             const callee = tree.nodes[tree.root].children[0];
             const namespace = tree.nodes[callee].children[0];
             return frameRefusalAt("a `thread.spawn` inside a block", "move the block to a function of its own",
