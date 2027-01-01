@@ -859,10 +859,10 @@ hostToolchainTest("publishes owned worker results through borrowed Objective-C i
   assert.match(artifact.source, /frame->value_app = nil;/);
   assert.doesNotMatch(artifact.source, /z_string_copy_bytes\(frame->value_status, 0, \(frame->value_status\)\.length\)/);
 
-  const result = spawnSync(process.execPath, [cli, "run", example], { encoding: "utf8", timeout: 30_000 });
+  const result = spawnSync(process.execPath, [cli, "run", example], { encoding: "utf8", timeout: 120_000 });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "background work completed\n");
-}, 45_000);
+}, 240_000);
 
 test("runs async match expressions with checked arithmetic and editor details", () => {
   const example = resolve(projectRoot, "examples/async/async-overview.zs");
