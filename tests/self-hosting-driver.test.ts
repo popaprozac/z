@@ -4912,6 +4912,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(lentStructs.status, 0, lentStructs.stderr);
   assert.equal(lentStructs.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-lent-await-structs.txt"), "utf8"));
+  // What an argument of an awaited call is worked out from goes before the wait.
+  const argumentOwners = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-await-argument-owners.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(argumentOwners.status, 0, argumentOwners.stderr);
+  assert.equal(argumentOwners.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-await-argument-owners.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,
