@@ -3983,10 +3983,16 @@ function refuseUnframedAsyncClosuresIn(
     some(expression) => match (in expression.tree) {
       some(tree) => {
         let workers = Array<usize>();
+        // A worker that is only a call holds what it lends until the call is done.
+        let calling = Array<usize>();
+        const spawnNames = generic ? mainPlacementThreadNames(program) : Array<String>();
         let index: usize = 0;
         while (index < tree.nodes.length) {
           const worker = threadSpawnBlockClosure(tree, index);
           if (worker < tree.nodes.length) workers.push(worker);
+          if (generic && isThreadSpawnCall(tree, index, spawnNames) && tree.nodes[index].children.length == 2) {
+            calling.push(tree.nodes[index].children[1]);
+          }
           index = index + 1;
         }
         let closure: usize = 0;
@@ -3999,8 +4005,10 @@ function refuseUnframedAsyncClosuresIn(
               "a closure that yields is not executable in the native compiler yet; write a generator function",
               node.line, node.column, 1);
           }
+          let calls = false;
+          for (const candidate of calling) { if (candidate == closure - 1) calls = true; }
           if (!asyncClosureBodyRunsAsFrame(tree, closure - 1)
-            && !(generic && closureLendsMadeValue(graph, moduleIndex, tree, closure - 1))) continue;
+            && !(generic && !calls && closureLendsMadeValue(graph, moduleIndex, tree, closure - 1))) continue;
           try refuseStoredBorrowingClosures(path, moduleIndex, graph, body, node.statements);
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }

@@ -26650,13 +26650,18 @@ function appendThreadYieldAwaitBody(
   if (programTracksExecutorScopes(program)) output.append("  executor.tracks_scopes = true;\n");
   if (external) output.append("  z_stage1_async_executor_init_external(&executor);\n");
   appendWorkerExecutorRegistration(inout output, program, spawn.value, "&executor");
+  // This body returns only when the call is done, so what the call is lent can
+  // stay here until then.
+  try appendBorrowedTemporaryInitializers(inout output, declaration, awaitedIndex, 1);
   output.append(`  Z_AsyncInvocation invocation = Z_${awaited.value}_start(`);
   try appendExpression(inout output, declaration, awaited.children[0]);
   output.append(", &executor");
   let argument: usize = 1;
   while (argument < awaited.children.length) {
-    output.append(", ");
+    const lent = yieldFrameArgumentBorrowed(awaited, argument);
+    output.append(lent ? ", &(" : ", ");
     try appendExpression(inout output, declaration, awaited.children[argument]);
+    if (lent) output.append(")");
     argument = argument + 1;
   }
   output.append(");\n  if (invocation.task == NULL || invocation.task->completed) abort();\n  z_stage1_async_enqueue(&executor, invocation.task);\n  while (!invocation.task->completed) {\n");
@@ -26670,6 +26675,7 @@ function appendThreadYieldAwaitBody(
   output.append("  if (!cancelled) {\n    if (invocation.failed != NULL && invocation.failed(invocation.task)) abort();\n    if (invocation.take_result != NULL) invocation.take_result(invocation.task, ");
   output.append(resultType.kind == LoweredTypeKind.voidType ? "NULL" : "&result");
   output.append(");\n  }\n  if (invocation.destroy != NULL) invocation.destroy(invocation.task);\n  if (invocation.release_context != NULL) invocation.release_context(invocation.callable_context);\n");
+  appendBorrowedTemporaryCleanups(inout output, declaration, awaitedIndex, 1);
   // A failure here has already aborted.
   appendWorkerScopesClose(inout output, program, spawn.value, "");
   output.append("  if (executor.head != NULL || executor.tail != NULL) abort();\n");
