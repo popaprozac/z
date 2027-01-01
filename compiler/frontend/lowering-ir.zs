@@ -16117,7 +16117,7 @@ function ownerReceiverCapture(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in ownerName: String,
-  in use: LoweredExpression
+  in checkedType: String
 ): LoweredClosureCapture throws String {
   for (const aggregate of program.aggregates) {
     // A constructor initializes its `this`.
@@ -16130,8 +16130,7 @@ function ownerReceiverCapture(
     }
     for (const method of aggregate.methods) {
       if (!semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) continue;
-      const typeName = use.labels.length > 0 && use.labels[0].byteLength > 0
-        ? copy use.labels[0] : copy aggregate.name;
+      const typeName = checkedType.byteLength > 0 ? copy checkedType : copy aggregate.name;
       const type = try lowerModuleTypeName(program, importedTypes, typeName);
       return LoweredClosureCapture({
         name: "this",
@@ -16173,7 +16172,8 @@ function resolveCallableCaptures(
     }
     if (exists) continue;
     if (expressions[index].kind == LoweredExpressionKind.receiverValue) {
-      let receiver = try ownerReceiverCapture(program, importedTypes, ownerName, expressions[index]);
+      const checkedType = expressions[index].labels.length > 0 ? copy expressions[index].labels[0] : "";
+      let receiver = try ownerReceiverCapture(program, importedTypes, ownerName, checkedType);
       receiver.uses.push(index);
       captures.push(move receiver);
       continue;
@@ -16258,7 +16258,7 @@ function capturedBindingIsMutable(
   useOffset: usize
 ): boolean {
   const declaration = recordedDeclaration(evidence, captureName, useOffset);
-  if (declaration == 0) return false;
+  if (declaration == 0 && captureName != hopReceiverName()) return false;
   const taken = liftedFrameParameter(program, evidence, ownerName, captureName, useOffset, declaration);
   match (in taken) {
     some(parameter) => return parameter.mode == ParameterMode.inputOutput;
@@ -27398,6 +27398,7 @@ function lowerExpressionExpected(
             nestedClosures.push(bodyInput);
           } else collectDirectClosures(tree, bodyInput, inout nestedClosures);
         }
+        const inLiftedBody = nestedClosures.length > 0 && closureIsInLiftedBody(program, tree.nodes[index].offset);
         for (const nested of nestedClosures) {
           let done = false;
           for (const offset of forwarded) {
@@ -27406,7 +27407,8 @@ function lowerExpressionExpected(
           if (done) continue;
           for (const entry of evidence.closureCaptures) {
             if (entry.offset != tree.nodes[nested].offset) continue;
-            for (const candidate of entry.names) {
+            for (const checkedName of entry.names) {
+              const candidate = inLiftedBody && checkedName == "this" ? hopReceiverName() : copy checkedName;
               let known = false;
               for (const parameterName of parameterNames) {
                 if (parameterName == candidate) known = true;
@@ -27453,7 +27455,9 @@ function lowerExpressionExpected(
           while (lent < output[body].children.length && lent <= output[body].labels.length) {
             const argument = output[body].children[lent];
             const lends = output[body].labels[lent - 1] == "in" || output[body].labels[lent - 1] == "inout";
-            if (lends && output[argument].kind == LoweredExpressionKind.localValue) {
+            // `this` has no name of its own a struct could be read by.
+            if ((lends && output[argument].kind == LoweredExpressionKind.localValue)
+              || output[argument].kind == LoweredExpressionKind.receiverValue) {
               for (const captureName of captureNames) {
                 if (captureName != output[argument].value) continue;
                 output[argument].kind = LoweredExpressionKind.closureCaptureValue;
@@ -30444,6 +30448,71 @@ function valueCaptureModes(count: usize): Array<ParameterMode> {
   return modes;
 }
 
+// A lifted function has no receiver: its body, and the closures in it, read
+// `this` from the parameter that takes it.
+function readReceiverFromParameter(inout body: StatementArena): void {
+  let index: usize = 0;
+  while (index < body.nodes.length) {
+    body.nodes[index].expression = receiverReadFromParameter(body.nodes[index].expression);
+    body.nodes[index].secondExpression = receiverReadFromParameter(body.nodes[index].secondExpression);
+    index = index + 1;
+  }
+}
+
+function receiverReadFromParameter(in syntax: Option<ExpressionSyntax>): Option<ExpressionSyntax> {
+  return match (in syntax) {
+    some(value) => {
+      let updated = copy value;
+      match (in value.tree) {
+        some(tree) => {
+          let renamed = copy tree;
+          let node: usize = 0;
+          while (node < renamed.nodes.length) {
+            const kind = renamed.nodes[node].kind;
+            if ((kind == ExpressionKind.identifierExpression || kind == ExpressionKind.argumentBindingExpression)
+              && renamed.nodes[node].value == "this") renamed.nodes[node].value = hopReceiverName();
+            node = node + 1;
+          }
+          updated.tree = Option.some(renamed);
+        }
+        none => {}
+      }
+      select Option.some(updated);
+    }
+    none => Option<ExpressionSyntax>.none;
+  };
+}
+
+// Whether the closure at `offset` is written in the body of another lifted
+// closure, which reads `this` from its parameter.
+function closureIsInLiftedBody(in program: Program, offset: usize): boolean {
+  for (const declaration of program.functions) {
+    if (!isLiftedClosureBody(declaration) || declaration.liftedFromOffset == offset) continue;
+    for (const statement of declaration.body.nodes) {
+      if (syntaxHoldsClosure(statement.expression, offset) || syntaxHoldsClosure(statement.secondExpression, offset)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function syntaxHoldsClosure(in value: Option<ExpressionSyntax>, offset: usize): boolean {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => {
+        let holds = false;
+        for (const node of tree.nodes) {
+          if (node.kind == ExpressionKind.closureExpression && node.offset == offset) holds = true;
+        }
+        select holds;
+      }
+      none => false;
+    }
+    none => false;
+  };
+}
+
 // A block closure's body as a synthesized async function: its parameters are
 // the closure's captures, each owned (`value`) or lent from the closure's
 // environment, followed by the closure's own parameters. Its nodes keep their
@@ -30494,6 +30563,7 @@ function liftedClosureDeclaration(
     bodyLine = body.nodes[body.roots[0]].line;
     bodyColumn = body.nodes[body.roots[0]].column;
   }
+  for (const capture of captures) { if (capture.name == "this") readReceiverFromParameter(inout body); }
   // The body may run off the main executor: its placed blocks hop there.
   const threadNames = mainPlacementThreadNames(program);
   normalizeMainHops(inout body, threadNames);
@@ -30504,7 +30574,7 @@ function liftedClosureDeclaration(
     const typeName = capture.mainFunctionType.byteLength > 0 ? copy capture.mainFunctionType
       : loweredTypeIdentity(capture.type);
     parameters.push(Parameter({
-      name: copy capture.name,
+      name: capture.name == "this" ? hopReceiverName() : copy capture.name,
       mode: modes[captureIndex],
       type: TypeReference({ name: typeName, references: Array<TypeNameReference>(),
         offset: bodyOffset, line: bodyLine, column: bodyColumn }),
@@ -30740,7 +30810,10 @@ function liftedOperationCaptures(
     if (entry.offset != closureOffset) continue;
     found = true;
     for (const name of entry.names) {
-      if (name == "this") throw "native scheduled operation frames cannot capture `this` yet";
+      if (name == "this") {
+        captures.push(try ownerReceiverCapture(program, importedTypes, ownerName, ""));
+        continue;
+      }
       const sameTree = try enclosingClosureParameterCapture(program, importedTypes, evidence, tree, closure, name);
       let enclosing = Option<LoweredClosureCapture>.none;
       match (sameTree) {
@@ -30911,9 +30984,6 @@ function collectLiftedTreeClosures(
     let worker = false;
     for (const candidate of spawned) { if (candidate == index) worker = true; }
     if (worker) continue;
-    // The frame function is a free function: a block that needs `this`
-    // keeps the earlier limit.
-    if (closureCapturesReceiver(evidence, node.offset)) continue;
     const captures = try liftedOperationCaptures(program, importedTypes, evidence, body,
       ownerName, statement, tree, index);
     let modes = valueCaptureModes(captures.length);
@@ -31023,10 +31093,12 @@ function lowerLiftedOperationAwait(
     for (const parameter of declaration.parameters) {
       const type = view functionType.parameters[position].type;
       position = position + 1;
-      const local = pushExpression(
-        inout output, LoweredExpressionKind.localValue, parameter.name,
-        Array<usize>(), Array<String>(copy parameter.type.name)
-      );
+      const receiver = parameter.name == hopReceiverName()
+        && !closureIsInLiftedBody(program, tree.nodes[closure].offset);
+      const sourceKind = receiver ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue;
+      const sourceName = receiver ? "this" : copy parameter.name;
+      const local = pushExpression(inout output, sourceKind, sourceName,
+        Array<usize>(), Array<String>(copy parameter.type.name));
       let value = local;
       if (parameter.mode == ParameterMode.value && moduleTypeRetainsCapturedIdentity(type)) {
         value = pushExpression(inout output, LoweredExpressionKind.retainValue, type.name,
@@ -31050,7 +31122,7 @@ function lowerLiftedOperationAwait(
     }
     return pushExpression(inout output, LoweredExpressionKind.asyncFunctionAwait, callableIdentity, children, labels);
   }
-  throw "native block-bodied async closures cannot yet capture `this`, capture without `move`, place work on an executor, or be written in generic code";
+  throw "native block-bodied async closures cannot yet capture without `move`, place work on an executor, or be written in generic code";
 }
 
 // A frame keeps a struct written in an awaited call until the call is done. A
@@ -31392,8 +31464,8 @@ function isAwaitedHop(in evidence: ModuleSemanticEvidence, offset: usize): boole
   return false;
 }
 
-// The lifted parameter a hop's captured `this` arrives in: the lifted function
-// has no receiver of its own.
+// The lifted parameter the captured `this` of a hop or a closure arrives in:
+// the lifted function has no receiver of its own.
 function hopReceiverName(): String {
   return "__z_hop_receiver";
 }

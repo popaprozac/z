@@ -3956,6 +3956,16 @@ function refuseGenericAsyncBlocksIn(
   }
 }
 
+function refuseUnliftedAsyncClosures(
+  in path: String, moduleIndex: usize, in modules: Array<ParsedModule>, in graph: ModuleGraph, in body: StatementArena,
+  generic: boolean
+): void throws ModuleResolveError {
+  if (generic) try refuseGenericAsyncBlocks(path, body);
+  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
+  if (parsedModule >= modules.length) return;
+  try refuseUnframedAsyncClosures(path, moduleIndex, graph, modules[parsedModule].program, body, generic);
+}
+
 // An async closure that runs as a frame of its own is lifted only when the
 // general frame holds its body, and never in generic code, so one it cannot
 // hold is refused as a suspending function's body is. A worker block keeps
@@ -4633,10 +4643,7 @@ function validateNativeFunction(
       declaration
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
-  if (typeParameters.length > 0) try refuseGenericAsyncBlocks(path, declaration.body);
-  if (parsedModule < modules.length) {
-    try refuseUnframedAsyncClosures(path, moduleIndex, graph, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
-  }
+  try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, declaration.body, typeParameters.length > 0);
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {
@@ -4709,6 +4716,7 @@ function validateNativeAggregate(
       }
       none => {}
     }
+    try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, initializer.body, typeParameters.length > 0);
     // A closure's `return` leaves the closure, not the constructor.
     const closureOwned = closureOwnedStatements(initializer.body);
     let statementIndex: usize = 0;
@@ -4793,20 +4801,23 @@ function validateNativeAggregate(
     );
   }
   match (in aggregate.deinitializer) {
-    some(deinitializer) => try validateNativeBody(
-      path,
-      moduleIndex,
-      modules,
-      graph,
-      deinitializer.body,
-      false,
-      false,
-      typeParameters,
-      deinitializer.offset,
-      Array<Parameter>(),
-      false,
-      typeParameters.length > 0
-    );
+    some(deinitializer) => {
+      try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, deinitializer.body, typeParameters.length > 0);
+      try validateNativeBody(
+        path,
+        moduleIndex,
+        modules,
+        graph,
+        deinitializer.body,
+        false,
+        false,
+        typeParameters,
+        deinitializer.offset,
+        Array<Parameter>(),
+        false,
+        typeParameters.length > 0
+      );
+    }
     none => {}
   }
 }

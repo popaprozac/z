@@ -5227,6 +5227,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(constructorAsyncClosures.status, 0, constructorAsyncClosures.stderr);
   assert.equal(constructorAsyncClosures.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-constructor-async-closures.txt"), "utf8"));
+  const closuresWithThis = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-closures-with-this.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closuresWithThis.status, 0, closuresWithThis.stderr);
+  assert.equal(closuresWithThis.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-async-closures-with-this.txt"), "utf8"));
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {
