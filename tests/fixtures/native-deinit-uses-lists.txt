@@ -1,0 +1,9 @@
+notes
+2
+window left
+window right
+word
+closing the book: 22, 5, two
+closing notes, first line one
+one
+two

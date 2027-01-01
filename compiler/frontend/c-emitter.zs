@@ -5340,6 +5340,58 @@ function appendClassConstructor(
   }
 }
 
+function classHasDeinitializer(in aggregate: LoweredStruct): boolean {
+  return match (in aggregate.deinitializer) {
+    some(_) => true;
+    none => false;
+  };
+}
+
+// Gives up one reference to an object. The last one runs its `deinit` and frees
+// it.
+function appendClassRelease(
+  inout output: TextBuffer,
+  in program: LoweredProgram,
+  in aggregate: LoweredStruct
+): void throws String {
+  if (aggregate.executorBound) {
+    output.append("static void Z_");
+    output.append(aggregate.name);
+    output.append("_finalize_executor_bound(void *opaque) {\n  Z_");
+    output.append(aggregate.name);
+    output.append(" *self = (Z_");
+    output.append(aggregate.name);
+    output.append(" *)opaque;\n");
+    try appendClassFinalizationBody(inout output, program, aggregate, 1);
+    output.append("}\n\n");
+  }
+  output.append("static __attribute__((unused)) void Z_");
+  output.append(aggregate.name);
+  output.append("_release(Z_");
+  output.append(aggregate.name);
+  output.append(" *self) {\n  if (self == NULL) return;\n");
+  output.append("  const size_t previous = __atomic_fetch_sub(&self->_z_refcount, 1, __ATOMIC_ACQ_REL);\n");
+  output.append("  if (previous == 0) abort();\n");
+  output.append("  if (previous != 1) return;\n");
+  if (aggregate.executorBound) {
+    output.append("  if (z_executor_bound_release_enqueue != NULL) {\n");
+    output.append("    z_executor_bound_release_enqueue(\n");
+    output.append("      z_executor_bound_release_context,\n");
+    output.append("      self,\n      Z_");
+    output.append(aggregate.name);
+    output.append("_finalize_executor_bound\n    );\n    return;\n  }\n  Z_");
+    output.append(aggregate.name);
+    output.append("_finalize_executor_bound(self);\n");
+  } else {
+    try appendClassFinalizationBody(inout output, program, aggregate, 1);
+  }
+  output.append("}\n\n");
+  if (aggregate.executorBound) {
+    // A worker hands its reference back to the owner thread as a request.
+    output.append(`static __attribute__((unused)) void Z_${aggregate.name}_release_opaque(void *value) {\n  Z_${aggregate.name}_release((Z_${aggregate.name} *)value);\n}\n\n`);
+  }
+}
+
 function appendClassAndOnceRuntime(
   inout output: TextBuffer,
   in program: LoweredProgram
@@ -5456,41 +5508,15 @@ function appendClassAndOnceRuntime(
       output.append(aggregate.name);
       output.append("_retain(value) } };\n}\n\n");
     }
-    if (aggregate.executorBound) {
-      output.append("static void Z_");
-      output.append(aggregate.name);
-      output.append("_finalize_executor_bound(void *opaque) {\n  Z_");
-      output.append(aggregate.name);
-      output.append(" *self = (Z_");
-      output.append(aggregate.name);
-      output.append(" *)opaque;\n");
-      try appendClassFinalizationBody(inout output, program, aggregate, 1);
-      output.append("}\n\n");
-    }
-    output.append("static __attribute__((unused)) void Z_");
-    output.append(aggregate.name);
-    output.append("_release(Z_");
-    output.append(aggregate.name);
-    output.append(" *self) {\n  if (self == NULL) return;\n");
-    output.append("  const size_t previous = __atomic_fetch_sub(&self->_z_refcount, 1, __ATOMIC_ACQ_REL);\n");
-    output.append("  if (previous == 0) abort();\n");
-    output.append("  if (previous != 1) return;\n");
-    if (aggregate.executorBound) {
-      output.append("  if (z_executor_bound_release_enqueue != NULL) {\n");
-      output.append("    z_executor_bound_release_enqueue(\n");
-      output.append("      z_executor_bound_release_context,\n");
-      output.append("      self,\n      Z_");
-      output.append(aggregate.name);
-      output.append("_finalize_executor_bound\n    );\n    return;\n  }\n  Z_");
-      output.append(aggregate.name);
-      output.append("_finalize_executor_bound(self);\n");
+    // A `deinit` may use any helper, so its body follows them.
+    if (classHasDeinitializer(aggregate)) {
+      output.append(`static __attribute__((unused)) void Z_${aggregate.name}_release(Z_${aggregate.name} *self);\n`);
+      if (aggregate.executorBound) {
+        output.append(`static __attribute__((unused)) void Z_${aggregate.name}_release_opaque(void *value);\n`);
+      }
+      output.append("\n");
     } else {
-      try appendClassFinalizationBody(inout output, program, aggregate, 1);
-    }
-    output.append("}\n\n");
-    if (aggregate.executorBound) {
-      // A worker hands its reference back to the owner thread as a request.
-      output.append(`static __attribute__((unused)) void Z_${aggregate.name}_release_opaque(void *value) {\n  Z_${aggregate.name}_release((Z_${aggregate.name} *)value);\n}\n\n`);
+      try appendClassRelease(inout output, program, aggregate);
     }
   }
   for (const onceName of onceNames) {
@@ -35377,6 +35403,9 @@ function emitLoweredC(
   appendAsyncCallableRuntime(inout output, program);
   appendTaskScopeRuntime(inout output, program);
   try appendFunctionValueAdapters(inout output, program, true);
+  for (const aggregate of program.structs) {
+    if (aggregate.referenceType && classHasDeinitializer(aggregate)) try appendClassRelease(inout output, program, aggregate);
+  }
   // A constructor may retain or make a TaskScope field.
   try appendClassConstructors(inout output, program);
   // Callable bodies can pass another closure to a native Objective-C block
