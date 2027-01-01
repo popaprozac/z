@@ -1260,6 +1260,40 @@ test("gives a select to the nearest value construct and keeps a value block's ru
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }, 240_000);
 
+test("keeps the rules for loops over generators in the native compiler", () => {
+  const plain = (returns: string, body: string, loop: string) => `import { Generator } from "std/iteration";
+    function sizes(): ${returns} { yield 1; ${body} }
+    function main(): i32 { let t = 0; ${loop} return t; }`;
+  const all = "for (const v of sizes()) { t = t + v; }";
+  rejects(plain("Generator<i32, i32>", "return 2;", all),
+    /for\.\.\.of cannot discard the terminal i32 value from Generator<i32, i32>/);
+  rejects(plain("Generator<i32, i32>", "return 2;", "let s = sizes(); for (const v of inout s) { t = t + v; }"),
+    /for\.\.\.of cannot discard the terminal i32 value from Generator<i32, i32>/);
+  rejects(plain("Generator<i32> throws String", 'throw "late";', all),
+    /for\.\.\.of cannot implicitly propagate String from a throwing generator/);
+  const stream = (returns: string, body: string, head: string, loop: string) => `import { AsyncGenerator } from "std/iteration";
+    async function sizes(): ${returns} { yield 1; ${body} }
+    ${head} { let t = 0; ${loop} return t; }
+    async function main(): i32 { return 0; }`;
+  const read = "async function read(): i32";
+  const each = "for await (const v of sizes()) { t = t + v; }";
+  rejects(stream("AsyncGenerator<i32>", "", read, all), /AsyncGenerator<T> requires asynchronous iteration/);
+  rejects(stream("AsyncGenerator<i32>", "", "function read(): i32", each), /for await requires an enclosing async function/);
+  rejects(stream("AsyncGenerator<i32, i32>", "return 2;", read, each),
+    /for await\.\.\.of cannot discard the terminal i32 value from AsyncGenerator<i32, i32>/);
+  rejects(stream("AsyncGenerator<i32> throws String", 'throw "late";', read, each),
+    /for await\.\.\.of cannot implicitly propagate String from a throwing async generator/);
+  rejects(stream("AsyncGenerator<i32>", "", `${read} throws String`, `try ${each}`), /try for await requires a throwing async generator/);
+  rejects(stream("AsyncGenerator<i32> throws String", 'throw "late";', read, `try ${each}`),
+    /try for await requires an enclosing throwing function/);
+  rejects(stream("AsyncGenerator<i32> throws String", 'throw "late";', `${read} throws i32`, `try ${each}`),
+    /cannot propagate String from a function throwing i32/);
+  rejects(stream("AsyncGenerator<i32>", "", read, "let s = sizes(); for await (const v of inout s) { t = t + v; }"),
+    /for await advances its stream handle internally and does not accept inout/);
+  rejects(stream("AsyncGenerator<i32>", "", read, "let s = Array<i32>(1); for await (const v of s) { t = t + v; }"),
+    /for await requires AsyncGenerator<T>, found Array<i32>/);
+});
+
 test("keeps Iterator loop rules and names where native cannot run one", () => {
   const countdown = `import { Iterator } from "std/iteration";
     struct Countdown implements Iterator<i32> {

@@ -4888,6 +4888,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(arrowTemporaries.status, 0, arrowTemporaries.stderr);
   assert.equal(arrowTemporaries.stdout.replace(/^(?:compiled|cache hit).*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.txt"), "utf8"));
+  // A loop with `inout` leaves a stored generator where it stopped.
+  const storedGenerators = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-stored-generator-loops.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(storedGenerators.status, 0, storedGenerators.stderr);
+  assert.equal(storedGenerators.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-stored-generator-loops.txt"), "utf8"));
   // A class's `deinit` can use lists, maps and what it releases next.
   const deinitUsesLists = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-deinit-uses-lists.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
