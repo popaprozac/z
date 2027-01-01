@@ -4,6 +4,7 @@ import {
   addMutableValueBinding,
   addUninitializedMutableValueBinding,
   addValueBinding,
+  setValueBindingDeclaration,
 } from "./semantic-flow-state.zs";
 import { addTypeParameterBindings } from "./semantic-member-lookups.zs";
 import { genericTypeShape } from "./semantic-type-shapes.zs";
@@ -47,6 +48,7 @@ export function functionValueBindings(
     } else {
       addValueBinding(inout bindings, parameter.name, parameter.type.name);
     }
+    setValueBindingDeclaration(inout bindings, parameter.name, parameter.offset);
   }
   return bindings;
 }

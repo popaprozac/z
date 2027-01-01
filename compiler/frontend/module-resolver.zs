@@ -238,6 +238,8 @@ import {
   valueBindingViewPath,
   viewOwnerIsOwnerless,
   viewOwnerContains,
+  setValueBindingDeclaration,
+  valueBindingDeclaration,
 } from "./semantic-flow-state.zs";
 import {
   NativeForeignModuleContract,
@@ -1572,17 +1574,23 @@ function requireWritableAssignmentAncestors(
 function recordClosureCaptures(
   offset: usize,
   in captures: Array<String>,
+  in bindings: Array<NativeValueBinding>,
   inout evidence: ModuleSemanticEvidence
 ): void {
+  let declarations = Array<usize>();
+  for (const capture of captures) {
+    declarations.push(valueBindingDeclaration(bindings, capture));
+  }
   let index: usize = 0;
   while (index < evidence.closureCaptures.length) {
     if (evidence.closureCaptures[index].offset == offset) {
       evidence.closureCaptures[index].names = copy captures;
+      evidence.closureCaptures[index].declarations = move declarations;
       return;
     }
     index = index + 1;
   }
-  evidence.closureCaptures.push(ModuleClosureCaptures({ offset, names: copy captures }));
+  evidence.closureCaptures.push(ModuleClosureCaptures({ offset, names: copy captures, declarations }));
 }
 
 function recordAssignableCaptures(
@@ -1612,11 +1620,15 @@ function recordClosureScope(
   inout evidence: ModuleSemanticEvidence
 ): void {
   let parameterNames = Array<String>();
+  let parameterInout = Array<boolean>();
+  let parameterOffsets = Array<usize>();
   let parameterLines = Array<usize>();
   let parameterColumns = Array<usize>();
   for (const child of tree.nodes[index].children) {
     if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) {
       parameterNames.push(copy tree.nodes[child].value);
+      parameterInout.push(tree.nodes[child].labels[0] == "inout");
+      parameterOffsets.push(tree.nodes[child].offset);
       parameterLines.push(tree.nodes[child].line);
       parameterColumns.push(tree.nodes[child].column);
     }
@@ -1626,6 +1638,8 @@ function recordClosureScope(
     endOffset: tree.nodes[index].endOffset,
     parameterNames,
     parameterTypes: copy parameterTypes,
+    parameterInout,
+    parameterOffsets,
     parameterLines,
     parameterColumns,
   });
@@ -12531,7 +12545,7 @@ function inferPlacedCallType(
   let callCaptures = Array<String>();
   const carried = tree.nodes[callIndex].children[0];
   collectClosureExpressionCaptures(arena, tree, carried, bindings, callLocals, inout callCaptures);
-  recordClosureCaptures(offset, callCaptures, inout evidence);
+  recordClosureCaptures(offset, callCaptures, bindings, inout evidence);
   let placedBindings = copyValueBindings(bindings);
   addValueBinding(inout placedBindings, "__z_native_hopped_call", `${tree.nodes[callIndex].offset}`);
   addValueBinding(inout placedBindings, "__z_native_hopped_callee", `${tree.nodes[carried].offset}`);
@@ -12631,7 +12645,7 @@ function inferPlacedReadType(
   let readLocals = Array<String>();
   let readCaptures = Array<String>();
   collectClosureExpressionCaptures(arena, tree, operand, bindings, readLocals, inout readCaptures);
-  recordClosureCaptures(tree.nodes[placementIndex].offset, readCaptures, inout evidence);
+  recordClosureCaptures(tree.nodes[placementIndex].offset, readCaptures, bindings, inout evidence);
   let placedBindings = copyValueBindings(bindings);
   addHopPathBindings(inout placedBindings, tree, awaitedFieldRead(tree, operand), true);
   const readType = try inferExpressionNodeType(
@@ -12956,6 +12970,8 @@ function inferExpressionNodeKind(
   ) {
     const lookup = identifierLookupName(value);
     const bindingType = valueBindingType(bindings, lookup);
+    const declaredAt = valueBindingDeclaration(bindings, lookup);
+    if (declaredAt > 0) evidence.nameDeclarations.set(tree.nodes[index].offset, declaredAt);
     if (bindingType.byteLength > 0) {
       try requireNoChildTaskMutableLoan(module, tree, index, bindings, lookup);
       try requireMapNotUpdating(module, tree, index, bindings, lookup);
@@ -13230,7 +13246,7 @@ function inferExpressionNodeKind(
     let placedCaptures = Array<String>();
     collectClosureStatementCaptures(arena, tree, statements, bindings,
       inout placedLocals, inout placedCaptures);
-    recordClosureCaptures(node.offset, placedCaptures, inout evidence);
+    recordClosureCaptures(node.offset, placedCaptures, bindings, inout evidence);
     // An undeclared capture is the block's private snapshot, so it must be
     // one a snapshot can be, as in Stage 0 (Z0704).
     for (const captured of placedCaptures) {
@@ -14826,6 +14842,9 @@ function inferExpressionNodeKind(
           `duplicate local "${node.value}"`, handleLine, handleColumn);
       }
       addValueBinding(inout scopeBindings, node.value, "TaskScope");
+      if (node.labels.length == 3) {
+        setValueBindingDeclaration(inout scopeBindings, node.value, decimalLabel(node.labels[0]));
+      }
     }
     // A contextual type checks every `select`; without one the first decides.
     // An expression that begins with this scope shares its offset, and the
@@ -15195,6 +15214,7 @@ function inferExpressionNodeKind(
         } else {
           addValueBinding(inout bodyBindings, tree.nodes[pattern].value, elementType);
         }
+        setValueBindingDeclaration(inout bodyBindings, tree.nodes[pattern].value, tree.nodes[pattern].offset);
         recordLoopPatternBinding(modules, moduleIndex, tree, pattern, elementType, inout evidence);
       } else if (tree.nodes[pattern].kind == ExpressionKind.matchObjectFieldExpression) {
         const fieldType = iterationObjectFieldType(
@@ -15210,6 +15230,8 @@ function inferExpressionNodeKind(
           } else {
             addValueBinding(inout bodyBindings, tree.nodes[fieldChildren[0]].value, fieldType);
           }
+          setValueBindingDeclaration(inout bodyBindings, tree.nodes[fieldChildren[0]].value,
+            tree.nodes[fieldChildren[0]].offset);
           recordLoopPatternBinding(modules, moduleIndex, tree, fieldChildren[0], fieldType, inout evidence);
         }
       }
@@ -15520,7 +15542,7 @@ function inferExpressionNodeKind(
       closureSignature.returnType.byteLength
     );
     const captures = closureCaptureNames(arena, tree, index, bindings);
-    recordClosureCaptures(node.offset, captures, inout evidence);
+    recordClosureCaptures(node.offset, captures, bindings, inout evidence);
     recordAssignableCaptures(node.offset, captures, bindings, inout evidence);
     if (bodyKind == "block" && returnType.byteLength == 0) {
       throw resolutionError(
@@ -15842,6 +15864,7 @@ function inferExpressionNodeKind(
       } else {
         addValueBinding(inout closureBindings, parameterName, parameterType);
       }
+      setValueBindingDeclaration(inout closureBindings, parameterName, tree.nodes[child].offset);
       parameterIndex = parameterIndex + 1;
     }
     recordClosureScope(tree, index, closureSignature.parameterTypes, inout evidence);
@@ -16694,6 +16717,8 @@ function inferExpressionNodeKind(
         moduleIndex,
         localType
       );
+      const declaredAt = valueBindingDeclaration(bindings, lookup);
+      if (declaredAt > 0) evidence.nameDeclarations.set(tree.nodes[calleeIndex].offset, declaredAt);
       match (nativeFunctionSignature(callableLocalType)) {
         some(signature) => {
           // Indirect calls have no module function target. Preserve their
@@ -20380,6 +20405,7 @@ function recoverBindings(
   const mutableBinding = arena.nodes[index].mutableBinding;
   addMutableValueBinding(inout bindings, name, typeName);
   bindings[bindings.length - 1].mutableBinding = mutableBinding;
+  setValueBindingDeclaration(inout bindings, name, arena.nodes[index].nameOffset);
   recordBindingResolution(modules, moduleIndex, arena.nodes[index].nameOffset, arena.nodes[index].nameLine,
     arena.nodes[index].nameColumn, name, mutableBinding, typeName, inout evidence);
 }
@@ -20984,6 +21010,7 @@ function checkStatement(
     } else {
       addValueBinding(inout bindings, arena.nodes[index].name, stored);
     }
+    setValueBindingDeclaration(inout bindings, arena.nodes[index].name, arena.nodes[index].nameOffset);
     match (in arena.nodes[index].expression) {
       some(expression) => match (in expression.tree) {
         some(tree) => {
@@ -21300,6 +21327,7 @@ function checkStatement(
         } else {
           addValueBinding(inout bindings, bindingName, bindingType);
         }
+        setValueBindingDeclaration(inout bindings, bindingName, binding.bindingOffset);
       }
       return true;
     }
@@ -21377,6 +21405,7 @@ function checkStatement(
       } else {
         addValueBinding(inout bindings, bindingName, fieldType);
       }
+      setValueBindingDeclaration(inout bindings, bindingName, bindingOffset);
     }
     return true;
   }
@@ -22432,6 +22461,7 @@ function checkStatement(
           arena.nodes[index].nameLine, arena.nodes[index].nameColumn);
       }
       addValueBinding(inout scopeBindings, arena.nodes[index].name, "TaskScope");
+      setValueBindingDeclaration(inout scopeBindings, arena.nodes[index].name, arena.nodes[index].nameOffset);
     }
     const scopeContinues = try inferStatementSequence(
       module,
@@ -22538,6 +22568,7 @@ function checkLoopHeader(
     } else {
       addValueBinding(inout loopBindings, arena.nodes[index].name, elementType);
     }
+    setValueBindingDeclaration(inout loopBindings, arena.nodes[index].name, arena.nodes[index].nameOffset);
     if (elementType.byteLength > 0) {
       const bindingName = arena.nodes[index].name.copyBytes(
         0,
@@ -22589,6 +22620,7 @@ function checkLoopHeader(
     } else {
       addValueBinding(inout loopBindings, binding.bindingName, fieldType);
     }
+    setValueBindingDeclaration(inout loopBindings, binding.bindingName, binding.bindingOffset);
     if (fieldType.byteLength > 0) {
       const bindingName = binding.bindingName.copyBytes(
         0,

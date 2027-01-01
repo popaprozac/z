@@ -160,6 +160,8 @@ export struct ModuleMatchSubjectType {
 export struct ModuleClosureCaptures {
   offset: usize;
   names: Array<String>;
+  // Where each of `names` was declared, as in nameDeclarations.
+  declarations: Array<usize> = Array<usize>();
   // Those that can be assigned: `let` bindings and `inout` parameters.
   assignable: Array<String> = Array<String>();
 }
@@ -178,6 +180,8 @@ export struct ModuleClosureScope {
   endOffset: usize;
   parameterNames: Array<String>;
   parameterTypes: Array<String>;
+  parameterInout: Array<boolean>;
+  parameterOffsets: Array<usize>;
   parameterLines: Array<usize>;
   parameterColumns: Array<usize>;
 }
@@ -328,6 +332,9 @@ export struct ModuleSemanticEvidence {
   // Names read as a module function's value, by offset: a binding in scope,
   // a closure's parameter included, is never one.
   functionValueReads: Set<usize> = Set<usize>();
+  // The local or parameter each name in an expression means: the offset of the
+  // name in its declaration, by the offset of the use. Several may share a name.
+  nameDeclarations: Map<usize, usize> = Map<usize, usize>();
   // Constants read where they are stored, by offset: a module's own and a
   // header's, but not a macro or a C enum's name, which have no address.
   storedConstantReads: Set<usize> = Set<usize>();

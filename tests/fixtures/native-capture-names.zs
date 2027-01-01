@@ -121,6 +121,17 @@ function underLock(): i32 {
   });
 }
 
+// An inner closure changes the value the lock lends to the closure around it.
+function changedUnderLock(): usize {
+  const kept = Mutex<String>("a");
+  return kept.withLock((inout text: String): usize => {
+    const add = (): void => { text = `${text}bc`; };
+    add();
+    add();
+    return text.byteLength;
+  });
+}
+
 async function inWorker(size: i32): i32 {
   const worker = thread.spawn(move (): i32 => {
     const inner = move (): i32 => {
@@ -130,6 +141,23 @@ async function inWorker(size: i32): i32 {
     const twice = move (size: i32): i32 => size * 2;
     return inner() + size + twice(100);
   });
+  return await worker;
+}
+
+class Page {
+  number: i32;
+  constructor(number: i32) { this.number = number; }
+}
+
+// A parameter a worker captures, named like a local of the function before it
+// that no worker could take.
+function firstPage(): i32 {
+  const shown = Array<Page>(new Page(5));
+  return shown[0].number;
+}
+
+async function countedInWorker(shown: i32): i32 {
+  const worker = thread.spawn(async move (): i32 => shown + 1);
   return await worker;
 }
 
@@ -152,7 +180,10 @@ async function main(): i32 {
   const doubled = await onAnotherThread();
   console.log(`thread ${doubled}`);
   console.log(`lock ${underLock()}`);
+  console.log(`changed ${changedUnderLock()}`);
   const added = await inWorker(4);
   console.log(`worker ${added}`);
+  const next = await countedInWorker(firstPage());
+  console.log(`page ${next}`);
   return 0;
 }
