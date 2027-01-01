@@ -101,6 +101,7 @@ import {
   foreignValueSymbolLocation,
   recordBindingResolution,
   recordExpressionResolution,
+  recordNodeType,
   recordValueResolutionAt,
   asyncScopeErrorOffset,
   asyncScopeValueOffset,
@@ -12032,6 +12033,7 @@ function contextualizeNumericOperand(
   in target: String,
   inout evidence: ModuleSemanticEvidence
 ): void throws ModuleResolveError {
+  recordNodeType(tree.nodes[index].number, target, inout evidence);
   if (tree.nodes[index].kind == ExpressionKind.conditionalExpression) {
     const thenIndex = tree.nodes[index].children[1];
     const elseIndex = tree.nodes[index].children[2];
@@ -12644,6 +12646,7 @@ function inferExpressionNodeType(
   const inferred = try inferExpressionNodeKind(module, modules, moduleIndex, arena, tree, index,
     inout bindings, inout evidence);
   try requireOperandsUnchanged(module, modules, moduleIndex, tree, index, firstChange, bindings, evidence);
+  recordNodeType(tree.nodes[index].number, inferred, inout evidence);
   // Lowering may run an operand written before a match value or a nested
   // `try` ahead of it, into a temporary of the operand's type.
   let holdsInnerPrelude = false;
@@ -17988,6 +17991,7 @@ function inferExpressionNodeKind(
             inout connectionBindings, inout evidence
           );
           copyBindingFlowStates(inout bindings, connectionBindings);
+          recordNodeType(tree.nodes[index].number, "objc.Connection", inout evidence);
           return "";
         }
         if (
@@ -21717,6 +21721,9 @@ function checkStatement(
                 narrowedAssignment = move expected;
                 expected = copy narrowedFrom;
               }
+              // The place has its declared type, whatever it was narrowed to.
+              if (narrowedFrom.byteLength > 0) recordNodeType(tree.nodes[root].number, narrowedFrom, inout evidence);
+              else recordNodeType(tree.nodes[root].number, expected, inout evidence);
               if (!valueBindingIsMutable(bindings, tree.nodes[root].value)) {
                 throw resolutionError(
                   ModuleResolveErrorKind.typeMismatch,

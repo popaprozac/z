@@ -24,7 +24,8 @@ import {
   ModuleTypeIdentity,
   ResolvedModule,
 } from "./semantic-model.zs";
-import { ExpressionKind, ExpressionTree } from "./parser.zs";
+import { ExpressionKind, ExpressionNode, ExpressionTree } from "./parser.zs";
+import { pendingAsyncCallShape, pendingThrowingCallShape } from "./semantic-call-contracts.zs";
 
 export function emptySemanticEvidence(): ModuleSemanticEvidence {
   return ModuleSemanticEvidence({
@@ -700,8 +701,47 @@ export function recordExpressionResolution(
   in typeName: String,
   inout evidence: ModuleSemanticEvidence
 ): void {
+  recordNodeType(tree.nodes[index].number, typeName, inout evidence);
   recordValueResolutionAt(modules, moduleIndex, tree.nodes[index].offset,
     tree.nodes[index].line, tree.nodes[index].column, typeName, inout evidence);
+}
+
+// Saves the type of the expression with this number. One checked again, for the
+// type its place expects say, keeps the last answer. A call that may fail or
+// has to be awaited has the type of the value it gives.
+export function recordNodeType(number: usize, in typeName: String, inout evidence: ModuleSemanticEvidence): void {
+  if (number == 0 || typeName.byteLength == 0 || typeName == "__z_never") return;
+  const throwing = pendingThrowingCallShape(typeName);
+  match (in throwing) {
+    some(call) => {
+      recordNodeType(number, call.successType, inout evidence);
+      return;
+    }
+    none => {}
+  }
+  const waiting = pendingAsyncCallShape(typeName);
+  match (in waiting) {
+    some(call) => {
+      recordNodeType(number, call.successType, inout evidence);
+      return;
+    }
+    none => {}
+  }
+  const found = evidence.nodeTypeNameIndices.get(typeName);
+  const known: usize = match (in found) { some(position) => position; none => evidence.nodeTypeNames.length; };
+  if (known == evidence.nodeTypeNames.length) {
+    evidence.nodeTypeNames.push(copy typeName);
+    evidence.nodeTypeNameIndices.set(copy typeName, known);
+  }
+  evidence.nodeTypes.set(number, known);
+}
+
+// The type saved for an expression, or "" for one that was not checked.
+export function savedNodeType(in evidence: ModuleSemanticEvidence, in node: ExpressionNode): String {
+  const found = evidence.nodeTypes.get(node.number);
+  const known: usize = match (in found) { some(position) => position; none => evidence.nodeTypeNames.length; };
+  if (known == evidence.nodeTypeNames.length) return "";
+  return copy evidence.nodeTypeNames[known];
 }
 
 // Where a value-producing `async scope` records its type: one byte into its

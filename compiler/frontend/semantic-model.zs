@@ -335,6 +335,11 @@ export struct ModuleSemanticEvidence {
   // The local or parameter each name in an expression means: the offset of the
   // name in its declaration, by the offset of the use. Several may share a name.
   nameDeclarations: Map<usize, usize> = Map<usize, usize>();
+  // The type of each checked expression, by its number: an index into
+  // `nodeTypeNames`, where each type is written once.
+  nodeTypes: Map<usize, usize> = Map<usize, usize>();
+  nodeTypeNames: Array<String> = Array<String>();
+  nodeTypeNameIndices: Map<String, usize> = Map<String, usize>();
   // Constants read where they are stored, by offset: a module's own and a
   // header's, but not a macro or a C enum's name, which have no address.
   storedConstantReads: Set<usize> = Set<usize>();

@@ -4888,6 +4888,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(objectGenerators.status, 0, objectGenerators.stderr);
   assert.equal(objectGenerators.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-generators-of-objects.txt"), "utf8"));
+  // Expressions that start at one place each have their own type.
+  const expressionTypes = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-expression-types.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(expressionTypes.status, 0, expressionTypes.stderr);
+  assert.equal(expressionTypes.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-expression-types.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,
