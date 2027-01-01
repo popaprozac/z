@@ -15550,20 +15550,43 @@ function matchedValue(
 
 // What the check found the closure at `offset` to capture, or the one whose
 // body `offset` is in. A closure inside it may have locals of the same names.
-function checkedCaptures(in evidence: ModuleSemanticEvidence, offset: usize): ModuleClosureCaptures throws String {
+function checkedCaptures(
+  in program: Program, in evidence: ModuleSemanticEvidence, offset: usize
+): ModuleClosureCaptures throws String {
   // An empty body has no place in it, and captures nothing.
   if (offset == 0) return ModuleClosureCaptures({ offset, names: Array<String>() });
-  let closure: usize = 0;
-  for (const entry of evidence.closureCaptures) {
-    if (entry.offset == offset) return copy entry;
+  match (capturesOfClosure(program, evidence, offset)) {
+    some(captures) => return captures;
+    none => {}
   }
+  let closure: usize = 0;
   for (const extent of evidence.closureScopes) {
     if (closureScopeHolds(extent, offset) && extent.offset >= closure) closure = extent.offset;
   }
+  return match (capturesOfClosure(program, evidence, closure)) {
+    some(captures) => captures;
+    none => throw "native closure lowering lost its checked captures";
+  };
+}
+
+// What the check found the closure or placed block at `offset` to capture. In
+// a lifted function's body `this` is the parameter that takes it.
+function capturesOfClosure(
+  in program: Program, in evidence: ModuleSemanticEvidence, offset: usize
+): Option<ModuleClosureCaptures> {
   for (const entry of evidence.closureCaptures) {
-    if (entry.offset == closure) return copy entry;
+    if (entry.offset != offset) continue;
+    let captures = copy entry;
+    let index: usize = 0;
+    while (index < captures.names.length) {
+      if (captures.names[index] == "this" && readsReceiverFromParameter(program, offset)) {
+        captures.names[index] = hopReceiverName();
+      }
+      index = index + 1;
+    }
+    return Option.some(captures);
   }
-  throw "native closure lowering lost its checked captures";
+  return Option<ModuleClosureCaptures>.none;
 }
 
 function collectMutexClosureCaptures(
@@ -15577,7 +15600,7 @@ function collectMutexClosureCaptures(
   useOffset: usize,
   ownsCaptures: boolean
 ): Array<LoweredClosureCapture> throws String {
-  const captured = try checkedCaptures(evidence, useOffset);
+  const captured = try checkedCaptures(program, evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -15657,7 +15680,7 @@ function collectObjCPoolClosureCaptures(
   statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
-  const captured = try checkedCaptures(evidence, useOffset);
+  const captured = try checkedCaptures(program, evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -15773,7 +15796,7 @@ function collectThreadClosureCaptures(
   statementStart: usize,
   useOffset: usize
 ): Array<LoweredClosureCapture> throws String {
-  const captured = try checkedCaptures(evidence, useOffset);
+  const captured = try checkedCaptures(program, evidence, useOffset);
   let captures = Array<LoweredClosureCapture>();
   let index = start;
   while (index < expressions.length) {
@@ -27398,17 +27421,16 @@ function lowerExpressionExpected(
             nestedClosures.push(bodyInput);
           } else collectDirectClosures(tree, bodyInput, inout nestedClosures);
         }
-        const inLiftedBody = nestedClosures.length > 0 && closureIsInLiftedBody(program, tree.nodes[index].offset);
         for (const nested of nestedClosures) {
           let done = false;
           for (const offset of forwarded) {
             if (offset == tree.nodes[nested].offset) done = true;
           }
           if (done) continue;
-          for (const entry of evidence.closureCaptures) {
-            if (entry.offset != tree.nodes[nested].offset) continue;
-            for (const checkedName of entry.names) {
-              const candidate = inLiftedBody && checkedName == "this" ? hopReceiverName() : copy checkedName;
+          const captured = capturesOfClosure(program, evidence, tree.nodes[nested].offset);
+          const nestedNames = match (in captured) { some(entry) => copy entry.names; none => Array<String>(); };
+          if (nestedNames.length > 0) {
+            for (const candidate of nestedNames) {
               let known = false;
               for (const parameterName of parameterNames) {
                 if (parameterName == candidate) known = true;
@@ -30386,22 +30408,16 @@ function liftedWorkerCaptures(
   in ownerName: String,
   closureOffset: usize
 ): Array<LoweredClosureCapture> throws String {
-  let found = false;
   let captures = Array<LoweredClosureCapture>();
-  for (const entry of evidence.closureCaptures) {
-    if (entry.offset != closureOffset) continue;
-    found = true;
-    for (const name of entry.names) {
-      if (name == "this") throw "native async worker frames cannot capture `this` yet";
-      const typeName = match (namedValueTypeName(program, evidence, ownerName, name, closureOffset)) {
-        some(value) => value;
-        none => throw `native async worker frame cannot resolve capture ${name}`;
-      };
-      const type = try lowerModuleTypeName(program, importedTypes, typeName);
-      captures.push(try threadClosureCapture(program, importedTypes, name, type, typeName));
-    }
+  const captured = try checkedCaptures(program, evidence, closureOffset);
+  for (const name of captured.names) {
+    const typeName = match (namedValueTypeName(program, evidence, ownerName, name, closureOffset)) {
+      some(value) => value;
+      none => throw `native async worker frame cannot resolve capture ${name}`;
+    };
+    const type = try lowerModuleTypeName(program, importedTypes, typeName);
+    captures.push(try threadClosureCapture(program, importedTypes, name, type, typeName));
   }
-  if (!found) throw "native async worker frame lost its checked closure captures";
   return captures;
 }
 
@@ -30483,11 +30499,16 @@ function receiverReadFromParameter(in syntax: Option<ExpressionSyntax>): Option<
   };
 }
 
-// Whether the closure at `offset` is written in the body of another lifted
-// closure, which reads `this` from its parameter.
-function closureIsInLiftedBody(in program: Program, offset: usize): boolean {
+// Whether the closure or placed block at `offset` is written in the body of a
+// lifted function that reads `this` from its parameter.
+function readsReceiverFromParameter(in program: Program, offset: usize): boolean {
   for (const declaration of program.functions) {
-    if (!isLiftedClosureBody(declaration) || declaration.liftedFromOffset == offset) continue;
+    if (declaration.liftedFromOffset == 0 || declaration.liftedFromOffset == offset) continue;
+    let takesReceiver = false;
+    for (const parameter of declaration.parameters) {
+      if (parameter.name == hopReceiverName()) takesReceiver = true;
+    }
+    if (!takesReceiver) continue;
     for (const statement of declaration.body.nodes) {
       if (syntaxHoldsClosure(statement.expression, offset) || syntaxHoldsClosure(statement.secondExpression, offset)) {
         return true;
@@ -30503,7 +30524,7 @@ function syntaxHoldsClosure(in value: Option<ExpressionSyntax>, offset: usize): 
       some(tree) => {
         let holds = false;
         for (const node of tree.nodes) {
-          if (node.kind == ExpressionKind.closureExpression && node.offset == offset) holds = true;
+          if (node.offset == offset && (node.kind == ExpressionKind.closureExpression || isMainHopNode(node))) holds = true;
         }
         select holds;
       }
@@ -30643,10 +30664,7 @@ function collectLiftedWorkers(
                 }
               }
             }
-            // A frame function is a free function: a worker that captures
-            // `this` keeps its earlier tier.
-            if (closure < tree.nodes.length && workerClosureLifts(body, tree, closure, liftThreadNames)
-              && !closureCapturesReceiver(evidence, tree.nodes[closure].offset)) {
+            if (closure < tree.nodes.length && workerClosureLifts(body, tree, closure, liftThreadNames)) {
               const worker = try liftedWorkerDeclaration(program, importedTypes, evidence, body,
                 ownerName, tree, closure);
               // A TaskScope capture keeps the worker tier that propagates
@@ -30667,15 +30685,6 @@ function collectLiftedWorkers(
       none => {}
     }
   }
-}
-
-// Whether the closure at `offset` captures `this`.
-function closureCapturesReceiver(in evidence: ModuleSemanticEvidence, offset: usize): boolean {
-  for (const entry of evidence.closureCaptures) {
-    if (entry.offset != offset) continue;
-    for (const name of entry.names) { if (name == "this") return true; }
-  }
-  return false;
 }
 
 function liftedOperationName(closureOffset: usize): String {
@@ -31094,7 +31103,7 @@ function lowerLiftedOperationAwait(
       const type = view functionType.parameters[position].type;
       position = position + 1;
       const receiver = parameter.name == hopReceiverName()
-        && !closureIsInLiftedBody(program, tree.nodes[closure].offset);
+        && !readsReceiverFromParameter(program, tree.nodes[closure].offset);
       const sourceKind = receiver ? LoweredExpressionKind.receiverValue : LoweredExpressionKind.localValue;
       const sourceName = receiver ? "this" : copy parameter.name;
       const local = pushExpression(inout output, sourceKind, sourceName,
@@ -31546,34 +31555,37 @@ function mainHopParameters(
   const column = tree.nodes[hop].column;
   let found = false;
   let parameters = Array<Parameter>();
-  for (const entry of evidence.closureCaptures) {
-    if (entry.offset != offset) continue;
-    found = true;
-    for (const name of entry.names) {
-      const typeName = match (namedValueTypeName(program, evidence, owner.name, name, offset)) {
-        some(value) => value;
-        none => throw `native placed block cannot resolve capture ${name}`;
-      };
-      if (name == "this") {
-        for (const aggregate of program.aggregates) {
-          if (aggregate.name == typeName && aggregate.kind != DeclarationKind.classDeclaration) {
-            throw "native placed calls cannot take a struct's `this` yet";
+  const captured = capturesOfClosure(program, evidence, offset);
+  match (in captured) {
+    some(entry) => {
+      found = true;
+      for (const name of entry.names) {
+        const typeName = match (namedValueTypeName(program, evidence, owner.name, name, offset)) {
+          some(value) => value;
+          none => throw `native placed block cannot resolve capture ${name}`;
+        };
+        if (name == "this") {
+          for (const aggregate of program.aggregates) {
+            if (aggregate.name == typeName && aggregate.kind != DeclarationKind.classDeclaration) {
+              throw "native placed calls cannot take a struct's `this` yet";
+            }
           }
         }
+        // A borrowed capture is the caller's storage, which outlives the block:
+        // the caller awaits it, or holds the loan until the task is joined.
+        const capability = mainHopCapability(tree, hop, name);
+        let mode = ParameterMode.value;
+        if (capability == "in") mode = ParameterMode.input;
+        if (capability == "inout") mode = ParameterMode.inputOutput;
+        parameters.push(Parameter({
+          name: name == "this" ? hopReceiverName() : copy name,
+          mode,
+          type: TypeReference({ name: typeName, references: Array<TypeNameReference>(), offset, line, column }),
+          offset, line, column,
+        }));
       }
-      // A borrowed capture is the caller's storage, which outlives the block:
-      // the caller awaits it, or holds the loan until the task is joined.
-      const capability = mainHopCapability(tree, hop, name);
-      let mode = ParameterMode.value;
-      if (capability == "in") mode = ParameterMode.input;
-      if (capability == "inout") mode = ParameterMode.inputOutput;
-      parameters.push(Parameter({
-        name: name == "this" ? hopReceiverName() : copy name,
-        mode,
-        type: TypeReference({ name: typeName, references: Array<TypeNameReference>(), offset, line, column }),
-        offset, line, column,
-      }));
     }
+    none => {}
   }
   if (!found) throw "native placed block lost its checked captures";
   return parameters;
@@ -31725,8 +31737,10 @@ function lowerMainHop(
     const type = try lowerModuleTypeName(program, importedTypes, parameter.type.name);
     if (parameter.name == hopReceiverName()) {
       // The method awaits or joins the hop, whose frame holds its own reference.
-      const receiver = pushExpression(inout output, LoweredExpressionKind.receiverValue, "this",
-        Array<usize>(), Array<String>());
+      const fromParameter = readsReceiverFromParameter(program, tree.nodes[hop].offset);
+      const sourceKind = fromParameter ? LoweredExpressionKind.localValue : LoweredExpressionKind.receiverValue;
+      const sourceName = fromParameter ? hopReceiverName() : "this";
+      const receiver = pushExpression(inout output, sourceKind, sourceName, Array<usize>(), Array<String>());
       children.push(pushExpression(inout output, LoweredExpressionKind.retainValue, type.name,
         Array<usize>(receiver), Array<String>()));
       labels.push("value");

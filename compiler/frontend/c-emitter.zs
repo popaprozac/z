@@ -656,7 +656,8 @@ function patternFieldName(in statement: LoweredStatement, in label: String): Str
 }
 
 // A class's `in this` is a const object pointer. Lent by address to a helper
-// that takes a class `in` binding (`T *const *`), it needs a cast.
+// that takes a class `in` binding (`T *const *`), or given to a worker, it
+// needs a cast.
 function lendsConstClassReceiver(in declaration: LoweredFunction, value: usize): boolean {
   if (declaration.expressions[value].kind != LoweredExpressionKind.receiverValue) return false;
   match (in declaration.receiverType) {
@@ -9131,6 +9132,7 @@ function appendExpressionItself(
     while (capture < declaration.expressions[index].children.length) {
       if (capture > bodyOffset) output.append(", ");
       const captureValue = declaration.expressions[index].children[capture];
+      if (lendsConstClassReceiver(declaration, captureValue)) output.append("(void *)");
       try appendExpression(inout output, declaration, captureValue);
       capture = capture + 1;
     }
