@@ -15,8 +15,6 @@ export enum TokenKind {
   importKeyword,
   exportKeyword,
   internalKeyword,
-  fromKeyword,
-  asKeyword,
   functionKeyword,
   asyncKeyword,
   awaitKeyword,
@@ -33,7 +31,6 @@ export enum TokenKind {
   elseKeyword,
   whileKeyword,
   forKeyword,
-  ofKeyword,
   breakKeyword,
   continueKeyword,
   trueKeyword,
@@ -227,8 +224,6 @@ export function keywordKind(in text: String): Option<TokenKind> {
   if (text == "import") return Option.some(TokenKind.importKeyword);
   if (text == "export") return Option.some(TokenKind.exportKeyword);
   if (text == "internal") return Option.some(TokenKind.internalKeyword);
-  if (text == "from") return Option.some(TokenKind.fromKeyword);
-  if (text == "as") return Option.some(TokenKind.asKeyword);
   if (text == "function") return Option.some(TokenKind.functionKeyword);
   if (text == "async") return Option.some(TokenKind.asyncKeyword);
   if (text == "await") return Option.some(TokenKind.awaitKeyword);
@@ -245,7 +240,6 @@ export function keywordKind(in text: String): Option<TokenKind> {
   if (text == "else") return Option.some(TokenKind.elseKeyword);
   if (text == "while") return Option.some(TokenKind.whileKeyword);
   if (text == "for") return Option.some(TokenKind.forKeyword);
-  if (text == "of") return Option.some(TokenKind.ofKeyword);
   if (text == "break") return Option.some(TokenKind.breakKeyword);
   if (text == "continue") return Option.some(TokenKind.continueKeyword);
   if (text == "true") return Option.some(TokenKind.trueKeyword);
@@ -958,8 +952,6 @@ export function tokenKindName(kind: TokenKind): String {
     importKeyword => "import";
     exportKeyword => "export";
     internalKeyword => "internal";
-    fromKeyword => "from";
-    asKeyword => "as";
     functionKeyword => "function";
     asyncKeyword => "async";
     awaitKeyword => "await";
@@ -975,7 +967,6 @@ export function tokenKindName(kind: TokenKind): String {
     elseKeyword => "else";
     whileKeyword => "while";
     forKeyword => "for";
-    ofKeyword => "of";
     breakKeyword => "break";
     continueKeyword => "continue";
     trueKeyword => "true";

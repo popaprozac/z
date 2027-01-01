@@ -963,7 +963,7 @@ function canonicalExpressionTokenRange(
   end: number,
 ): string {
   return tokens.slice(start, end).map((token) => (
-    `${token.kind}:${Buffer.byteLength(token.text, "utf8")}:${token.text};`
+    `${nativeTokenKind(token)}:${Buffer.byteLength(token.text, "utf8")}:${token.text};`
   )).join("");
 }
 
@@ -1417,7 +1417,7 @@ function canonicalExpressionTokens(tokens: readonly Token[], startOffset: number
     const token = tokens[index];
     if (token.kind === "eof") throw new Error(`unterminated expression token span at source offset ${startOffset}`);
     if (token.kind === "semicolon" && parentheses === 0 && brackets === 0 && braces === 0 && templates === 0) break;
-    text += `${token.kind}:${Buffer.byteLength(token.text, "utf8")}:${token.text};`;
+    text += `${nativeTokenKind(token)}:${Buffer.byteLength(token.text, "utf8")}:${token.text};`;
     if (token.kind === "leftParen") parentheses += 1;
     else if (token.kind === "rightParen" && parentheses > 0) parentheses -= 1;
     else if (token.kind === "leftBracket") brackets += 1;
@@ -4179,10 +4179,16 @@ function verifyStage1Lexer(inputPaths: readonly string[]): void {
   }
 }
 
+// Native Z has no keywords for these: they are names that mean something only
+// where the grammar asks for them.
+function nativeTokenKind(token: Token): string {
+  return token.kind === "from" || token.kind === "of" || token.kind === "as" ? "identifier" : token.kind;
+}
+
 function sameToken(left: Token | undefined, right: Token | undefined): boolean {
   return left !== undefined
     && right !== undefined
-    && left.kind === right.kind
+    && nativeTokenKind(left) === right.kind
     && left.text === right.text
     && left.location.offset === right.location.offset
     && left.location.line === right.location.line

@@ -25,7 +25,7 @@ import {
 } from "../frontend/semantic-model.zs";
 import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { isIntrinsicTypeName, threadAttributedTypeSpelling } from "../frontend/semantic-type-shapes.zs";
-import { CompletionItem, foreignDetail, sourceCompletions, textCompletions } from "./completion.zs";
+import { CompletionItem, foreignDetail, isLoopOf, sourceCompletions, textCompletions } from "./completion.zs";
 import { ContractWord, contractCompletions, contractSpecifier, contractWord } from "./contract-completion.zs";
 import {
   SymbolTarget, byteIndexAt, declarationText, declaredSymbol, enclosingBrackets, isIdentifierByte, isSpaceByte,
@@ -2207,6 +2207,10 @@ function classifyKeywords(inout table: TokenTable): void {
     if (index + 1 < table.tokens.length) nextText = copy table.tokens[index + 1].text;
     let previousText = "";
     if (index > 0) previousText = copy table.tokens[index - 1].text;
+    // `for (const type of types)`, `import task from "..."` and
+    // `import { view as shown }` name something.
+    const named = previous == TokenKind.constKeyword || previous == TokenKind.importKeyword
+      || (nextText == "as" && index + 2 < table.tokens.length && table.tokens[index + 2].kind == TokenKind.identifier);
     if (table.tokens[index].kind != TokenKind.identifier) {
       match (keywordKind(text)) {
         some(_) => {
@@ -2218,15 +2222,22 @@ function classifyKeywords(inout table: TokenTable): void {
         }
         none => {}
       }
+    } else if (
+      (text == "from" && (next == TokenKind.string || previousText == "borrowed"))
+      || (text == "as" && (next == TokenKind.string || (next == TokenKind.identifier && previous == TokenKind.identifier)))
+      || isLoopOf(table.tokens, table.enclosing, index)
+    ) {
+      classify(inout table, index, TOKEN_KEYWORD, 0);
     } else if (text == "move" && next == TokenKind.leftParen && isCaptureList(table.tokens, index)) {
       classify(inout table, index, TOKEN_MODIFIER, 0);
     } else if (
       text == "this"
       || (text == "super" && next == TokenKind.dot)
-      || ((text == "copy" || text == "move" || text == "view") && (next == TokenKind.identifier || next == TokenKind.ellipsis))
-      || (text == "type" && next == TokenKind.identifier)
+      || ((text == "copy" || text == "move" || text == "view")
+        && ((next == TokenKind.identifier && !named) || next == TokenKind.ellipsis))
+      || (text == "type" && next == TokenKind.identifier && !named)
       || (text == "test" && next == TokenKind.string)
-      || (text == "task" && next == TokenKind.identifier)
+      || (text == "task" && next == TokenKind.identifier && !named)
       || (text == "on" && previousText == "task")
       || (text == "raw" && (nextText == "c" || nextText == "cpp" || nextText == "objc"))
       || ((text == "c" || text == "cpp" || text == "objc") && previousText == "raw")
