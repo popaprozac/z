@@ -12184,11 +12184,12 @@ function appendSteppedLoopPass(
     some(type) => copy type;
     none => throw "native C emission received an untyped stepped loop binding";
   };
-  const owned = labelsContain(statement.labels, "owned");
+  const plain = !labelsContain(statement.labels, "owned") && elementType.kind != LoweredTypeKind.foreignObjCType;
   appendIndent(inout output, depth);
-  output.append(`__attribute__((unused)) ${owned ? "" : "const "}${try cType(elementType)} `);
+  output.append(`__attribute__((unused)) ${plain ? "const " : ""}${try cType(elementType)} `);
   appendCBindingName(inout output, statement.name);
-  output.append(` = ${step}.payload.some;\n`);
+  const taken = try steppedLoopValue(elementType, step);
+  output.append(` = ${taken};\n`);
   appendLoopPatternBindings(inout output, statement, depth);
   if (statement.liveFlag.byteLength > 0) {
     appendIndent(inout output, depth);
@@ -14083,6 +14084,17 @@ function frameLocalNamed(in declaration: LoweredFunction, in name: String): usiz
   return declaration.statements.length;
 }
 
+// Result transfer and Z deinit do not destroy Clang's strong heap slots.
+// Clear these even after take_result disarms the Z-owned cleanup guard.
+function appendFrameResultClear(inout output: TextBuffer, in program: LoweredProgram, in result: LoweredType): void {
+  if (result.kind == LoweredTypeKind.foreignObjCType) output.append("  frame->result = nil;\n");
+  else if (typeContainsObjectiveCStrongSlot(program, result)) {
+    output.append("  frame->result = (Z_");
+    output.append(result.name);
+    output.append("){};\n");
+  }
+}
+
 function appendYieldFrameCleanups(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   in cleanups: Array<LoweredCleanup>, depth: usize
@@ -15060,7 +15072,12 @@ function appendYieldFrameForAwait(
   appendIndent(inout output, depth + 2);
   output.append(`if (${current}.tag != Z_${shape.inner}Tag_some) break;\n`);
   appendIndent(inout output, depth + 2);
-  output.append(`frame->${yieldFrameBindingField(statement.name)} = ${current}.payload.some;\n`);
+  const elementType = match (in statement.type) {
+    some(type) => copy type;
+    none => throw "native async frame lost a `for await` binding type";
+  };
+  const taken = try steppedLoopValue(elementType, current);
+  output.append(`frame->${yieldFrameBindingField(statement.name)} = ${taken};\n`);
   if (statement.liveFlag.byteLength > 0) {
     appendIndent(inout output, depth + 2);
     output.append(`${statement.liveFlag} = true;\n`);
@@ -15069,6 +15086,10 @@ function appendYieldFrameForAwait(
   output.append("}\n");
   try appendYieldFrameStatement(inout output, program, declaration, statement.children[0], depth + 1);
   appendYieldFrameCleanups(inout output, program, declaration, statement.cleanups, depth + 1);
+  if (elementType.kind == LoweredTypeKind.foreignObjCType) {
+    appendIndent(inout output, depth + 1);
+    output.append(`frame->${yieldFrameBindingField(statement.name)} = nil;\n`);
+  }
   appendIndent(inout output, depth);
   output.append("}\n");
   output.append(`_z_stage1_loop_exit_${index}: __attribute__((unused));\n`);
@@ -16228,10 +16249,15 @@ function appendAsyncGeneratorCompletion(
     output.append(`  if (frame->result.tag == Z_${completion.name}Tag_failure) {\n`);
     output.append(`    frame->generator_step = (Z_${shape.outer}){ .tag = Z_${shape.outer}Tag_failure, .payload = { .failure = frame->result.payload.failure } };\n  } else {\n  `);
   }
+  // A failing generator's result is an enum already, which keeps an object so.
+  if (shape.completes && shape.outer.byteLength == 0) {
+    completed = generatorStepValue(program, shape, finalVariant, completed);
+  }
   output.append("  frame->generator_step = ");
   appendGeneratorStep(inout output, shape, finalVariant, completed);
   output.append(";\n");
   if (shape.outer.byteLength > 0) output.append("  }\n");
+  appendFrameResultClear(inout output, program, completion);
   if (generatorStepOwns(program, source.returnType.name)) output.append("  frame->generator_step_waits = true;\n");
   output.append("  frame->generator_finished = true;\n  frame->generator_active = false;\n");
 }
@@ -16252,6 +16278,11 @@ function appendAsyncGeneratorStream(
   output.append(`static void ${name}_end_advance(Z_AsyncTask *task) {\n  ${name} *frame = (${name} *)task;\n  z_stage1_async_remove_queued(task);\n  task->waiter = NULL;\n  frame->generator_active = false;\n`);
   if (generatorStepOwns(program, handle)) {
     output.append(`  if (frame->generator_step_waits) Z_${generatorStepName(handle)}_deinit(&frame->generator_step);\n  frame->generator_step_waits = false;\n`);
+  }
+  // The reader has its own reference to an object in the step.
+  const step = LoweredType({ kind: LoweredTypeKind.enumType, name: generatorStepName(handle) });
+  if (typeContainsObjectiveCStrongSlot(program, step)) {
+    output.append(`  frame->generator_step = (Z_${step.name}){};\n`);
   }
   output.append("}\n");
   output.append(`static Z_AsyncInvocation ${name}_start_next(void *context, Z_AsyncExecutor *executor) {\n  ${name} *frame = (${name} *)context;\n  if (executor == NULL || frame->generator_active || frame->generator_finished || frame->task.cancelled) abort();\n  frame->generator_active = true;\n  frame->task.completed = false;\n  frame->task.cancellation_requested = false;\n  frame->task.waiter = NULL;\n  frame->task.executor = executor;\n  return (Z_AsyncInvocation){ .task = &frame->task, .take_result = ${name}_take, .destroy = ${name}_end_advance };\n}\n`);
@@ -16440,6 +16471,32 @@ function appendGeneratorStep(
   if (shape.outer.byteLength > 0) output.append(" } }");
 }
 
+// A step's value as the step keeps it: an Objective-C object is retained there
+// by hand, as in any enum's payload.
+function generatorStepValue(
+  in program: LoweredProgram, in shape: GeneratorStepShape, in variant: String, in value: String
+): String {
+  for (const declaration of program.enums) {
+    if (declaration.name != shape.inner) continue;
+    for (const item of declaration.variants) {
+      if (item.name != variant) continue;
+      const object = match (in item.payload) {
+        some(type) => type.kind == LoweredTypeKind.foreignObjCType;
+        none => false;
+      };
+      if (object) return `z_stage1_objc_owned(${value})`;
+    }
+  }
+  return copy value;
+}
+
+// The value a loop takes out of a step.
+function steppedLoopValue(in type: LoweredType, in step: String): String throws String {
+  if (type.kind != LoweredTypeKind.foreignObjCType) return `${step}.payload.some`;
+  const object = try cType(type);
+  return `(${object})z_stage1_objc_take(&${step}.payload.some)`;
+}
+
 function appendGeneratorYield(
   inout output: TextBuffer, in program: LoweredProgram, in declaration: LoweredFunction,
   index: usize, depth: usize
@@ -16458,7 +16515,8 @@ function appendGeneratorYield(
   appendIndent(inout output, depth);
   output.append(`Z_${generatorStepName(declaration.returnType.name)} _z_generator_step = `);
   const variant = shape.completes ? "yielded" : "some";
-  appendGeneratorStep(inout output, shape, variant, yieldedValue);
+  const kept = generatorStepValue(program, shape, variant, yieldedValue);
+  appendGeneratorStep(inout output, shape, variant, kept);
   output.append(";\n");
   appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
   for (const read of declaration.statements[index].storeEndsReads) {
@@ -16630,16 +16688,22 @@ function appendGeneratorHelpers(
     let cleanup = Array<LoweredCleanup>();
     for (const parameter of source.parameters) {
       const guard = yieldFrameParameterGuard(source, parameter.name);
-      if (guard.byteLength > 0) cleanup.push(LoweredCleanup({ name: copy parameter.name, type: copy parameter.type, guard }));
+      if (guard.byteLength > 0 || typeContainsObjectiveCStrongSlot(program, parameter.type)) {
+        cleanup.push(LoweredCleanup({ name: copy parameter.name, type: copy parameter.type, guard }));
+      }
     }
     let cleanupStatement: usize = 0;
     for (const statement of source.statements) {
       appendYieldFramePayloadCleanups(inout cleanup, payloads, cleanupStatement);
       const frameLocal = held[cleanupStatement];
       cleanupStatement = cleanupStatement + 1;
-      if (!frameLocal || statement.liveFlag.byteLength == 0) continue;
+      if (!frameLocal) continue;
       match (in statement.type) {
-        some(type) => cleanup.push(LoweredCleanup({ name: copy statement.name, type: copy type, guard: copy statement.liveFlag }));
+        some(type) => {
+          if (statement.liveFlag.byteLength > 0 || typeContainsObjectiveCStrongSlot(program, type)) {
+            cleanup.push(LoweredCleanup({ name: copy statement.name, type: copy type, guard: copy statement.liveFlag }));
+          }
+        }
         none => {}
       }
     }
@@ -16668,9 +16732,11 @@ function appendGeneratorHelpers(
     }
     match (in declaration.fallthroughExpression) {
       some(expression) => {
-        output.append("  frame->result = ");
+        // A block of its own: ARC refuses a jump into the reach of a value with
+        // an object in it.
+        output.append("  {\n  frame->result = ");
         try appendExpression(inout output, declaration, expression);
-        output.append(";\n");
+        output.append(";\n  }\n");
       }
       none => {}
     }
@@ -16679,15 +16745,22 @@ function appendGeneratorHelpers(
     if (shape.completes) {
       completed.append(shape.outer.byteLength > 0 ? "frame->result.payload.success" : "frame->result");
     }
-    const completedValue = completed.finish();
+    let completedValue = completed.finish();
     if (shape.outer.byteLength > 0) {
       output.append(`  if (frame->result.tag == Z_${completion.name}Tag_failure) {\n`);
-      output.append(`    return (Z_${shape.outer}){ .tag = Z_${shape.outer}Tag_failure, .payload = { .failure = frame->result.payload.failure } };\n  }\n`);
+      appendGeneratorLastStep(inout output, program, step, completion,
+        `(Z_${shape.outer}){ .tag = Z_${shape.outer}Tag_failure, .payload = { .failure = frame->result.payload.failure } }`);
+      output.append("  }\n");
     }
-    output.append("  return ");
     const finalVariant = shape.completes ? "complete" : "none";
-    appendGeneratorStep(inout output, shape, finalVariant, completedValue);
-    output.append(`;\n}\nstatic void ${name}_destroy(void *context) {\n  ${name} *frame = (${name} *)context;\n  ${name}_cleanup(frame);\n  free(frame);\n}\n`);
+    if (shape.completes && shape.outer.byteLength == 0) {
+      completedValue = generatorStepValue(program, shape, finalVariant, completedValue);
+    }
+    let last = TextBuffer();
+    appendGeneratorStep(inout last, shape, finalVariant, completedValue);
+    const lastStep = last.finish();
+    appendGeneratorLastStep(inout output, program, step, completion, lastStep);
+    output.append(`}\nstatic void ${name}_destroy(void *context) {\n  ${name} *frame = (${name} *)context;\n  ${name}_cleanup(frame);\n  free(frame);\n}\n`);
     for (const parameter of source.parameters) {
       output.append("#undef _z_stage1_frame_binding_");
       appendCBindingName(inout output, parameter.name);
@@ -16709,6 +16782,19 @@ function appendGeneratorHelpers(
     appendFrameKeptMacros(inout output, kept, false);
     output.append("\n");
   }
+}
+
+// The last step takes over what the frame held for it.
+function appendGeneratorLastStep(
+  inout output: TextBuffer, in program: LoweredProgram, in step: String, in completion: LoweredType, in value: String
+): void {
+  if (!typeContainsObjectiveCStrongSlot(program, completion)) {
+    output.append(`  return ${value};\n`);
+    return;
+  }
+  output.append(`  Z_${step} _z_last = ${value};\n`);
+  appendFrameResultClear(inout output, program, completion);
+  output.append("  return _z_last;\n");
 }
 
 // A generator function builds its frame and returns the handle; the body
@@ -17386,14 +17472,7 @@ function appendYieldFrameHelpers(
       output.append("  }\n");
     }
     if (resultCxx) output.append("  frame->result.reset();\n");
-    // Result transfer and Z deinit do not destroy Clang's strong heap slots.
-    // Clear these even after take_result disarms the Z-owned cleanup guard.
-    if (frameResult.kind == LoweredTypeKind.foreignObjCType) output.append("  frame->result = nil;\n");
-    else if (typeContainsObjectiveCStrongSlot(program, frameResult)) {
-      output.append("  frame->result = (Z_");
-      output.append(frameResult.name);
-      output.append("){};\n");
-    }
+    appendFrameResultClear(inout output, program, frameResult);
     output.append("  free(frame);\n}\n");
     if (receiverTypeName.byteLength > 0) {
       output.append("#undef self\n#undef _z_stage1_frame_binding_this\n");
