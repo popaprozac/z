@@ -11605,6 +11605,10 @@ function appendStatementItself(
         none => throw "native C emission received an assignment without a value";
       }
       output.append(";\n");
+      for (const read of declaration.statements[index].storeEndsReads) {
+        appendIndent(inout output, depth);
+        output.append(`z_read_end(&${read});\n`);
+      }
       match (in declaration.statements[index].secondExpression) {
         some(value) => appendBorrowedTemporaryCleanups(
           inout output,
@@ -11613,10 +11617,6 @@ function appendStatementItself(
           depth
         );
         none => {}
-      }
-      for (const read of declaration.statements[index].storeEndsReads) {
-        appendIndent(inout output, depth);
-        output.append(`z_read_end(&${read});\n`);
       }
       // Resolve the owned destination only after the replacement succeeds.
       // Indexed and computed paths must not be replayed for cleanup/store.
@@ -16434,11 +16434,11 @@ function appendGeneratorYield(
   const variant = shape.completes ? "yielded" : "some";
   appendGeneratorStep(inout output, shape, variant, yieldedValue);
   output.append(";\n");
-  appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
   for (const read of declaration.statements[index].storeEndsReads) {
     appendIndent(inout output, depth);
     output.append(`z_read_end(&${read});\n`);
   }
+  appendBorrowedTemporaryCleanups(inout output, declaration, value, depth);
   appendIndent(inout output, depth);
   output.append(`frame->state = ${index + 1};\n`);
   appendIndent(inout output, depth);
