@@ -5656,7 +5656,7 @@ function appendCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
-  if (cleanup.ownsNothing) return;
+  if (cleanup.ownsNothing || cleanup.leavesScope) return;
   appendIndent(inout output, depth);
   // The object a failed constructor was building: nothing else holds it, and
   // it was never complete, so its storage goes without its `deinit`.
@@ -5726,7 +5726,7 @@ function appendAsyncFrameCleanup(
   in cleanup: LoweredCleanup,
   depth: usize
 ): void {
-  if (cleanup.endsRead || cleanup.resets || cleanup.ownsNothing) {
+  if (cleanup.endsRead || cleanup.resets || cleanup.ownsNothing || cleanup.leavesScope) {
     appendCleanup(inout output, cleanup, depth);
     return;
   }
@@ -5771,15 +5771,25 @@ function yieldFrameTaskSlotLocal(in declaration: LoweredFunction, in name: Strin
   return false;
 }
 
+// A statement that leaves several async scopes releases some of its cleanups
+// before the first of them exits, some between two exits, and the rest after
+// the last: `exits` says how many scopes have exited.
 function appendFrameScopeExitCleanups(
   inout output: TextBuffer,
   in declaration: LoweredFunction,
   in cleanups: Array<LoweredCleanup>,
+  exits: usize,
   depth: usize
 ): void {
+  let passed: usize = 0;
   let remaining = cleanups.length;
   while (remaining > 0) {
     remaining = remaining - 1;
+    if (cleanups[remaining].leavesScope) {
+      passed = passed + 1;
+      continue;
+    }
+    if (passed != exits) continue;
     // A frame's task local is its spawn's slot: the scope that joins the
     // child releases it, not the statement that leaves.
     if (yieldFrameTaskSlotLocal(declaration, cleanups[remaining].name)) continue;
@@ -11987,7 +11997,8 @@ function appendStatementItself(
       output.append("}\n");
     }
     if (declaration.asyncFrameBindings.length > 0) {
-      appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[index].cleanups, depth);
+      const left = yieldFrameLeftScopes(declaration, index);
+      appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[index].cleanups, left.length, depth);
     } else appendCleanups(inout output, declaration.statements[index].cleanups, depth);
     // In a dispatch handler, the loop's own break leaves it and its own
     // continue jumps to the next instruction's handler.
@@ -14859,13 +14870,13 @@ function appendYieldFrameScopeSelect(
     appendIndent(inout output, depth);
     output.append("frame->cancel_children = true;\n");
   }
+  appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, 0, depth);
   if (leftScopes.length > 0) {
     appendIndent(inout output, depth);
     output.append(`frame->scope_leave = ${index + 1};\n`);
     appendIndent(inout output, depth);
     output.append(`goto _z_scope_exit_${leftScopes[0]};\n_z_scope_left_${index}:;\n`);
   }
-  appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, depth);
   const target = try yieldFrameSelectScope(declaration, index);
   appendIndent(inout output, depth);
   output.append(`goto _z_scope_value_${target};\n`);
@@ -15577,7 +15588,7 @@ function appendYieldFrameTry(
       appendIndent(inout output, depth + 1);
       output.append(`${owner.liveFlag} = true;\n`);
     }
-    appendYieldFrameLexicalCleanups(inout output, declaration, statement.cleanups, depth + 1);
+    appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, 0, depth + 1);
     appendIndent(inout output, depth + 1);
     output.append(`frame->cancel_children = true;\n`);
     appendIndent(inout output, depth + 1);
@@ -15860,6 +15871,7 @@ function appendYieldFrameStatement(
   // A `try` leaves its scopes only when it fails (appendYieldFrameTry).
   if (leftScopes.length > 0 && !scopeSelect && statement.kind != LoweredStatementKind.tryStatement) {
     // The scopes join what they started, then send control back here.
+    appendFrameScopeExitCleanups(inout output, declaration, statement.cleanups, 0, depth);
     appendIndent(inout output, depth);
     output.append(`frame->scope_leave = ${index + 1};\n`);
     appendIndent(inout output, depth);
@@ -16107,6 +16119,7 @@ function appendYieldFrameStatement(
     // scope each leaves (or the statement count when this is the last).
     let leavers = Array<usize>();
     let leaverNext = Array<usize>();
+    let leaverExits = Array<usize>();
     if (asyncScope) {
       let leaver: usize = 0;
       while (leaver < declaration.statements.length) {
@@ -16115,6 +16128,7 @@ function appendYieldFrameStatement(
         while (position < left.length) {
           if (left[position] == index) {
             leavers.push(leaver);
+            leaverExits.push(position + 1);
             leaverNext.push(position + 1 < left.length ? left[position + 1] : declaration.statements.length);
           }
           position = position + 1;
@@ -16237,7 +16251,13 @@ function appendYieldFrameStatement(
     while (dispatched < leavers.length) {
       appendIndent(inout output, depth);
       if (leaverNext[dispatched] < declaration.statements.length) {
-        output.append(`if (frame->scope_leave == ${leavers[dispatched] + 1}) goto _z_scope_exit_${leaverNext[dispatched]};\n`);
+        output.append(`if (frame->scope_leave == ${leavers[dispatched] + 1}) {\n`);
+        appendFrameScopeExitCleanups(inout output, declaration, declaration.statements[leavers[dispatched]].cleanups,
+          leaverExits[dispatched], depth + 1);
+        appendIndent(inout output, depth + 1);
+        output.append(`goto _z_scope_exit_${leaverNext[dispatched]};\n`);
+        appendIndent(inout output, depth);
+        output.append("}\n");
       } else {
         output.append(`if (frame->scope_leave == ${leavers[dispatched] + 1}) { frame->scope_leave = 0; goto _z_scope_left_${leavers[dispatched]}; }\n`);
       }

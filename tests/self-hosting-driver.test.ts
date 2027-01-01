@@ -5058,6 +5058,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(waitingViews.status, 0, waitingViews.stderr);
   assert.equal(waitingViews.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-views.txt"), "utf8"));
+  // What a block inside a waiting block declares goes when that block ends, and
+  // before the blocks around it wait when a statement leaves several.
+  const waitingReleases = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-waiting-block-releases.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(waitingReleases.status, 0, waitingReleases.stderr);
+  assert.equal(waitingReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-waiting-block-releases.txt"), "utf8"));
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {

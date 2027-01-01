@@ -732,9 +732,9 @@ first, and then destroys the values in reverse declaration order. `return` and
 `throw` transfer their expression before final frame teardown, while
 `break`/`continue` crossing the scope perform the same join-before-cleanup
 unwind. Cancellation leaves any still-live value to the idempotent frame
-destructor. Cleanup-bearing locals nested in an ordinary `if`, loop body, or
-match arm without their own `async scope` remain diagnosed until those
-brace-local cleanup states and child-borrow boundaries land. Propagated failures
+destructor. In the native compiler an ordinary `if`, loop body, or match arm in
+a scope releases what it declared when it ends; a statement that leaves the
+scope from there releases it before the scope joins its children. Propagated failures
 now request structural cancellation of live siblings and descendants,
 redirecting their state machines through deterministic child and frame cleanup
 before failure completes. The

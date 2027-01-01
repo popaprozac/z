@@ -839,6 +839,9 @@ export struct LoweredCleanup {
   resets: boolean = false;
   // A list of plain values: there is nothing to release.
   ownsNothing: boolean = false;
+  // Releases nothing itself: here an `async scope` joins what it started and
+  // releases what its body bound.
+  leavesScope: boolean = false;
 }
 
 export struct LoweredLiveFlag {
@@ -6653,6 +6656,7 @@ function copyCleanup(in cleanup: LoweredCleanup): LoweredCleanup {
     endsRead: cleanup.endsRead,
     resets: cleanup.resets,
     ownsNothing: cleanup.ownsNothing,
+    leavesScope: cleanup.leavesScope,
   });
 }
 
@@ -7494,10 +7498,17 @@ function appendCleanupCopies(
 // What a body owns at one of its points, oldest first. A `break` or a
 // `continue` releases what the pass took since `passStart`; a `select`, what
 // its value construct took since `valueStart`; a `return`, everything.
+// A `select` that gives an `async scope` its value releases what that took
+// since `scopeStart`, and a failure what an attempted one took since
+// `attemptStart`.
 struct OwnerStack {
   cleanups: Array<LoweredCleanup>;
   passStart: usize = 0;
   valueStart: usize = 0;
+  scopeStart: usize = 0;
+  attemptStart: usize = 0;
+  // The sequence planned next is the body of an `async scope`.
+  scopeBody: boolean = false;
 }
 
 function appendStatementCleanupsSince(
@@ -8031,7 +8042,9 @@ function planCleanupStatement(
   // A value scope's `select` leaves the scope: it releases what the scope
   // declared so far, once the scope has joined its children.
   if (loweredStatementHasLabel(statements[loweredIndex], "scope-select")) {
-    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups, owners.passStart);
+    const failure = loweredStatementHasLabel(statements[loweredIndex], "scope-failure");
+    appendStatementCleanupsSince(inout statements, loweredIndex, owners.cleanups,
+      failure ? owners.attemptStart : owners.scopeStart);
     return;
   }
   // A `select` leaves its value construct: it releases what the construct
@@ -8110,20 +8123,19 @@ function planCleanupStatement(
     && statements[loweredIndex].children.length == 1
     && loweredStatementHasLabel(statements[statements[loweredIndex].children[0]], "value-scope")
   ) {
-    const scopeBody = statements[statements[loweredIndex].children[0]].children[0];
+    const scopeBlock = statements[loweredIndex].children[0];
     const scopeSource = valueScopeSourceStatements(arena, sourceIndex, statements[loweredIndex]);
-    let scopeLowered = Array<usize>();
-    for (const child of statements[scopeBody].children) {
-      scopeLowered.push(child);
-    }
     let entered = copy owners;
-    entered.passStart = entered.cleanups.length;
-    // The body never falls off its end (every path selects or returns), so
-    // the `select` that leaves carries the cleanups, not the block.
-    const unusedAtBlockEnd = try planCleanupSequence(
-      program, importedTypes, evidence, arena, ownerName, scopeSource, scopeLowered, entered,
-      expressions, moveIndex, inout statements, inout liveFlags
-    );
+    entered.scopeStart = entered.cleanups.length;
+    if (loweredStatementHasLabel(statements[scopeBlock], "attempt-scope")) entered.attemptStart = entered.cleanups.length;
+    try planScopeBody(program, importedTypes, evidence, arena, ownerName, scopeSource, scopeBlock, entered,
+      expressions, moveIndex, inout statements, inout liveFlags);
+    return;
+  }
+  if (arena.nodes[sourceIndex].kind == StatementKind.asyncScopeStatement) {
+    const scopeSource = copy arena.nodes[arena.nodes[sourceIndex].children[0]].children;
+    try planScopeBody(program, importedTypes, evidence, arena, ownerName, scopeSource, loweredIndex, owners,
+      expressions, moveIndex, inout statements, inout liveFlags);
     return;
   }
   if (
@@ -8303,6 +8315,33 @@ function planCleanupStatement(
   }
 }
 
+// The body of an `async scope` is a block of its own. What the body itself
+// binds goes when the scope exits, after the scope has joined what it started:
+// the frame does that. What blocks inside it bind goes before that.
+function planScopeBody(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in arena: StatementArena,
+  in ownerName: String,
+  in source: Array<usize>,
+  scopeBlock: usize,
+  in owners: OwnerStack,
+  in expressions: Array<LoweredExpression>,
+  in moveIndex: CleanupMoveIndex,
+  inout statements: Array<LoweredStatement>,
+  inout liveFlags: Array<LoweredLiveFlag>
+): void throws String {
+  const lowered = copy statements[statements[scopeBlock].children[0]].children;
+  let entered = copy owners;
+  entered.scopeBody = true;
+  const introduced = try planCleanupSequence(program, importedTypes, evidence, arena, ownerName, source, lowered,
+    entered, expressions, moveIndex, inout statements, inout liveFlags);
+  for (const cleanup of introduced) {
+    if (cleanup.endsRead) statements[scopeBlock].cleanups.push(copyCleanup(cleanup));
+  }
+}
+
 function planCleanupSequence(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -8318,6 +8357,7 @@ function planCleanupSequence(
   inout liveFlags: Array<LoweredLiveFlag>
 ): Array<LoweredCleanup> throws String {
   let current = copy owners;
+  current.scopeBody = false;
   let introduced = Array<LoweredCleanup>();
   let rootIndex: usize = 0;
   while (rootIndex < sourceRoots.length) {
@@ -8522,6 +8562,11 @@ function planCleanupSequence(
         loweredIndex
       );
     }
+    if (owners.scopeBody) {
+      current.cleanups.push(LoweredCleanup({
+        name: "", type: LoweredType({ kind: LoweredTypeKind.voidType, name: "" }), guard: "", leavesScope: true,
+      }));
+    }
     try planCleanupStatement(
       program,
       importedTypes,
@@ -8536,6 +8581,9 @@ function planCleanupSequence(
       inout statements,
       inout liveFlags
     );
+    if (owners.scopeBody) {
+      const exited = current.cleanups.pop();
+    }
     appendCleanupCopies(inout current.cleanups, bound);
     appendCleanupCopies(inout introduced, bound);
     rootIndex = rootIndex + 1;
