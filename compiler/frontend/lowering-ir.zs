@@ -153,7 +153,7 @@ import { requireNativeInstanceCopies, scopeWaitingBlocks, validateNativeLowerabi
 import { foldCompileTimeBranches } from "./comptime.zs";
 import { respellRepeatedLocals, withWrittenNames } from "./repeated-locals.zs";
 import { askInsideLoop } from "./waiting-blocks.zs";
-import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
+import { statementTreeSuspends, asyncClosureBodyRunsAsFrame, callWritesStruct, closureExpressionBody, blockPlacingWorkers, spawnedWorkerStatements, statementHoistedScopes, expressionHoistedScopes, closureOwnedStatements, isMainHopNode, isPlacedFieldRead, subtreeOf, mainAffineUsesGeneralFrame, workerClosureLifts, mainPlacementThreadNames, normalizeMainHops, normalizeMainPlacements, functionAwaitsStreamStep, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, isFrameDelay, isFrameSchedulerYield, expressionTreeIsSchedulerYieldAwait, isImportedStandardBinding } from "./async-yield-shape.zs";
 import {
   directoryName,
   normalizedModulePath,
@@ -17314,7 +17314,9 @@ function treeAwaitsChannel(
 
 // An async function whose awaited call or task is lent a counted reference read
 // from a field or element, or a place in the object read from one, runs in the
-// general frame, which keeps that object until the child is done.
+// general frame, which keeps that object until the child is done. So does one
+// that lends a struct written in the call, or an array as an `in` Slice: only
+// that frame has a place for them.
 function functionAwaitLendsObject(
   in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
   in declaration: FunctionDeclaration
@@ -17354,8 +17356,13 @@ function treeAwaitLendsObject(
   if (node.kind == ExpressionKind.awaitExpression && node.children.length == 1
     && tree.nodes[node.children[0]].kind == ExpressionKind.callExpression) {
     const call = view tree.nodes[node.children[0]];
+    const modes = resolvedCallParameterModes(program, evidence, tree, node.children[0]);
+    const types = resolvedCallParameterTypes(program, evidence, tree, node.children[0]);
     let argument: usize = 1;
     while (argument < call.children.length) {
+      if (modes.length >= argument && types.length >= argument && modes[argument - 1] == "in"
+        && (callWritesStruct(tree, call.children[argument]) || argumentLendsNewSlice(program, importedTypes, evidence,
+          tree, call.children[argument], types[argument - 1]))) return true;
       if (try argumentLendsObject(program, importedTypes, evidence, tree, call.children[argument])) return true;
       argument = argument + 1;
     }
@@ -17364,6 +17371,38 @@ function treeAwaitLendsObject(
     if (try treeAwaitLendsObject(program, importedTypes, evidence, tree, child)) return true;
   }
   return false;
+}
+
+// An array where the call takes an `in` Slice: the call is lent a Slice made
+// for it, not the array.
+function argumentLendsNewSlice(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, argument: usize, in parameterType: String
+): boolean {
+  const taken = resolvedLocalTypeAlias(program, parameterType);
+  if (!stringStartsWith(taken, "Slice<")) return false;
+  let lent = argument;
+  while (tree.nodes[lent].kind == ExpressionKind.argumentReferenceExpression && tree.nodes[lent].children.length == 1) {
+    lent = tree.nodes[lent].children[0];
+  }
+  const type = match (resolvedExpressionTypeName(evidence, tree, lent)) {
+    some(name) => name;
+    none => "";
+  };
+  const given = resolvedLocalTypeAlias(program, type);
+  return given.byteLength > 0 && !stringStartsWith(given, "Slice<");
+}
+
+// Whether an async closure is a lifted frame function: by its form
+// (asyncClosureBodyRunsAsFrame), or by what its one call is lent.
+function closureRunsAsFrame(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree, closure: usize
+): boolean throws String {
+  if (asyncClosureBodyRunsAsFrame(tree, closure)) return true;
+  const node = view tree.nodes[closure];
+  if (node.labels.length < 4 || node.labels[3] != "async" || node.labels[2] != "expression") return false;
+  return try treeAwaitLendsObject(program, importedTypes, evidence, tree, closureExpressionBody(tree, closure));
 }
 
 function typeIsPlainNumber(kind: LoweredTypeKind): boolean {
@@ -27014,7 +27053,7 @@ function lowerExpressionExpected(
         const bodyStart = output.length;
         let liftedAwait = false;
         let liftedBody: usize = 0;
-        if (asyncClosureBodyRunsAsFrame(tree, index)) {
+        if (try closureRunsAsFrame(program, importedTypes, evidence, tree, index)) {
           liftedBody = try lowerLiftedOperationAwait(program, importedTypes, tree, index, inout output);
           liftedAwait = true;
         }
@@ -30426,7 +30465,7 @@ function liftedClosureDeclaration(
     }
   }
   let body = extractStatementArena(arena, tree.nodes[closure].statements);
-  // An expression body runs as `{ return <body>; }` (asyncClosureBodyRunsAsFrame).
+  // An expression body runs as `{ return <body>; }` (closureRunsAsFrame).
   if (tree.nodes[closure].labels[2] == "expression") {
     let returned = copy tree;
     returned.root = closureExpressionBody(tree, closure);
@@ -30850,7 +30889,9 @@ function collectLiftedTreeClosures(
   while (closure < tree.nodes.length) {
     const node = view tree.nodes[closure];
     closure = closure + 1;
-    if (node.kind != ExpressionKind.closureExpression || !asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
+    if (node.kind != ExpressionKind.closureExpression) continue;
+    const framed = try closureRunsAsFrame(program, importedTypes, evidence, tree, closure - 1);
+    if (!framed) continue;
     const index = closure - 1;
     let once = false;
     for (const candidate of scheduled) { if (candidate == index) once = true; }

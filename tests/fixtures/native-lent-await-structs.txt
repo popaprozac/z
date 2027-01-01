@@ -1,0 +1,19 @@
+tail 9
+10: no note
+gone 10
+bound
+bound 10
+method 11
+1: shared 4
+main 14
+gone 20
+checked 20
+gone 40
+40 is over 30
+ends name 4, too long for a short text, name 4, too long for a short text
+end name 5, too long for a short text
+arrow 15
+worker 17
+gone 50
+stopped
+gone 1
