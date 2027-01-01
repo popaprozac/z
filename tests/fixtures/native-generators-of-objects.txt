@@ -1,0 +1,28 @@
+now 1
+now 2
+first 1
+counted 1
+complete 3
+growing 10
+growing 11
+later 4
+later 5
+only 4
+next 4
+complete 6
+entry 1: 8
+entry 2: 9
+card 2
+released card 2
+read 1
+released card 1
+card 2
+released card 2
+card 3
+released card 3
+released card 1
+ended with card 4
+released card 4
+read 3
+before the failure 7
+no more words

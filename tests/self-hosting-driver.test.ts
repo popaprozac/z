@@ -4872,6 +4872,22 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(declaredTypes.status, 0, declaredTypes.stderr);
   assert.equal(declaredTypes.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-yield-throw-types.txt"), "utf8"));
+  // A `for await` releases what it got, and what its body declared, as each
+  // pass ends: at its end, by `continue`, `break`, `return`, an error, or a
+  // cancellation.
+  const streamReleases = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-for-await-releases.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(streamReleases.status, 0, streamReleases.stderr);
+  assert.equal(streamReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-for-await-releases.txt"), "utf8"));
+  // A generator gives Objective-C objects as it gives any other value.
+  const objectGenerators = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generators-of-objects.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(objectGenerators.status, 0, objectGenerators.stderr);
+  assert.equal(objectGenerators.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-generators-of-objects.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,
@@ -4879,6 +4895,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(arrowTemporaries.status, 0, arrowTemporaries.stderr);
   assert.equal(arrowTemporaries.stdout.replace(/^(?:compiled|cache hit).*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.txt"), "utf8"));
+  // A class's `deinit` can use lists, maps and what it releases next.
+  const deinitUsesLists = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-deinit-uses-lists.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(deinitUsesLists.status, 0, deinitUsesLists.stderr);
+  assert.equal(deinitUsesLists.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-deinit-uses-lists.txt"), "utf8"));
   // Two names for one object: a change through one of them is fine once nothing
   // uses what the other is reading.
   const readAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-changes-while-reading.zs")], {
@@ -4899,7 +4922,7 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   // names both lines.
   const changeWhileReading = [
     'import console from "std/console";',
-    'import { delay } from "std/time"; import { Generator } from "std/iteration"; import { Map } from "std/collections";',
+    'import { delay } from "std/time"; import { Generator } from "std/iteration"; import { Map } from "std/collections"; import { thread } from "std/thread"; import { TaskScope } from "std/async";',
     "function text(n: i32): String { return `text ${n}, long enough to be on the heap`; }",
     "struct Row { cells: Array<String>;",
     "  function show(app: App): void {",
@@ -4922,6 +4945,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "class Table { rows: Map<String, Row>; function empty(inout this, yes: boolean): void { if (yes) { this.rows.clear(); } }",
     "  function put(inout this, cell: String): void { this.rows.clear(); console.log(cell); } }",
     'function filled(): Table { let rows = Map<String, Row>(); rows.set("a", Row({ cells: Array<String>(text(1)) })); return new Table({ rows }); }',
+  ].join("\n");
+  const board = [
+    "@thread(main) class Board { lines: Array<String>; function clear(inout this): void { this.lines.clear(); } }",
+    "@thread(main) async function clearBoard(board: Board): void { await delay(1); let changed = board; changed.clear(); }",
+    "@thread(main) function ping(): void {}",
+    "@thread(main) function run(): void { const board = new Board({ lines: Array<String>(text(1), text(2)) }); const tasks = new TaskScope(); tasks.schedule(thread.main, async move (): void => { await clearBoard(board); }); show(board); }",
+    "function main(): i32 { run(); return 0; }",
   ].join("\n");
   const stopped: [string, string, RegExp][] = [
     ["found-value", `${table}\n`
@@ -4962,6 +4992,27 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       /main\.zs:9: this changes "lines", which the call at main\.zs:21 is still reading/],
     ["awaited", "async function main(): i32 { const app = made(); const soon = task clearSoon(app); const n = await size(app.lines[1]); await soon; console.log(`${n}`); return 0; }",
       /main\.zs:10: this changes "lines", which the call at main\.zs:20 is still reading/],
+    // Main runs what is queued for it while a block's end waits for a worker.
+    ["worker-in-a-block", `${board}\n`
+      + "@thread(main) function show(board: Board): void { for (const line of board.lines) { if (line.byteLength > 0) { const worker = thread.spawn(async move (): i32 => { await delay(40); await ping(); return 1; }); } console.log(line); } }",
+      /main\.zs:20: this changes "lines", which the loop at main\.zs:25 is still reading/],
+    ["worker-in-a-called-function", `${board}\n`
+      + "@thread(main) function wait(): void { const worker = thread.spawn(async move (): i32 => { await delay(40); await ping(); return 1; }); }\n"
+      + "@thread(main) function show(board: Board): void { for (const line of board.lines) { wait(); console.log(line); } }",
+      /main\.zs:20: this changes "lines", which the loop at main\.zs:26 is still reading/],
+    // Releasing an object runs its `deinit`, and making one its constructor.
+    ["deinit", "class Cleaner { app: App; deinit { clear(this.app); } }\n"
+      + "function show(app: App): void { for (const line of app.lines) { if (line.byteLength > 0) { const cleaner = new Cleaner({ app }); } console.log(line); } }\n"
+      + "function main(): i32 { show(made()); return 0; }",
+      /main\.zs:10: this changes "lines", which the loop at main\.zs:21 is still reading/],
+    ["deinit-of-what-is-replaced", "class Cleaner { app: App; deinit { clear(this.app); } }\n"
+      + "function show(app: App): void { let held = Option.some(new Cleaner({ app })); for (const line of app.lines) { held = Option.none; console.log(line); } }\n"
+      + "function main(): i32 { show(made()); return 0; }",
+      /main\.zs:10: this changes "lines", which the loop at main\.zs:21 is still reading/],
+    ["constructor", "class Cleaner { n: i32; constructor(app: App) { clear(app); this.n = 1; } }\n"
+      + "function show(app: App): void { for (const line of app.lines) { const cleaner = new Cleaner(app); console.log(line); } }\n"
+      + "function main(): i32 { show(made()); return 0; }",
+      /main\.zs:10: this changes "lines", which the loop at main\.zs:21 is still reading/],
     ["later-argument", "function shrink(app: App): i32 { clear(app); return 1; }\n"
       + "function show(in line: String, n: i32): void { console.log(line); }\n"
       + "function both(left: App, right: App): void { show(left.lines[0], shrink(right)); }\n"
