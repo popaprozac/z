@@ -1,0 +1,18 @@
+shown 10
+shown 20
+shown 21
+shown 30
+shown 31
+shown 40
+shown 41
+job made
+shown 50
+job gone
+started
+shown 60
+shown 60
+shown 60
+shown 70
+first 9
+cleared
+left 0

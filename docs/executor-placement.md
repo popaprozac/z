@@ -703,6 +703,17 @@ either function gives the program a main executor. A library gets one when its
 host initializes it on the main thread
 ([C exports](c-exports.md#work-on-the-main-thread)).
 
+A function on main that isn't async waits for the workers it started before it
+returns, and those may be waiting for main. When no Z task is running on main,
+such a wait runs main's work as usual. Inside a task, native `z` runs only what
+that worker asked main for, directly or through workers it started and the calls
+they made. Main's other work stays queued until the task itself waits or ends,
+since it could change what the waiting code is using. The wait still holds up
+main, and a program's window with it, for as long as the worker takes: an async
+function that awaits its workers doesn't. It never ends when the worker needs
+something only that other work provides, such as a value it would send to a
+channel.
+
 When no host loop owns the main thread, Z waits for its own work there. On
 macOS, in a program that imports foreign code (C, Objective-C, or Swift),
 native `z` waits in the main run loop (`CFRunLoopRunInMode` in the default
