@@ -515,15 +515,11 @@ function expressionHoldsYield(
   return false;
 }
 
-// A generator's frame stores one binding per name, and a `yield` resumes at
-// a statement, not inside a value. Stage 0 has both rules, in these words.
+// A `yield` resumes at a statement, not inside a value. Stage 0 has the rule
+// in these words.
 function validateGeneratorFrameShape(
   in path: String, in declaration: FunctionDeclaration
 ): void throws ModuleResolveError {
-  let names = Array<String>();
-  for (const parameter of declaration.parameters) {
-    names.push(copy parameter.name);
-  }
   const closureOwned = closureOwnedStatements(declaration.body);
   let index: usize = 0;
   while (index < declaration.body.nodes.length) {
@@ -535,16 +531,6 @@ function validateGeneratorFrameShape(
         throw loweringBoundary(path, "Z1000",
           "yield inside a value-producing match expression is deferred beyond the persistent match-statement tier",
           statement.line, statement.column, 5);
-      }
-      if (statement.kind == StatementKind.variableStatement) {
-        for (const name of names) {
-          if (name == statement.name) {
-            throw loweringBoundary(path, "Z1000",
-              `generator frame binding "${name}" shadows another stored binding`,
-              statement.nameLine, statement.nameColumn, name.byteLength);
-          }
-        }
-        names.push(copy statement.name);
       }
     }
     index = index + 1;
@@ -2806,28 +2792,6 @@ function rejectValueScopePosition(
   }
 }
 
-// The first local or parameter name a function declares twice, or "". Frame
-// storage is named by binding, so a repeat keeps a function out of the
-// general frame (frameLocalNamesAreUnique).
-function repeatedFrameLocalName(in body: StatementArena, in parameters: Array<Parameter>): String {
-  let names = Array<String>();
-  for (const parameter of parameters) {
-    names.push(copy parameter.name);
-  }
-  const closureOwned = closureOwnedStatements(body);
-  let index: usize = 0;
-  while (index < body.nodes.length) {
-    if (!closureOwned[index] && body.nodes[index].kind == StatementKind.variableStatement) {
-      for (const name of names) {
-        if (name == body.nodes[index].name) return copy name;
-      }
-      names.push(copy body.nodes[index].name);
-    }
-    index = index + 1;
-  }
-  return "";
-}
-
 // A `for` loop over a type that implements `Iterator<T>`, or a type parameter
 // it bounds, steps the iterator with `next` until `none`. Returns whether the
 // statement is such a loop: the checker left the type `next` gives, `Option<T>`,
@@ -3009,14 +2973,10 @@ function validateNativeBody(
     // A value-producing scope leaves its value in the general frame; a
     // function that cannot run as one has nowhere to put it.
     if (!frameScopes && statementRunsValueScope(body, statementIndex)) {
-      const repeated = repeatedFrameLocalName(body, parameters);
-      const reason = repeated.byteLength > 0
-        ? `; a frame stores one binding per name, and "${repeated}" is declared twice`
-        : "";
       throw loweringBoundary(
         path,
         "Z0700",
-        `a value-producing async scope is not executable in this function in the native compiler yet${reason}`,
+        "a value-producing async scope is not executable in this function in the native compiler yet",
         statement.line,
         statement.column,
         5
@@ -3891,21 +3851,18 @@ function validateGeneralFrameStorage(
   }
 }
 
-// An async block closure runs as a frame of its own, and a frame stores one
-// binding per name (lowering lifts only a block that fits). A worker block
-// keeps its own tier. Lowering lifts no block written in generic code yet.
-function refuseRepeatedAsyncBlockNames(in path: String, in body: StatementArena, generic: boolean): void throws ModuleResolveError {
+// An async block closure runs as a frame of its own, and lowering lifts none
+// that is written in generic code yet. A worker block keeps its own tier.
+function refuseGenericAsyncBlocks(in path: String, in body: StatementArena): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.expression, generic);
-    try refuseRepeatedAsyncBlockNamesIn(path, body, statement.secondExpression, generic);
+    try refuseGenericAsyncBlocksIn(path, statement.expression);
+    try refuseGenericAsyncBlocksIn(path, statement.secondExpression);
   }
 }
 
-function refuseRepeatedAsyncBlockNamesIn(
+function refuseGenericAsyncBlocksIn(
   in path: String,
-  in body: StatementArena,
-  in syntax: Option<ExpressionSyntax>,
-  generic: boolean
+  in syntax: Option<ExpressionSyntax>
 ): void throws ModuleResolveError {
   match (in syntax) {
     some(expression) => match (in expression.tree) {
@@ -3926,16 +3883,8 @@ function refuseRepeatedAsyncBlockNamesIn(
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
           if (worker) continue;
-          if (generic) throw loweringBoundary(path, "Z0700",
+          throw loweringBoundary(path, "Z0700",
             "an async block closure in generic code is not executable in the native compiler yet",
-            node.line, node.column, 5);
-          let names = Array<String>();
-          for (const child of node.children) {
-            if (tree.nodes[child].kind == ExpressionKind.closureParameterExpression) names.push(copy tree.nodes[child].value);
-          }
-          const repeated = repeatedBlockLocalName(body, node.statements, inout names);
-          if (repeated.byteLength > 0) throw loweringBoundary(path, "Z0700",
-            `an async block closure is not executable in the native compiler yet; a frame stores one binding per name, and "${repeated}" is declared twice`,
             node.line, node.column, 5);
         }
       }
@@ -4006,62 +3955,6 @@ function refuseUnframedAsyncClosuresIn(
     }
     none => {}
   }
-}
-
-// The first local the statements declare twice; a nested closure's
-// statements are its own.
-function repeatedBlockLocalName(
-  in body: StatementArena,
-  in statements: Array<usize>,
-  inout names: Array<String>
-): String {
-  for (const index of statements) {
-    const statement = view body.nodes[index];
-    if (statement.kind == StatementKind.variableStatement) {
-      for (const name of names) {
-        if (name == statement.name) return copy name;
-      }
-      names.push(copy statement.name);
-    }
-    const inExpression = repeatedSyntaxLocalName(body, statement.expression, inout names);
-    if (inExpression.byteLength > 0) return inExpression;
-    const inSecond = repeatedSyntaxLocalName(body, statement.secondExpression, inout names);
-    if (inSecond.byteLength > 0) return inSecond;
-    const inChildren = repeatedBlockLocalName(body, statement.children, inout names);
-    if (inChildren.byteLength > 0) return inChildren;
-  }
-  return "";
-}
-
-function repeatedSyntaxLocalName(
-  in body: StatementArena,
-  in syntax: Option<ExpressionSyntax>,
-  inout names: Array<String>
-): String {
-  return match (in syntax) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => repeatedTreeLocalName(body, tree, tree.root, inout names);
-      none => "";
-    }
-    none => "";
-  };
-}
-
-function repeatedTreeLocalName(
-  in body: StatementArena,
-  in tree: ExpressionTree,
-  index: usize,
-  inout names: Array<String>
-): String {
-  const node = view tree.nodes[index];
-  if (node.kind == ExpressionKind.closureExpression) return "";
-  const owned = repeatedBlockLocalName(body, node.statements, inout names);
-  if (owned.byteLength > 0) return owned;
-  for (const child of node.children) {
-    const nested = repeatedTreeLocalName(body, tree, child, inout names);
-    if (nested.byteLength > 0) return nested;
-  }
-  return "";
 }
 
 // Whether a main-affine function may take a first shape tier: lowering's
@@ -4181,9 +4074,6 @@ function validateNativeFunction(
       rejection = "it runs on a bound executor";
     } else rejection = generalFrameRejection(modules[parsedModule].program, declaration);
     if (rejection.byteLength > 0) {
-      // The commonest avoidable cause gets named: two bindings with one name.
-      const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
-      if (repeated.byteLength > 0) rejection = `it stores one binding per name, and "${repeated}" is declared twice`;
       throw loweringBoundary(path, "Z1000",
         `async method ${owner}.${declaration.name} is awaited through a trait value, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
         declaration.line, declaration.column, 1);
@@ -4201,8 +4091,6 @@ function validateNativeFunction(
     if (declaration.executorAffinity.byteLength > 0 && declaration.executorAffinity != "thread.main") {
       rejection = "it runs on a bound executor other than thread.main";
     }
-    const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
-    if (repeated.byteLength > 0) rejection = `it stores one binding per name, and "${repeated}" is declared twice`;
     if (rejection.byteLength == 0) rejection = "its shape is not one the general frame takes yet";
     throw loweringBoundary(path, "Z0700",
       `${declaration.name} awaits a channel operation, so it must run in the native general async frame, which cannot take it yet: ${rejection}`,
@@ -4351,15 +4239,10 @@ function validateNativeFunction(
     && !yieldFrame
     && !generalFrame
   ) {
-    // The commonest avoidable cause gets named: two bindings with one name.
-    const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
-    const reason = repeated.byteLength > 0
-      ? `; a frame stores one binding per name, and "${repeated}" is declared twice`
-      : "";
     throw loweringBoundary(
       path,
       "Z0700",
-      `suspending async function "${declaration.name}" is not executable in the native compiler yet${reason}`,
+      `suspending async function "${declaration.name}" is not executable in the native compiler yet`,
       declaration.line,
       declaration.column,
       5
@@ -4380,14 +4263,10 @@ function validateNativeFunction(
     && !mainAffineFirstTierShape(moduleIndex, modules, graph, declaration, owner)
     && !waitsInStraightLine(modules[parsedModule].program, declaration)
   ) {
-    const repeated = repeatedFrameLocalName(declaration.body, declaration.parameters);
-    const reason = repeated.byteLength > 0
-      ? `; a frame stores one binding per name, and "${repeated}" is declared twice`
-      : "";
     throw loweringBoundary(
       path,
       "Z0700",
-      `suspending async function "${declaration.name}" is not executable in the native compiler yet${reason}`,
+      `suspending async function "${declaration.name}" is not executable in the native compiler yet`,
       declaration.line,
       declaration.column,
       5
@@ -4410,8 +4289,7 @@ function validateNativeFunction(
       declaration
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
-  // Generic code lowers only when used, so these refuse in plain code only.
-  try refuseRepeatedAsyncBlockNames(path, declaration.body, typeParameters.length > 0);
+  if (typeParameters.length > 0) try refuseGenericAsyncBlocks(path, declaration.body);
   if (parsedModule < modules.length) {
     try refuseUnframedAsyncClosures(path, moduleIndex, graph, modules[parsedModule].program, declaration.body, typeParameters.length > 0);
   }

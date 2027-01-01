@@ -22721,7 +22721,7 @@ function statementUsesBinding(
 }
 
 // A position the parser kept in a node label.
-function decimalLabel(in text: String): usize {
+export function decimalLabel(in text: String): usize {
   let value: usize = 0;
   let index: usize = 0;
   while (index < text.byteLength) {

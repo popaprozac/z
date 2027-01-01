@@ -4105,10 +4105,7 @@ borrowed element projection are stored in the generator frame. Statement
 their normal exact-once cleanup semantics. A value that `get` found stays
 readable across the wait, and the collection stays borrowed for the arm. An arm
 that waits cannot yet bind a part of a C union, a C++ value, or a struct or enum
-with an Objective-C object in it (`Z1000`). A generator body declares each
-local name once: its frame stores one binding per name, so a second `const` or
-`let` with a name already used in the body is rejected even in a separate
-block. Suspending custom-iterator loops,
+with an Objective-C object in it (`Z1000`). Suspending custom-iterator loops,
 value-producing match expressions, generator methods and closures (`Z0700`),
 borrowed parameters or yielded views, and bidirectional sent values are deferred.
 
@@ -4762,8 +4759,7 @@ async function show(in loader: Loader): String {
   trait value's vtable entry starts. A struct implementor's async method takes
   `move this`, so its requirement does too: the call consumes the trait value.
 - A method whose body that frame cannot hold yet is a located `Z1000` on the
-  method, with the reason. The commonest is a local name declared twice; rename
-  one. A method of a `@thread(main)` type is a `Z1000` too.
+  method, with the reason. A method of a `@thread(main)` type is a `Z1000` too.
 - A program that never awaits the requirement through a trait value leaves
   its implementors' methods as they are.
 
