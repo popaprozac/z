@@ -4874,6 +4874,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(streamReleases.status, 0, streamReleases.stderr);
   assert.equal(streamReleases.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-for-await-releases.txt"), "utf8"));
+  // A generator gives Objective-C objects as it gives any other value.
+  const objectGenerators = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generators-of-objects.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(objectGenerators.status, 0, objectGenerators.stderr);
+  assert.equal(objectGenerators.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-generators-of-objects.txt"), "utf8"));
   // A worker's arrow body and a `withLock` one make and release what they lend.
   const arrowTemporaries = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.zs")], {
     encoding: "utf8", timeout: 60_000,
