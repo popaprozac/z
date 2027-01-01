@@ -744,48 +744,9 @@ export function savedNodeType(in evidence: ModuleSemanticEvidence, in node: Expr
   return copy evidence.nodeTypeNames[known];
 }
 
-// Where a value-producing `async scope` records its type: one byte into its
-// `async` keyword. Evidence is keyed by offset, and an expression that begins
-// with the scope (`async scope { ... } > 3`) starts at the scope's own
-// offset; no expression starts inside a keyword, so each keeps its record.
-// The key an operand's checked type is recorded under when its expression
-// holds a match value or a nested `try`: lowering may run the operand ahead
-// of it, into a temporary of this type. Expression nodes that start at the
-// same source offset share an offset key, so this one is made of the
-// expression's start and the node's index, above any source offset and the
-// narrowed-read keys. It stays an exact integer for the Stage 0 bridge.
-export function operandTypeKey(expressionOffset: usize, node: usize): usize {
-  return 6755399441055744 + expressionOffset * 65536 + node;
-}
-
-// Where a vector's type is recorded for the operator or call that works on it.
-// Lowering may copy a part of an expression out, the condition of an `if`
-// value say, which numbers its nodes again, so this key is made of what the
-// copy keeps: where the operand starts, and how many operands inside it start
-// there too.
-export function vectorOperandKey(in tree: ExpressionTree, operand: usize): usize {
-  const offset = tree.nodes[operand].offset;
-  let inside: usize = 0;
-  let current = operand;
-  let searching = true;
-  while (searching) {
-    searching = false;
-    for (const child of tree.nodes[current].children) {
-      if (tree.nodes[child].offset == offset) {
-        inside = inside + 1;
-        current = child;
-        searching = true;
-        break;
-      }
-    }
-  }
-  return 4611686018427387904 + offset * 65536 + inside;
-}
-
 // Where a `for` loop over an `Iterator<T>` records the type its `next`
 // gives, `Option<T>`: the statement's offset, lifted above any source offset
-// and below the operand keys. Lowering takes its presence to mean the loop
-// steps an iterator.
+// Lowering takes its presence to mean the loop steps an iterator.
 export function iteratorStepKey(offset: usize): usize {
   return 2305843009213693952 + offset;
 }
@@ -807,8 +768,8 @@ export function narrowedReadKey(offset: usize): usize {
 }
 
 // Where such a read records the trait whose value the local holds, if it does:
-// the proved class is then read out of the trait value, not cast to. Between
-// the narrowed-read and the operand keys, and exact as they are.
+// the proved class is then read out of the trait value, not cast to. Above the
+// narrowed-read keys, and exact as they are.
 export function narrowedTraitKey(offset: usize): usize {
   return 5629499534213120 + offset;
 }
@@ -823,19 +784,15 @@ export function constructedTypeKey(offset: usize): usize {
   return 2251799813685248 + offset;
 }
 
-// Where an operand that awaits and may not run, a branch of `? :` or the right
-// side of `&&` or `||`, records its type, which its own first operand may not
-// have: the operand's offset, lifted above any source offset
-// and below the constructed-type keys, and exact as they are.
-export function awaitedBranchKey(offset: usize): usize {
-  return 1125899906842624 + offset;
-}
-
 // Where `attempt async scope` records the error type the scope fails with.
 export function asyncScopeErrorOffset(offset: usize): usize {
   return offset + 2;
 }
 
+// Where a value-producing `async scope` records its type: one byte into its
+// `async` keyword. Evidence is keyed by offset, and an expression that begins
+// with the scope (`async scope { ... } > 3`) starts at the scope's own
+// offset; no expression starts inside a keyword, so each keeps its record.
 export function asyncScopeValueOffset(offset: usize): usize {
   return offset + 1;
 }

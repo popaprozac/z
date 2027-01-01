@@ -251,7 +251,8 @@ function scopedOperands(
       tree: Option.some(subtreeOf(tree, operand)), offset, line, column }));
     added.push(chosen);
     tree.nodes[site.parent].children[site.position] = tree.nodes.length;
-    tree.nodes.push(scopeOf(firstStatement + added.length - 1, site.key, offset, line, column));
+    tree.nodes.push(scopeOf(firstStatement + added.length - 1, site.key, offset, line, column,
+      tree.nodes[operand].number));
     changed = true;
   }
   if (!changed) return Option<ExpressionSyntax>.none;
@@ -260,8 +261,10 @@ function scopedOperands(
 }
 
 // A node whose value is a scope that `statement` leaves with its `select`.
-// `key` tells lowering where the checker recorded the value's type.
-function scopeOf(statement: usize, in key: String, offset: usize, line: usize, column: usize): ExpressionNode {
+// It has the `number` of the expression it stands for, whose type it has.
+function scopeOf(
+  statement: usize, in key: String, offset: usize, line: usize, column: usize, number: usize
+): ExpressionNode {
   return ExpressionNode({
     kind: ExpressionKind.asyncScopeExpression,
     value: "",
@@ -273,6 +276,7 @@ function scopeOf(statement: usize, in key: String, offset: usize, line: usize, c
     offset,
     line,
     column,
+    number,
   });
 }
 
@@ -372,10 +376,21 @@ function givesFromWork(in arena: StatementArena, in statements: Array<usize>, in
     && startsWork(arena, statements, threadNames);
 }
 
+function valueNumber(in value: Option<ExpressionSyntax>): usize {
+  return match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => tree.nodes[tree.root].number;
+      none => 0;
+    }
+    none => 0;
+  };
+}
+
 // `select async scope { statements };`, where the last of the statements is.
 function selectFromScope(inout arena: StatementArena, in statements: Array<usize>): usize {
   let chosen = statementAt(StatementKind.selectStatement, arena.nodes[statements[statements.length - 1]]);
-  let given = scopeOf(statements[0], "select", chosen.offset, chosen.line, chosen.column);
+  let given = scopeOf(statements[0], "select", chosen.offset, chosen.line, chosen.column,
+    valueNumber(arena.nodes[statements[statements.length - 1]].expression));
   given.statements = copy statements;
   let nodes = Array<ExpressionNode>();
   nodes.push(given);

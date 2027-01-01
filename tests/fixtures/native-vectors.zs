@@ -126,6 +126,9 @@ function main(): i32 {
   for (const item of list) { sum = sum + item; }
   const seen = view list[1];
   console.log(`list ${list.length} ${sum.sum()} ${seen.sum()} ${(seen - v).sum()}`);
+  let stored = Array<i32>(0, 0, 0, 0);
+  seen.store(inout stored, 0);
+  console.log(`view ${stored[0]} ${stored[3]} ${(seen + seen).sum()} ${(seen == seen).all()}`);
   let named = Map<String, Lanes>();
   named.set("v", v);
   named.set("w", w);

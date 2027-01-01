@@ -133,7 +133,7 @@ import {
 } from "./semantic-type-identities.zs";
 import { typeExpressionName } from "./semantic-member-lookups.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
-import { asyncScopeErrorOffset, asyncScopeValueOffset, awaitedBranchKey, callableNameLocation, constructedTypeKey, emptySemanticEvidence, expressionResolutionIndex, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, operandTypeKey, recordNodeType, savedNodeType, staticMethodValueAt, vectorOperandKey } from "./semantic-evidence.zs";
+import { asyncScopeErrorOffset, callableNameLocation, constructedTypeKey, emptySemanticEvidence, expressionResolutionIndex, iteratorStepKey, loopCollectionKey, narrowedReadKey, narrowedTraitKey, recordNodeType, savedNodeType, staticMethodValueAt } from "./semantic-evidence.zs";
 import {
   numericBitsType,
   sourceCollectionTypeName,
@@ -16344,27 +16344,6 @@ function enclosingClosureParameterCapture(
   return found;
 }
 
-function resolvedExpressionResolutionIndex(
-  in evidence: ModuleSemanticEvidence,
-  in tree: ExpressionTree,
-  index: usize
-): usize {
-  // A conditional starts where its condition does, so the record at that
-  // offset is the condition's: its type, or the module constant or foreign
-  // value it names. resolvedExpressionTypeName reads a conditional's arms.
-  if (tree.nodes[index].kind == ExpressionKind.conditionalExpression) return evidence.expressionResolutions.length;
-  // A value-producing scope keeps its type under its own key, apart from
-  // any expression that begins with it. One that waiting-blocks.zs made has
-  // the type of the branch, await or `select` it stands for.
-  const offset = tree.nodes[index].offset;
-  if (tree.nodes[index].kind == ExpressionKind.asyncScopeExpression) {
-    const made = madeScopeKey(tree, index);
-    if (made == "") return evidenceResolutionAt(evidence, asyncScopeValueOffset(offset));
-    if (made == "branch") return evidenceResolutionAt(evidence, awaitedBranchKey(offset));
-  }
-  return evidenceResolutionAt(evidence, offset);
-}
-
 // The checked type recorded at a source offset, or the resolution count.
 function evidenceResolutionAt(in evidence: ModuleSemanticEvidence, offset: usize): usize {
   const found = evidence.expressionResolutionIndices.get(offset);
@@ -16374,6 +16353,8 @@ function evidenceResolutionAt(in evidence: ModuleSemanticEvidence, offset: usize
   }
 }
 
+// The type of an expression: what lowering gave a node it made, or what the
+// checker saved.
 function resolvedExpressionTypeName(
   in evidence: ModuleSemanticEvidence,
   in tree: ExpressionTree,
@@ -16384,33 +16365,7 @@ function resolvedExpressionTypeName(
   }
   const saved = savedNodeType(evidence, tree.nodes[index]);
   if (saved.byteLength > 0) return Option.some(move saved);
-  // A conditional and its condition share a starting source position. The
-  // offset-keyed evidence belongs to the condition, not the selected value.
-  // Sema proves the arms equivalent and records their contextual result types.
-  if (
-    tree.nodes[index].kind == ExpressionKind.conditionalExpression
-    && tree.nodes[index].children.length == 3
-  ) {
-    const branch = tree.nodes[index].children[1];
-    return resolvedExpressionTypeName(evidence, tree, branch);
-  }
-  const resolutionIndex = resolvedExpressionResolutionIndex(
-    evidence,
-    tree,
-    index
-  );
-  if (resolutionIndex >= evidence.expressionResolutions.length) {
-    return Option<String>.none;
-  }
-  const resolution = view evidence.expressionResolutions[resolutionIndex];
-  if (
-    resolution.line != tree.nodes[index].line
-    || resolution.column != tree.nodes[index].column
-  ) return Option<String>.none;
-  return Option.some(resolution.typeName.copyBytes(
-    0,
-    resolution.typeName.byteLength
-  ));
+  return Option<String>.none;
 }
 
 function resolvedMemberReceiverTypeIs(
@@ -16432,11 +16387,11 @@ function resolvedExpressionTargetName(
   in tree: ExpressionTree,
   index: usize
 ): Option<String> {
-  const resolutionIndex = resolvedExpressionResolutionIndex(
-    evidence,
-    tree,
-    index
-  );
+  // A conditional or a scope starts where an expression inside it does, and
+  // what that one names is not what the whole names.
+  if (tree.nodes[index].kind == ExpressionKind.conditionalExpression
+    || tree.nodes[index].kind == ExpressionKind.asyncScopeExpression) return Option<String>.none;
+  const resolutionIndex = evidenceResolutionAt(evidence, tree.nodes[index].offset);
   if (resolutionIndex >= evidence.expressionResolutions.length) {
     return Option<String>.none;
   }
@@ -18119,13 +18074,11 @@ function resolvedLocalTypeAlias(in program: Program, in typeName: String): Strin
 // embedded bytes of the same element type is borrowed as a Slice for the
 // call. Any other value is returned unchanged.
 // The vector type of an operand, or of the type a static member is read from,
-// or "" for anything else. The checker records it under the operand's own key.
+// or "" for anything else.
 function operandVectorType(in evidence: ModuleSemanticEvidence, in tree: ExpressionTree, operand: usize): String {
-  const checked = evidenceResolutionAt(evidence, vectorOperandKey(tree, operand));
-  if (checked >= evidence.expressionResolutions.length) return "";
-  const recorded = view evidence.expressionResolutions[checked].typeName;
-  if (isVectorTypeName(recorded)) return copy recorded;
-  return "";
+  const saved = savedNodeType(evidence, tree.nodes[operand]);
+  const vector = viewedTypeName(saved);
+  return isVectorTypeName(vector) ? vector : "";
 }
 
 function lowerVectorOperator(
@@ -22027,14 +21980,10 @@ function lowerExpressionNode(
               argumentInput,
               inout output
             );
-            const checked = evidenceResolutionAt(
-              evidence, operandTypeKey(tree.nodes[tree.root].offset, argumentInput)
-            );
-            if (checked >= evidence.expressionResolutions.length) {
-              throw "native Hasher.add lowering could not resolve its argument type";
-            }
-            let argumentTypeName = copy evidence.expressionResolutions[checked].typeName;
-            argumentTypeName = viewedTypeName(argumentTypeName);
+            const argumentTypeName = match (resolvedExpressionTypeName(evidence, tree, argumentInput)) {
+              some(name) => viewedTypeName(name);
+              none => throw "native Hasher.add lowering could not resolve its argument type";
+            };
             const argumentType = try lowerModuleTypeName(
               program,
               importedTypes,
@@ -31284,14 +31233,16 @@ function liftedMainHopCallDeclaration(
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.awaitExpression, value: "", optionalAccess: false,
       children: Array<usize>(operand), statements: Array<usize>(), labels: Array<String>(),
-      typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column }));
+      typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column,
+      syntheticType: copy returnType }));
   }
   if (errorName.byteLength > 0) {
     const operand = root;
     root = body.nodes.length;
     body.nodes.push(ExpressionNode({ kind: ExpressionKind.tryExpression, value: "", optionalAccess: false,
       children: Array<usize>(operand), statements: Array<usize>(), labels: Array<String>(),
-      typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column }));
+      typeReferences: Array<TypeReference>(), offset, line: node.line, column: node.column,
+      syntheticType: copy returnType }));
   }
   body.root = root;
   let statement = copy owner.body.nodes[statementIndex];
@@ -34318,18 +34269,10 @@ function appendSpilledOperand(
   for (const existing of roots) {
     if (statements[existing].name == bindingName) return;
   }
-  // The checker records an operand's type under its own key when the
-  // expression holds a match value or a nested `try` (operandTypeKey).
-  const checked = evidenceResolutionAt(evidence, operandTypeKey(tree.nodes[tree.root].offset, operand));
-  let typeName = "";
-  if (checked < evidence.expressionResolutions.length) {
-    typeName = copy evidence.expressionResolutions[checked].typeName;
-  } else {
-    match (resolvedExpressionTypeName(evidence, tree, operand)) {
-      some(name) => typeName = move name;
-      none => {}
-    }
-  }
+  const typeName = match (resolvedExpressionTypeName(evidence, tree, operand)) {
+    some(name) => name;
+    none => "";
+  };
   const namesStorage = expressionNamesStorage(tree, operand);
   // A type or function name, or a value with no settled type, is not a value
   // to hold; a view is tied to the storage it reads.
