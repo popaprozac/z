@@ -4881,6 +4881,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(arrowTemporaries.status, 0, arrowTemporaries.stderr);
   assert.equal(arrowTemporaries.stdout.replace(/^(?:compiled|cache hit).*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-arrow-temporaries.txt"), "utf8"));
+  // A class's `deinit` can use lists, maps and what it releases next.
+  const deinitUsesLists = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-deinit-uses-lists.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(deinitUsesLists.status, 0, deinitUsesLists.stderr);
+  assert.equal(deinitUsesLists.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-deinit-uses-lists.txt"), "utf8"));
   // Two names for one object: a change through one of them is fine once nothing
   // uses what the other is reading.
   const readAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-changes-while-reading.zs")], {
