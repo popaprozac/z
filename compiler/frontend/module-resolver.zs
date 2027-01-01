@@ -105,9 +105,6 @@ import {
   recordValueResolutionAt,
   asyncScopeErrorOffset,
   asyncScopeValueOffset,
-  awaitedBranchKey,
-  operandTypeKey,
-  vectorOperandKey,
   iteratorStepKey,
   loopCollectionKey,
   narrowedReadKey,
@@ -318,7 +315,7 @@ import {
   requireVisibleFieldAt,
   viewsNumber,
 } from "./semantic-pattern-validation.zs";
-import { frameTreeContainsAwait, mainPlacementThreadNames } from "./async-yield-shape.zs";
+import { mainPlacementThreadNames } from "./async-yield-shape.zs";
 import { startedWork } from "./waiting-blocks.zs";
 import {
   binaryOperatorType,
@@ -7231,22 +7228,6 @@ function requireNamespaceValueRead(
   }
 }
 
-// What an operation on vectors works on: lowering chooses the operation from
-// it, and most expressions don't record their type.
-function recordVectorOperand(
-  in modules: Array<ResolvedModule>,
-  moduleIndex: usize,
-  in tree: ExpressionTree,
-  operand: usize,
-  in typeName: String,
-  inout evidence: ModuleSemanticEvidence
-): void {
-  const vector = operatorOperandType(modules, moduleIndex, typeName);
-  if (!isVectorTypeName(vector)) return;
-  recordValueResolutionAt(modules, moduleIndex, vectorOperandKey(tree, operand),
-    tree.nodes[operand].line, tree.nodes[operand].column, vector, inout evidence);
-}
-
 function refuseVectorConstruction(
   in module: ParsedModule,
   in modules: Array<ResolvedModule>,
@@ -7279,7 +7260,8 @@ function vectorZeroType(
   if (element.byteLength == 0) return "";
   const memberName = identifierLookupName(tree.nodes[index].value);
   if (memberName == "zero" && element != "boolean") {
-    recordVectorOperand(modules, moduleIndex, tree, receiver, vector, inout evidence);
+    // The type's name is no value, so nothing else saves what it means.
+    recordNodeType(tree.nodes[receiver].number, vector, inout evidence);
     return vector;
   }
   const called = match (vectorStaticSignature(vector, memberName)) {
@@ -7308,7 +7290,7 @@ function inferVectorStaticCall(
   match (vectorStaticSignature(vector, methodName)) {
     some(signature) => {
       const receiver = tree.nodes[calleeIndex].children[0];
-      recordVectorOperand(modules, moduleIndex, tree, receiver, vector, inout evidence);
+      recordNodeType(tree.nodes[receiver].number, vector, inout evidence);
       const arguments = callArgumentNodes(tree.nodes[index].children);
       const substitutions = Array<NativeValueBinding>();
       const callType = try inferSignatureCallType(module, modules, moduleIndex, arena, tree, calleeIndex, index,
@@ -7348,7 +7330,6 @@ function inferVectorSelect(
     const type = operatorOperandType(modules, moduleIndex, inferred);
     if (chosen.byteLength == 0 && vectorMaskType(type) == mask) {
       chosen = copy type;
-      recordVectorOperand(modules, moduleIndex, tree, argument, type, inout evidence);
     } else if (type != chosen || chosen.byteLength == 0) {
       const wanted = chosen.byteLength > 0 ? copy chosen : `a vector as long as ${mask}`;
       throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
@@ -10851,6 +10832,9 @@ function inferSignatureCallType(
         try recordChildTaskCapabilityLoan(module, tree, nodeIndex, spawnNode, mode, bindingName,
           inout bindings);
       }
+      if (projectedFieldCount(tree, nodeIndex) == 0) {
+        recordNodeType(tree.nodes[bindingIndex].number, bindingType, inout evidence);
+      }
       argumentTypes.push(move bindingType);
     } else {
       if (access.byteLength > 0 && !(mode == "in" && access == "in")) {
@@ -12647,19 +12631,6 @@ function inferExpressionNodeType(
     inout bindings, inout evidence);
   try requireOperandsUnchanged(module, modules, moduleIndex, tree, index, firstChange, bindings, evidence);
   recordNodeType(tree.nodes[index].number, inferred, inout evidence);
-  // Lowering may run an operand written before a match value or a nested
-  // `try` ahead of it, into a temporary of the operand's type.
-  let holdsInnerPrelude = false;
-  let other: usize = 0;
-  while (other < tree.nodes.length) {
-    if (other != tree.root && (tree.nodes[other].kind == ExpressionKind.matchExpression
-      || tree.nodes[other].kind == ExpressionKind.tryExpression)) holdsInnerPrelude = true;
-    other = other + 1;
-  }
-  if (holdsInnerPrelude && inferred.byteLength > 0 && !stringStartsWith(inferred, "__z_")) {
-    recordValueResolutionAt(modules, moduleIndex, operandTypeKey(tree.nodes[tree.root].offset, index),
-      tree.nodes[index].line, tree.nodes[index].column, inferred, inout evidence);
-  }
   return inferred;
 }
 
@@ -14727,7 +14698,6 @@ function inferExpressionNodeKind(
         inout evidence
       );
       try requireSettledExpressionType(module, tree, children[1], right);
-      recordAwaitedBranch(modules, moduleIndex, tree, children[1], right, inout evidence);
       mergeBindingFlowStates(inout bindings, beforeRight, rightBindings);
       const result = try binaryOperatorType(
         module,
@@ -14811,7 +14781,6 @@ function inferExpressionNodeKind(
       left,
       right
     );
-    recordVectorOperand(modules, moduleIndex, tree, children[0], left, inout evidence);
     recordExpressionResolution(
       modules,
       moduleIndex,
@@ -15420,6 +15389,9 @@ function inferExpressionNodeKind(
     try requireSettledExpressionType(module, tree, children[1], thenType);
     try requireSettledExpressionType(module, tree, children[2], elseType);
     if (thenType.byteLength == 0 || elseType.byteLength == 0) {
+      // A bare `Option.none` takes the other side's type.
+      const known = thenType.byteLength > 0 ? copy thenType : copy elseType;
+      recordNodeType(tree.nodes[index].number, known, inout evidence);
       mergeBindingFlowStates(inout bindings, thenBindings, elseBindings);
       try requireSettledRegionProvenance(
         module,
@@ -15438,8 +15410,6 @@ function inferExpressionNodeKind(
       recordExpressionResolution(
         modules, moduleIndex, tree, children[2], elseType, inout evidence
       );
-      recordAwaitedBranch(modules, moduleIndex, tree, children[1], thenType, inout evidence);
-      recordAwaitedBranch(modules, moduleIndex, tree, children[2], elseType, inout evidence);
       try consumeOwnedExpressionNode(
         module,
         modules,
@@ -18659,7 +18629,6 @@ function inferExpressionNodeKind(
           none => {}
         }
         const vectorOwner = transparentTypeName(modules, moduleIndex, ownerType);
-        recordVectorOperand(modules, moduleIndex, tree, receiverIndex, vectorOwner, inout evidence);
         if (methodName == "select" && vectorElementType(vectorOwner) == "boolean") return try inferVectorSelect(
           module, modules, moduleIndex, arena, tree, index, vectorOwner, inout bindings, inout evidence
         );
@@ -18685,10 +18654,8 @@ function inferExpressionNodeKind(
             `Hasher.add cannot hash ${addedType}: it takes a number, a boolean, a String, an enum without payloads, or a Hashable struct`,
             tree.nodes[added].line, tree.nodes[added].column
           );
-          // What to hash follows from the type, which most expressions don't record.
-          if (addedType.byteLength > 0) recordValueResolutionAt(modules, moduleIndex,
-            operandTypeKey(tree.nodes[tree.root].offset, added),
-            tree.nodes[added].line, tree.nodes[added].column, addedType, inout evidence);
+          // What to hash follows from the type, which a bare `Option.none` lacks.
+          recordNodeType(tree.nodes[added].number, addedType, inout evidence);
           return "void";
         }
         if (
@@ -24299,15 +24266,6 @@ function requireDispatchCarriedSyntax(
     }
     none => {}
   }
-}
-
-function recordAwaitedBranch(
-  in modules: Array<ResolvedModule>, moduleIndex: usize, in tree: ExpressionTree, branch: usize, in typeName: String,
-  inout evidence: ModuleSemanticEvidence
-): void {
-  if (!frameTreeContainsAwait(tree, branch)) return;
-  recordValueResolutionAt(modules, moduleIndex, awaitedBranchKey(tree.nodes[branch].offset),
-    tree.nodes[branch].line, tree.nodes[branch].column, typeName, inout evidence);
 }
 
 // The type of a constant as `moduleIndex` names it: the module that declares
