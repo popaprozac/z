@@ -7,3 +7,4 @@ Light 250
 not a number
 1000
 64 255
+pale 90 93 true

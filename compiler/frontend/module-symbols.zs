@@ -34,7 +34,7 @@ import {
   codedModuleResolutionError,
   moduleResolutionError,
 } from "./semantic-model.zs";
-import { genericTypeShape, isIntrinsicTypeName } from "./semantic-type-shapes.zs";
+import { genericTypeShape, isIntrinsicTypeName, stringStartsWith } from "./semantic-type-shapes.zs";
 
 export struct ParsedModule {
   path: String;
@@ -333,6 +333,32 @@ export function importTarget(
   return Option<usize>.none;
 }
 
+// A type of a standard module that the compiler knows by its own name. An
+// import may give it another, which then stands for it as a type alias does.
+function isNamedStandardType(in name: String): boolean {
+  return name == "TextBuffer" || name == "Map" || name == "Set" || name == "Mutex" || name == "Once"
+    || name == "OnceLifetime" || name == "Generator";
+}
+
+// Whether a program has `name` for something else than what `header` exports.
+function namesAnotherType(in program: Program, in header: String, in name: String): boolean {
+  for (const declaration of program.declarations) {
+    if (declaration.kind != DeclarationKind.importDeclaration && declaration.name == name) return true;
+  }
+  for (const declaration of program.imports) {
+    if (declaration.header == header) continue;
+    for (const binding of declaration.bindings) {
+      if (binding.localName == name) return true;
+    }
+  }
+  return false;
+}
+
+export function renamesStandardType(in symbol: ModuleSymbol): boolean {
+  return symbol.standardTypeName.byteLength > 0 && symbol.standardTypeName == symbol.importedName
+    && symbol.name != symbol.importedName && isNamedStandardType(symbol.importedName);
+}
+
 export function buildModuleSymbols(
   in modules: Array<ParsedModule>,
   in module: ParsedModule
@@ -378,6 +404,11 @@ export function buildModuleSymbols(
           column
         );
         if (declaration.header == "std/channel") {
+          symbol.standardTypeName = copy binding.importedName;
+        }
+        if (binding.localName != binding.importedName && stringStartsWith(declaration.header, "std/")
+          && isNamedStandardType(binding.importedName)
+          && !namesAnotherType(module.program, declaration.header, binding.importedName)) {
           symbol.standardTypeName = copy binding.importedName;
         }
         if (declaration.header == "std/text" && binding.importedName == "Utf8Error") {

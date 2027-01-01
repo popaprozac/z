@@ -1,4 +1,4 @@
-export struct Protocol<Command, Message> {}
+export struct Protocol<CommandType, MessageType> {}
 
 enum Command {
   start,

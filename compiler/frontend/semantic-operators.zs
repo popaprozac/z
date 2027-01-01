@@ -9,10 +9,13 @@ import {
 import { nativeObjectiveCReferenceAssignable, verifiedForeignNumericUnderlyingType } from "./semantic-expression-types.zs";
 import { validateConstantShift } from "./semantic-numeric-constants.zs";
 import {
+  fixedArrayShape,
+  genericTypeShape,
   isIntegerTypeName,
   isNullableTypeName,
   isNumericTypeName,
   isPlainValueTypeName,
+  nativeFunctionSignature,
   nullableTargetType,
   stringStartsWith,
   vectorElementType,
@@ -121,6 +124,38 @@ export function typeIsHashed(
     }
     none => false;
   };
+}
+
+// Whether a Map can find entries by a value of a type, and a Set hold it: what
+// `Hasher.add` takes, or an object, which is found by its identity.
+export function typeCanBeKey(in modules: Array<ResolvedModule>, moduleIndex: usize, in typeName: String): boolean {
+  if (typeIsHashed(modules, moduleIndex, typeName)) return true;
+  const name = transparentTypeName(modules, moduleIndex, typeName);
+  match (nativeFunctionSignature(name)) {
+    some(_) => return false;
+    none => {}
+  }
+  match (fixedArrayShape(name)) {
+    some(_) => return false;
+    none => {}
+  }
+  match (inferredTypeSymbolLocation(modules, moduleIndex, name)) {
+    some(location) => {
+      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      if (symbol.foreignHeader.byteLength > 0) return true;
+      return symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol;
+    }
+    none => {}
+  }
+  return match (genericTypeShape(name)) {
+    some(_) => false;
+    none => true;
+  };
+}
+
+export function keyTypeProblem(in container: String, in typeName: String): String {
+  const holder = container == "Map" ? "a Map key cannot be" : "a Set cannot hold";
+  return `${holder} ${typeName}: it takes a number, a boolean, a String, an enum without payloads, an object, or a Hashable struct`;
 }
 
 function flagEnumUnderlyingType(

@@ -2,7 +2,7 @@
 // written type is replaced by what its aliases name, so no later check, and no
 // lowering step, meets an alias in one. The names as they were written, with
 // their places, stay in `TypeReference.references`.
-import { importTarget, ParsedModule } from "./module-symbols.zs";
+import { importTarget, moduleSymbolIndex, ParsedModule, renamesStandardType } from "./module-symbols.zs";
 import {
   AggregateDeclaration,
   ConstructorDeclaration,
@@ -30,7 +30,7 @@ import {
   openedTypeName,
   typeSymbolLocation,
 } from "./semantic-type-identities.zs";
-import { genericTypeShape, isPlainValueTypeName } from "./semantic-type-shapes.zs";
+import { genericTypeBaseName, genericTypeShape, isPlainValueTypeName } from "./semantic-type-shapes.zs";
 
 // What the types of one declaration may name.
 struct AliasNames {
@@ -40,6 +40,8 @@ struct AliasNames {
   // The aliases that expressions use as values, as `Edge` in `Edge.some(x)`,
   // and that stand for a type with a name of its own in the language.
   values: Array<String>;
+  // The standard types imported under another name.
+  standards: Array<String>;
 }
 
 // An alias that names itself, through others or not.
@@ -68,6 +70,21 @@ function aliasLocation(
     none => {}
   }
   return Option<ModuleSymbolLocation>.none;
+}
+
+function isRenamedStandardType(in modules: Array<ResolvedModule>, moduleIndex: usize, in name: String): boolean {
+  const index = moduleSymbolIndex(modules[moduleIndex], name);
+  return index < modules[moduleIndex].symbols.length && renamesStandardType(modules[moduleIndex].symbols[index]);
+}
+
+// Whether `name` stands for a type with another name: an alias, or a standard
+// type under the name its import gives it.
+function standsForType(in modules: Array<ResolvedModule>, moduleIndex: usize, in name: String): boolean {
+  if (isRenamedStandardType(modules, moduleIndex, name)) return true;
+  return match (aliasLocation(modules, moduleIndex, name)) {
+    some(_) => true;
+    none => false;
+  };
 }
 
 // The aliases from the one at `location` back to itself, or none. `path` leads
@@ -153,10 +170,7 @@ function mentionsAlias(
 ): boolean {
   for (const reference of references) {
     if (containsName(names.parameters, reference.name)) continue;
-    match (aliasLocation(modules, names.moduleIndex, reference.name)) {
-      some(_) => return true;
-      none => {}
-    }
+    if (standsForType(modules, names.moduleIndex, reference.name)) return true;
   }
   return false;
 }
@@ -181,6 +195,17 @@ function openOptionalType(
   return Option<TypeReference>.none;
 }
 
+// Whether an identifier is a name to replace: by itself, or before the type
+// arguments that a local can't have, as the `Dict` in `Dict<String, i32>()`.
+function namesValue(in names: AliasNames, in value: String): boolean {
+  if (containsName(names.values, value)) return true;
+  if (names.standards.length == 0) return false;
+  return match (genericTypeBaseName(value)) {
+    some(base) => containsName(names.standards, base);
+    none => false;
+  };
+}
+
 // A node repeats the text of its types: a closure's in its labels, and a
 // constructed or generic one's in its value.
 function openTree(in modules: Array<ResolvedModule>, in names: AliasNames, in tree: ExpressionTree): ExpressionTree {
@@ -203,7 +228,7 @@ function openTree(in modules: Array<ResolvedModule>, in names: AliasNames, in tr
       opened.nodes[index].labels[0] = openedTypeName(modules, names.moduleIndex, node.labels[0], names.parameters);
       opened.nodes[index].labels[1] = openedTypeName(modules, names.moduleIndex, node.labels[1], names.parameters);
     } else if (mentioned || (node.kind == ExpressionKind.identifierExpression
-      && containsName(names.values, node.value))) {
+      && namesValue(names, node.value))) {
       opened.nodes[index].value = openedTypeName(modules, names.moduleIndex, node.value, names.parameters);
     }
     index = index + 1;
@@ -364,15 +389,13 @@ function openAggregate(
   return opened;
 }
 
-// The local names of a module's own and imported aliases.
+// The local names of a module's own and imported aliases, and of the standard
+// types it imports under another name.
 function visibleAliases(in modules: Array<ResolvedModule>, moduleIndex: usize): Array<String> {
   let names = Array<String>();
   for (const symbol of modules[moduleIndex].symbols) {
     if (symbol.kind != ModuleSymbolKind.typeAliasSymbol && symbol.kind != ModuleSymbolKind.importedSymbol) continue;
-    match (aliasLocation(modules, moduleIndex, symbol.name)) {
-      some(_) => names.push(copy symbol.name);
-      none => {}
-    }
+    if (standsForType(modules, moduleIndex, symbol.name)) names.push(copy symbol.name);
   }
   return names;
 }
@@ -446,8 +469,8 @@ function boundNames(in program: Program): Array<String> {
 }
 
 // The aliases among `aliases` whose names in expressions can be replaced by
-// the type's: a generic or a number type. One that a local shares its name
-// with stays, since the name may be the local's.
+// the type's: a generic, a number or a standard type. One that a local shares
+// its name with stays, since the name may be the local's.
 function valueAliases(
   in modules: Array<ResolvedModule>,
   moduleIndex: usize,
@@ -461,11 +484,12 @@ function valueAliases(
   for (const alias of aliases) {
     if (containsName(bound, alias)) continue;
     const target = openedTypeName(modules, moduleIndex, alias, kept);
+    const standard = isRenamedStandardType(modules, moduleIndex, alias);
     const generic = match (genericTypeShape(target)) {
       some(_) => true;
       none => false;
     };
-    if (generic || isPlainValueTypeName(target)) values.push(copy alias);
+    if (generic || isPlainValueTypeName(target) || standard) values.push(copy alias);
   }
   return values;
 }
@@ -473,6 +497,21 @@ function valueAliases(
 function openProgram(in modules: Array<ResolvedModule>, in names: AliasNames, in program: Program): Program {
   let opened = copy program;
   let index: usize = 0;
+  // A standard type's uses now have its own name, so the import gives it too.
+  while (index < program.imports.length) {
+    let binding: usize = 0;
+    while (binding < program.imports[index].bindings.length) {
+      const imported = view program.imports[index].bindings[binding];
+      if (isRenamedStandardType(modules, names.moduleIndex, imported.localName)) {
+        let own = copy imported;
+        own.localName = copy imported.importedName;
+        opened.imports[index].bindings.push(own);
+      }
+      binding = binding + 1;
+    }
+    index = index + 1;
+  }
+  index = 0;
   while (index < program.typeAliases.length) {
     opened.typeAliases[index].target = openType(modules, names, program.typeAliases[index].target);
     index = index + 1;
@@ -519,7 +558,7 @@ function openProgram(in modules: Array<ResolvedModule>, in names: AliasNames, in
 }
 
 // The modules with every alias in a written type replaced by the type it
-// names. None when no module can name an alias.
+// names. None when no module has one.
 export function modulesWithoutAliases(
   in parsed: Array<ParsedModule>,
   in modules: Array<ResolvedModule>
@@ -527,6 +566,11 @@ export function modulesWithoutAliases(
   let declared = false;
   for (const module of parsed) {
     if (module.program.typeAliases.length > 0) declared = true;
+  }
+  for (const module of modules) {
+    for (const symbol of module.symbols) {
+      if (renamesStandardType(symbol)) declared = true;
+    }
   }
   if (!declared) return Option<Array<ParsedModule>>.none;
   let opened = Array<ParsedModule>();
@@ -536,7 +580,11 @@ export function modulesWithoutAliases(
     const aliases = visibleAliases(modules, index);
     if (aliases.length > 0 || importsAliasNamespace(parsed, modules, index)) {
       const values = valueAliases(modules, index, parsed[index].program, aliases);
-      const names = AliasNames({ moduleIndex: index, parameters: Array<String>(), values });
+      let standards = Array<String>();
+      for (const alias of aliases) {
+        if (isRenamedStandardType(modules, index, alias)) standards.push(copy alias);
+      }
+      const names = AliasNames({ moduleIndex: index, parameters: Array<String>(), values, standards });
       module.program = openProgram(modules, names, parsed[index].program);
     }
     opened.push(module);

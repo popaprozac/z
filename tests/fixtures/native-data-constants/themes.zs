@@ -35,3 +35,18 @@ export const DARK: Theme = Theme({
 });
 
 export const PAPER: Color = Color({ red: 250, green: 250, blue: 245 });
+
+// Imported by its constant and a function, never by name.
+export struct Shade {
+  name: String;
+  light: i32;
+}
+
+export const PALE: Shade = Shade({ name: "pale", light: 90 });
+
+export function tone(in shade: Shade): String {
+  return `${shade.name} ${shade.light}`;
+}
+
+// A type alias anywhere in the program leaves other constants as they are.
+export type Describe = (text: String) => usize;

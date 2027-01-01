@@ -446,6 +446,8 @@ export function retypeSymbols(in parsed: Array<ParsedModule>, inout modules: Arr
           if (symbol.kind != ModuleSymbolKind.importedSymbol && symbol.kind != ModuleSymbolKind.namespaceSymbol) {
             let retyped = move symbol;
             retyped.compileTimeBoolean = modules[moduleIndex].symbols[index].compileTimeBoolean;
+            // Its value gave it that type, which the declaration doesn't write.
+            if (retyped.compileTimeBoolean) retyped.valueType = "boolean";
             modules[moduleIndex].symbols[index] = move retyped;
           }
         }

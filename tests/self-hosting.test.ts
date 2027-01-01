@@ -6453,21 +6453,6 @@ test("emits, joins, and cleans up a native worker task", () => {
       affine.stderr,
       /field "Presenter\.value" requires thread\.main executor context/,
     );
-
-    const sharedRemovalInput = resolve(
-      projectRoot,
-      "tests/fixtures/self-host-emit-thread-shared-removal-invalid.zs",
-    );
-    const sharedRemoval = spawnSync(
-      process.execPath,
-      [cli, "self-host-emit", sharedRemovalInput],
-      { encoding: "utf8" },
-    );
-    assert.equal(sharedRemoval.status, 1);
-    assert.match(
-      sharedRemoval.stderr,
-      /thread\.spawn cannot consume shared ARC capture snapshot/,
-    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

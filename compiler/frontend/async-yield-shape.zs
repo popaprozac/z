@@ -1,7 +1,8 @@
 // Shared admission rule for the first general, executor-local yield frame.
 // This is an implementation boundary, not a second set of ownership rules.
 import {
-  ExpressionKind, ExpressionNode, ExpressionTree, FunctionDeclaration, ObjectBinding, ParameterMode, Program,
+  DeinitDeclaration, ExpressionKind, ExpressionNode, ExpressionTree, FunctionDeclaration, ObjectBinding,
+  ParameterMode, Program,
   ExpressionSyntax, Statement, StatementArena, StatementKind, TypeReference,
 } from "./parser.zs";
 import { ParsedModule } from "./module-symbols.zs";
@@ -912,8 +913,10 @@ export function normalizeWorkerHops(
 // An async `thread.spawn` worker written as an expression that places work on
 // thread.main runs as the block `{ return value; }`: it lifts as a frame whose
 // placements hop, as a block worker's do, instead of making blocking direct
-// calls, which reach only named functions. Runs once after checking, before
-// lowerability and lowering, over functions, methods, and constructors.
+// calls, which reach only named functions. So does a synchronous worker whose
+// expression holds a `try`, which only a statement can propagate. Runs once
+// after checking, before lowerability and lowering, over functions, methods,
+// constructors, and `deinit`.
 export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
   let moduleIndex: usize = 0;
   while (moduleIndex < modules.length) {
@@ -946,6 +949,21 @@ export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
           modules[moduleIndex].program.aggregates[index].constructors[constructorIndex].body = body;
         }
         constructorIndex = constructorIndex + 1;
+      }
+      let finalizer = Option<DeinitDeclaration>.none;
+      match (in modules[moduleIndex].program.aggregates[index].deinitializer) {
+        some(source) => if (arenaHasPlacingWorker(source.body, threadNames)) finalizer = Option.some(copy source);
+        none => {}
+      }
+      match (finalizer) {
+        some(source) => {
+          let changed = source;
+          let body = copy changed.body;
+          blockPlacingWorkerExpressions(inout body, threadNames);
+          changed.body = body;
+          modules[moduleIndex].program.aggregates[index].deinitializer = Option.some(changed);
+        }
+        none => {}
       }
       index = index + 1;
     }
@@ -987,8 +1005,8 @@ function blockPlacingWorkerExpressions(inout body: StatementArena, in threadName
   }
 }
 
-// The outermost async expression workers in a value whose expression places
-// work on thread.main.
+// The outermost expression workers in a value that need a block: one that
+// holds a `try`, and an async one that places work on thread.main.
 function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Array<usize> {
   let workers = Array<usize>();
   match (in value) {
@@ -1003,8 +1021,9 @@ function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadN
             const closure = tree.nodes[index].children[1];
             const node = view tree.nodes[closure];
             if (node.kind == ExpressionKind.closureExpression && node.labels.length >= 4
-              && node.labels[2] == "expression" && node.labels[3] == "async"
-              && treePlacesWork(tree, node.children[node.children.length - 1])) {
+              && node.labels[2] == "expression"
+              && (treeHoldsTry(tree, node.children[node.children.length - 1])
+                || (node.labels[3] == "async" && treePlacesWork(tree, node.children[node.children.length - 1])))) {
               workers.push(closure);
               continue;
             }
@@ -1027,6 +1046,15 @@ function treePlacesWork(in tree: ExpressionTree, index: usize): boolean {
   if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
   for (const child of tree.nodes[index].children) {
     if (treePlacesWork(tree, child)) return true;
+  }
+  return false;
+}
+
+function treeHoldsTry(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.tryExpression) return true;
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression) return false;
+  for (const child of tree.nodes[index].children) {
+    if (treeHoldsTry(tree, child)) return true;
   }
   return false;
 }
@@ -1055,8 +1083,11 @@ function blockedWorkerSyntax(
     const offset = tree.nodes[body].offset;
     const line = tree.nodes[body].line;
     const column = tree.nodes[body].column;
+    // A `try` that gives nothing is the whole statement.
+    const kind = tree.nodes[closure].labels[3] != "async" && tree.nodes[closure].labels[0] == "void"
+      ? StatementKind.expressionStatement : StatementKind.returnStatement;
     added.push(Statement({
-      kind: StatementKind.returnStatement,
+      kind,
       mutableBinding: false,
       name: "",
       nameOffset: 0,

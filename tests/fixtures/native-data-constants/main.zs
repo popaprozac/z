@@ -1,10 +1,22 @@
+import { build } from "std/build";
 import console from "std/console";
 import { thread } from "std/thread";
 import themes from "./themes.zs";
-import { Color, DARK as dark, Theme, Weight } from "./themes.zs";
+import { Color, DARK as dark, PALE, Theme, tone, Weight } from "./themes.zs";
 
 struct Box<T> {
   value: T;
+}
+
+// Not the one PALE has.
+struct Shade {
+  depth: i32;
+}
+
+const CHECKS = !build.release;
+
+function same(checks: boolean, release: boolean): boolean {
+  return checks != release;
 }
 
 
@@ -90,5 +102,7 @@ async function main(): i32 {
   const worker = thread.spawn(move (): i32 => dark.accent.total());
   const fromWorker = await worker;
   console.log(`${fromWorker} ${await later()}`);
+  const own = Shade({ depth: 3 });
+  console.log(`${tone(PALE)} ${PALE.light + own.depth} ${same(CHECKS, build.release)}`);
   return 0;
 }
