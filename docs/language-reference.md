@@ -4075,7 +4075,18 @@ contract violation.
 cannot be used directly with `for...of`: ordinary iteration would silently
 discard `Return`. Advance it explicitly and match both outcomes. The
 one-argument `Generator<T>` remains the ergonomic sequence form and continues
-to satisfy `Iterator<T>`.
+to satisfy `Iterator<T>`. A loop with `inout` leaves a stored one where it
+stopped, so a later loop continues from there:
+
+```z
+let lines = readLines();
+for (const line of inout lines) {
+  if (line.byteLength == 0) break; // the end of the header
+}
+for (const line of inout lines) {
+  console.log(line);
+}
+```
 
 Generator errors occur during advancement, not cold construction:
 
