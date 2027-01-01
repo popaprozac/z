@@ -309,6 +309,7 @@ function collectAwaitSites(
     } else if (awaitsHere(tree, child) && !isAttempt(node.kind)) {
       // What the await is given runs before it, and so gets its scope first.
       collectAwaitSites(tree, child, false, inout sites, inout lastScope);
+      if (lazy && tree.nodes[child].offset > lastScope) lastScope = tree.nodes[child].offset;
       sites.push(AwaitSite({ parent: index, position, key: "await", lazy }));
     } else {
       collectAwaitSites(tree, child, lazy, inout sites, inout lastScope);

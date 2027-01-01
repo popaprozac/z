@@ -28,6 +28,14 @@ text 5, long enough to be on the heap
 end of text 5, long enough to be on the heap
 lent 1
 text of 1
+truth 2
+both
+text 1, long enough to be on the heap and text 3, long enough to be on the heap
+asked 2
+text of 1
+truth 2
+plainly 2
+text of 1
 text of 2
 both
 text 1, long enough to be on the heap and text 2, long enough to be on the heap

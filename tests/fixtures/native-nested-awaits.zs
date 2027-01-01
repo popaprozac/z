@@ -55,6 +55,12 @@ async function chosen(): i32 { return await both(yes() ? await textOf(1) : text(
 async function skipped(): i32 { return await both(yes() ? text(3) : await textOf(1), await textOf(2)); }
 async function lent(): i32 { return await read(Point({ name: await textOf(5), n: await one() })); }
 
+// What a `? :` asks for waits its turn too, in a plain call as well.
+async function truth(n: i32): boolean { console.log(`truth ${n}`); await delay(1); return true; }
+function longer(a: String, b: String): u64 { return size(`${a}${b}`); }
+async function asked(): i32 { return await both(await textOf(1), (await truth(2)) ? text(3) : text(4)); }
+async function plainly(): u64 { return longer(await textOf(1), (await truth(2)) ? text(3) : text(4)); }
+
 async function started(): i32 {
   const work = task both(await textOf(1), yes() ? await textOf(2) : text(3));
   return await work;
@@ -78,6 +84,8 @@ async function main(): i32 {
   console.log(`chosen ${await chosen()}`);
   console.log(`skipped ${await skipped()}`);
   console.log(`lent ${await lent()}`);
+  console.log(`asked ${await asked()}`);
+  console.log(`plainly ${await plainly()}`);
   console.log(`started ${await started()}`);
   console.log(`later ${await later()}`);
   const told = match (attempt await fails()) {
