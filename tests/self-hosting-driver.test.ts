@@ -8735,6 +8735,8 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-objc-instanceof-subclasses.zs", [
         "panel 1, view, toggle 3, button", "panel 1, none, none", "true false false true false true false", "",
       ].join("\n")],
+      // Methods that Objective-C may call on any thread, here on four at once.
+      ["tests/fixtures/native-subclass-any-thread.zs", "Draft: 6 rows, 6 on main\n44000\n9 Final: 6\n"],
       // An inherited property of a Z class that extends an Objective-C one, set
       // through a field and an `in` parameter; `instanceof` with such a value
       // on the left; and a capture narrowed to such a class. Each was refused,
@@ -9101,6 +9103,40 @@ function main(): i32 { return 0; }
       });
       assert.equal(refused.status, 1, `${declarations}${body}: ${refused.stderr}`);
       assert.ok(refused.stderr.includes(message), `${declarations}${body}: ${refused.stderr}`);
+    }
+    // A method that any thread may call reaches only what any thread may use.
+    const anyThread = resolve(directory, "objc-any-thread");
+    mkdirSync(anyThread);
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-subclass-any-thread.h"),
+      resolve(anyThread, "native-subclass-any-thread.h"));
+    const onMain = (name: string) => `${name} requires thread.main executor context`;
+    for (const [field, set, body, message] of [
+      ["", "", "return this.count;", onMain('field "Table.count"')],
+      ["", "", "return this.onMain();", onMain('method "Table.onMain"')],
+      ["", "", "return super.rows();", onMain('method "native.ZPrinted.rows"')],
+      ["", "", "const kept = this; return 1;", "may use `this` only to reach its type's `@thread(any)` members"],
+      ["@thread(any) private seen: i32;", "this.seen = 1;", "return 1;", '`@thread(any)` field "Table.seen" must be `readonly`'],
+      ["@thread(any) private readonly seen: native.ZPrinted;", "this.seen = native.ZPrinted.alloc().init();", "return 1;",
+        '`@thread(any)` field "Table.seen" has type "native.ZPrinted", which threads cannot share'],
+    ] as const) {
+      writeFileSync(resolve(anyThread, "main.zs"), `import native from "./native-subclass-any-thread.h";
+import { thread } from "std/thread";
+@thread(main)
+class Table extends native.ZPrinted {
+  private count: i32;
+  ${field}
+  constructor() { super.init(); this.count = 1; ${set} }
+  function onMain(): i32 { return 1; }
+  @thread(any)
+  override function rows(): i32 as "rows" { ${body} }
+}
+function main(): i32 { return 0; }
+`);
+      const refused = spawnSync(driver, ["check", resolve(anyThread, "main.zs")], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, `${field}${body}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(message), `${field}${body}: ${refused.stderr}`);
     }
     // C types that are objects: Z releases them itself, and a result needs an
     // owner, which the header or its declaration states.

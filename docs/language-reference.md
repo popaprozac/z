@@ -6138,7 +6138,8 @@ the attribute opens that member's paragraph. A file attribute such as
 main (native-only). Other threads read an opted-out field directly, so it must
 be `readonly` and of a type threads share. An opted-out method is callable from
 any thread without a hop, and it uses `this` only to reach the type's
-`@thread(any)` members; it never passes, returns, or keeps `this`.
+`@thread(any)` members; it never passes, returns, or keeps `this`. In a class
+that extends an Objective-C class, native code may call it on any thread.
 `@thread(any)` on a member of a type that is not `@thread(main)` is an error.
 
 ```z

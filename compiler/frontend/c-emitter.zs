@@ -458,7 +458,8 @@ function appendNativeObjCSubclassAccessRuntime(inout output: TextBuffer): void {
   output.append("  } else {\n    if (*guard->state <= 0) abort();\n    *guard->state -= 1;\n  }\n}\n\n");
   output.append("typedef struct { _z_native_subclass_access_guard *entry; bool active; } _z_native_subclass_handoff;\n");
   output.append("static __attribute__((unused)) _z_native_subclass_handoff _z_native_subclass_handoff_begin(_z_native_subclass_access_guard *entry) {\n");
-  output.append("  _z_native_subclass_access_end(entry);\n  return (_z_native_subclass_handoff){ entry, true };\n}\n");
+  // A `@thread(any)` method has no loan to hand over.
+  output.append("  _z_native_subclass_access_end(entry);\n  return (_z_native_subclass_handoff){ entry, entry->state != NULL };\n}\n");
   output.append("static __attribute__((unused)) void _z_native_subclass_handoff_end(_z_native_subclass_handoff *handoff) {\n");
   output.append("  if (!handoff->active) return;\n  *handoff->entry = _z_native_subclass_access_begin(handoff->entry->state, handoff->entry->exclusive);\n  handoff->active = false;\n}\n");
   // Whether a superclass initializer returned an instance of the Z class.
@@ -499,14 +500,29 @@ function appendNativeObjCStoredCleanup(inout output: TextBuffer, in plan: Module
   }
 }
 
+// A `@thread(any)` method reaches only readonly fields and methods like itself,
+// so it takes no loan: one is counted on main alone.
+function appendNativeObjCNoLoan(inout output: TextBuffer): void {
+  output.append("  __attribute__((unused)) _z_native_subclass_access_guard _z_native_subclass_loan = {};\n");
+  output.append("  __attribute__((unused)) _z_native_subclass_access_guard *const _z_native_subclass_current_loan = &_z_native_subclass_loan;\n");
+}
+
+// The constructor sets this on main once every field is set; a method that runs
+// on another thread has to see those fields too.
+function nativeObjCReady(anyThread: boolean): String {
+  return anyThread ? "__atomic_load_n(&self->_z_native_subclass_ready, __ATOMIC_ACQUIRE)" : "self->_z_native_subclass_ready";
+}
+
 // Native virtual dispatch can arrive from a superclass initializer/deallocator.
 // Use the checked selector/ABI directly until the Z constructor has completed,
 // and again once generated teardown begins. No Z body or local cleanup runs on
 // this path. The gate is not a reentrancy lock for ready methods.
 function appendNativeObjCSubclassFallback(
-  inout output: TextBuffer, in entry: ModuleObjCSubclassEntry, in nativeClass: String
+  inout output: TextBuffer, in entry: ModuleObjCSubclassEntry, in nativeClass: String, anyThread: boolean
 ): void throws String {
-  output.append("  if (!self->_z_native_subclass_ready) { ");
+  output.append("  if (!");
+  output.append(nativeObjCReady(anyThread));
+  output.append(") { ");
   if (!entry.superclassImplemented) {
     output.append("fputs(\"Z runtime error: native callback entered before Ready or during teardown\\n\", stderr); abort(); }\n");
     return;
@@ -18660,30 +18676,38 @@ function appendFunction(
     none => {}
   }
   if (declaration.nativeObjCClass.byteLength > 0) {
-    output.append("  if (![NSThread isMainThread]) abort();\n");
+    if (!declaration.nativeObjCAnyThread) output.append("  if (![NSThread isMainThread]) abort();\n");
     if (declaration.compilerIntrinsic == "objcDeinitializer") {
       output.append("  self->_z_native_subclass_ready = 0;\n  {\n");
     } else if (declaration.compilerIntrinsic == "objcZMethod") {
-      output.append("  if (!self->_z_native_subclass_ready) { fputs(\"Z runtime error: native Z-only method requires a Ready receiver\\n\", stderr); abort(); }\n");
+      output.append(`  if (!${nativeObjCReady(declaration.nativeObjCAnyThread)}) { fputs("Z runtime error: native Z-only method requires a Ready receiver\\n", stderr); abort(); }\n`);
       output.append("  __attribute__((objc_precise_lifetime)) id const _z_native_subclass_owner = self;\n  (void)_z_native_subclass_owner;\n");
-      output.append("  _z_native_subclass_access_guard _z_native_subclass_loan __attribute__((cleanup(_z_native_subclass_access_end))) = {};\n");
-      output.append("  if (_z_native_subclass_parent_loan) {\n    if (_z_native_subclass_parent_loan->state != &self->_z_native_subclass_access\n      || (_z_native_subclass_parent_loan->exclusive ? self->_z_native_subclass_access != -1 : self->_z_native_subclass_access <= 0) || ");
-      output.append(declaration.receiverMode == LoweredParameterMode.inputOutput ? "!_z_native_subclass_parent_loan->exclusive" : "false");
-      output.append(") abort();\n  } else _z_native_subclass_loan = _z_native_subclass_access_begin(&self->_z_native_subclass_access, ");
-      output.append(declaration.receiverMode == LoweredParameterMode.inputOutput ? "true" : "false");
-      output.append(");\n  __attribute__((unused)) _z_native_subclass_access_guard *const _z_native_subclass_current_loan = _z_native_subclass_parent_loan ? _z_native_subclass_parent_loan : &_z_native_subclass_loan;\n");
+      if (declaration.nativeObjCAnyThread) {
+        output.append("  (void)_z_native_subclass_parent_loan;\n");
+        appendNativeObjCNoLoan(inout output);
+      } else {
+        output.append("  _z_native_subclass_access_guard _z_native_subclass_loan __attribute__((cleanup(_z_native_subclass_access_end))) = {};\n");
+        output.append("  if (_z_native_subclass_parent_loan) {\n    if (_z_native_subclass_parent_loan->state != &self->_z_native_subclass_access\n      || (_z_native_subclass_parent_loan->exclusive ? self->_z_native_subclass_access != -1 : self->_z_native_subclass_access <= 0) || ");
+        output.append(declaration.receiverMode == LoweredParameterMode.inputOutput ? "!_z_native_subclass_parent_loan->exclusive" : "false");
+        output.append(") abort();\n  } else _z_native_subclass_loan = _z_native_subclass_access_begin(&self->_z_native_subclass_access, ");
+        output.append(declaration.receiverMode == LoweredParameterMode.inputOutput ? "true" : "false");
+        output.append(");\n  __attribute__((unused)) _z_native_subclass_access_guard *const _z_native_subclass_current_loan = _z_native_subclass_parent_loan ? _z_native_subclass_parent_loan : &_z_native_subclass_loan;\n");
+      }
     } else if (declaration.compilerIntrinsic != "objcInitializer") {
       match (in declaration.nativeObjCEntry) {
         some(entry) => {
-          try appendNativeObjCSubclassFallback(inout output, entry, declaration.nativeObjCClass);
+          try appendNativeObjCSubclassFallback(inout output, entry, declaration.nativeObjCClass, declaration.nativeObjCAnyThread);
           if (entry.receiverMode != "in" && entry.receiverMode != "inout") {
             throw "native subclass entry lost checked receiver access evidence";
           }
           output.append("  __attribute__((objc_precise_lifetime)) id const _z_native_subclass_owner = self;\n  (void)_z_native_subclass_owner;\n");
-          output.append("  _z_native_subclass_access_guard _z_native_subclass_loan __attribute__((cleanup(_z_native_subclass_access_end))) = _z_native_subclass_access_begin(&self->_z_native_subclass_access, ");
-          output.append(entry.receiverMode == "inout" ? "true" : "false");
-          output.append(");\n");
-          output.append("  __attribute__((unused)) _z_native_subclass_access_guard *const _z_native_subclass_current_loan = &_z_native_subclass_loan;\n");
+          if (declaration.nativeObjCAnyThread) appendNativeObjCNoLoan(inout output);
+          else {
+            output.append("  _z_native_subclass_access_guard _z_native_subclass_loan __attribute__((cleanup(_z_native_subclass_access_end))) = _z_native_subclass_access_begin(&self->_z_native_subclass_access, ");
+            output.append(entry.receiverMode == "inout" ? "true" : "false");
+            output.append(");\n");
+            output.append("  __attribute__((unused)) _z_native_subclass_access_guard *const _z_native_subclass_current_loan = &_z_native_subclass_loan;\n");
+          }
         }
         none => throw "native lifecycle fallback lost its checked method entry";
       }
@@ -18760,7 +18784,7 @@ function appendFunction(
     lowered.dispatchLowered = true;
     try appendFunctionTail(inout output, lowered);
   } else try appendFunctionTail(inout output, declaration);
-  if (declaration.compilerIntrinsic == "objcInitializer") output.append("  }\n  self->_z_native_subclass_ready = 1;\n  return self;\n");
+  if (declaration.compilerIntrinsic == "objcInitializer") output.append("  }\n  __atomic_store_n(&self->_z_native_subclass_ready, 1, __ATOMIC_RELEASE);\n  return self;\n");
   if (declaration.compilerIntrinsic == "objcDeinitializer") {
     output.append("  }\n");
     for (const plan of program.objectiveCSubclasses) {
