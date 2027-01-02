@@ -6630,7 +6630,9 @@ function appendExpressionItself(
     return;
   }
   if (declaration.expressions[index].kind == LoweredExpressionKind.nullValue) {
-    output.append("NULL");
+    // In place of a closure it is one that calls nothing.
+    if (declaration.expressions[index].value.byteLength > 0) output.append(`(Z_${declaration.expressions[index].value}){}`);
+    else output.append("NULL");
     return;
   }
   if (

@@ -7570,7 +7570,10 @@ function describedComParameter(
       ? `parameter "${declared.name}" is passed by value; write ${declared.name}: _`
       : `parameter "${declared.name}" requires the ${mapped.capability} capability`;
   }
-  if (declared.nullable) {
+  if (declared.nullable && mapped.capability == "move") {
+    // A closure's type has no null, so the call takes the literal `null`.
+    call.handlers[call.handlers.length - 1].nullable = true;
+  } else if (declared.nullable) {
     if (mapped.capability != "in" || address) {
       throw `parameter "${declared.name}" cannot be sometimes null; write ${declared.name}: null when it always is`;
     }

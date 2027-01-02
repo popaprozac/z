@@ -126,6 +126,21 @@ function handlers(): void throws com.HRESULT {
   });
 }
 
+// And a line says which handler may be left out.
+function leftOut(): void throws com.HRESULT {
+  const node = try com.CreateNode("quiet");
+  try node.Tell("nobody", null);
+  try com.TellNode(node, null);
+  console.log(`still ${try node.get_Name()}`);
+  const word = `heard ${1}`;
+  try node.Tell("loud", move (status, told): void throws com.HRESULT => {
+    if (told != null) console.log(`${word} ${try told.get_Name()}`);
+  });
+  try com.TellNode(node, (status, told): void throws com.HRESULT => {
+    console.log(`told ${told != null}`);
+  });
+}
+
 function main(): i32 {
   match (attempt parents()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt icons()) { success => {} failure(status) => console.log(`failed ${status}`); }
@@ -133,6 +148,7 @@ function main(): i32 {
   match (attempt outputs()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt areas()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt handlers()) { success => {} failure(status) => console.log(`failed ${status}`); }
+  match (attempt leftOut()) { success => {} failure(status) => console.log(`failed ${status}`); }
   match (attempt functions()) { success => {} failure(status) => console.log(`thrown ${status}`); }
   console.log(`left ${com.node_live_objects()} ${com.node_live_texts()}`);
   return 0;

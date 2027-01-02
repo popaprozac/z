@@ -1219,6 +1219,9 @@ declare module "WebView2.h" {
   export function ICoreWebView2Environment.CreateWebResourceResponse(
     in content: _ | null, statusCode: _, reasonPhrase: _, headers: _): _;
 
+  // Nobody has to wait for the answer: `web.ExecuteScript("stop()", null)`.
+  export function ICoreWebView2.ExecuteScript(javaScript: _, move handler: _ | null): _;
+
   // A `const D2D1_RECT_F *` is one struct, not an array.
   export function ID2D1RenderTarget.PushAxisAlignedClip(in clipRect: _, antialiasMode: _): _;
 
@@ -1243,6 +1246,8 @@ declare module "WebView2.h" {
   empty, and an object is null. So an object is written `out item: _ | null`.
 - **Modes.** An object or a handle is `in`, a handler is `move`, and text, ids
   and numbers have no mode.
+- **A handler that may be null** takes a closure or the literal `null`. A
+  closure's type has no null, so a variable can't hold either one.
 - **A struct that C reads through a `const` pointer** is `in`, and is lent for
   the call. Without a line the pointer may lead to an array, so Z leaves the call
   out.

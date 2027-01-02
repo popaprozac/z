@@ -91,6 +91,7 @@ import {
   ResolvedModule,
   parameterDefaultHelperName,
   comRelease,
+  comHandlerMayBeNull,
   followsComRules,
   isCountedText,
 } from "./semantic-model.zs";
@@ -14128,6 +14129,21 @@ function resolvedCallResolutionIndex(
   return evidence.callResolutions.length;
 }
 
+// Whether a COM call takes a closure here that may be null. A method's first
+// argument is the object.
+function takesComHandlerOrNull(
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  index: usize,
+  argument: usize
+): boolean {
+  const resolution = resolvedCallResolutionIndex(evidence, tree, index);
+  if (resolution >= evidence.callResolutions.length) return false;
+  const call = view evidence.callResolutions[resolution].comCall;
+  const first: usize = call.slot.byteLength > 0 ? 2 : 1;
+  return argument >= first && comHandlerMayBeNull(call, argument - first);
+}
+
 // Whether a COM call takes this argument with its length, so that a zero inside
 // the text survives. A method's first argument is the object.
 function takesCountedText(
@@ -25101,6 +25117,10 @@ function lowerExpressionNode(
         argumentInput,
         inout output
       );
+      if (output[value].kind == LoweredExpressionKind.nullValue && takesComHandlerOrNull(evidence, tree, index, argument)) {
+        const closure = try lowerModuleTypeName(program, importedTypes, parameterTypes[argument - 1]);
+        output[value].value = copy closure.name;
+      }
       if (borrowedPlace && parameterTypes.length >= argument && parameterModes[argument - 1] == "in") {
         value = lendTraitView(program, importedTypes, evidence, tree, argumentInput,
           parameterTypes[argument - 1], value, inout output);

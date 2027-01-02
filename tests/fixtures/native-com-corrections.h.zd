@@ -11,9 +11,11 @@ declare module "native-com-corrections.h" {
   export function INode2.put_Name(name: _): _;
   export function INode2.SetArea(in area: _): _;
   export function INode2.Clip(in area: _): _;
+  export function INode2.Tell(name: _, move handler: _ | null): _;
   export function MeasureArea(in area: _, scale: _): _;
   export function node_is_icon(in icon: _): _;
   export function FindNode(name: _, in from: _ | null): _ | null;
   export function IPaintHandler.Invoke(in node: _ | null, in brush: _, in icon: _, note: _): _;
   export function StartNode(folder: null, data: _, in options: _ | null, move handler: _): void throws _;
+  export function TellNode(in node: _, move handler: _ | null): void throws _;
 }
