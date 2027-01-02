@@ -50,7 +50,8 @@ export function typeMentionsParameter(in name: String, in parameter: String): bo
       for (const parameterType of signature.parameterTypes) {
         if (typeMentionsParameter(parameterType, parameter)) return true;
       }
-      return typeMentionsParameter(signature.returnType, parameter);
+      return typeMentionsParameter(signature.returnType, parameter)
+        || typeMentionsParameter(signature.errorType, parameter);
     }
     none => {}
   }

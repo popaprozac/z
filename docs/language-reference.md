@@ -2816,6 +2816,24 @@ function-typed parameter with the same parameter count, and annotated
 parameter types count as the argument's types. Its body is checked only
 against the chosen member.
 
+Members may differ only in whether a closure parameter has `throws`. A closure
+can fail when it has a `throws` clause, or a `throw` or `try` of its own, and
+then a member whose parameter has `throws` beats one whose parameter does not.
+Between members still tied after every step above, a closure that cannot fail
+takes the one without `throws`, as a named function does:
+
+```z
+overload function measure(body: () => i32): i32 { ... }
+overload function measure(body: () => i32 throws Late): i32 throws Late { ... }
+
+measure(() => 3);               // measure(body: () => i32)
+try measure(() => try read());  // measure(body: () => i32 throws Late)
+```
+
+A type parameter for the error is settled by the closure's own `throws` clause,
+as in `(): i32 throws Late => try read()`, or by the call's type arguments. The
+closure's body does not settle it.
+
 Inside a generic function, a generic type's methods, or a closure in either,
 a call's member is chosen once, when the generic body is checked. Its type
 parameters are opaque there: a `T` argument matches a generic member's type

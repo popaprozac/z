@@ -17669,6 +17669,13 @@ test("checks and runs overloaded functions through the standalone native driver"
     "101",
     "",
   ].join("\n"));
+  // Members that differ only in whether the closure they take can fail.
+  const mayFail = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-overloads-throws.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(mayFail.status, 0, mayFail.stderr);
+  assert.equal(mayFail.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-overloads-throws.txt"), "utf8"));
   // A value read through a namespace calls an `@abi(c)` member's
   // implementation, which keeps its published C name.
   const mainEmit = spawnSync(driver, ["emit", resolve(projectRoot, "tests/fixtures/native-overloading/main.zs")], {
@@ -17770,6 +17777,15 @@ test("checks and runs overloaded functions through the standalone native driver"
     ["overload function each(f: (x: i32) => i32): i32 { return 1; }\noverload function each(f: (x: String) => i32): i32 { return 2; }\n"
       + "function main(): i32 {\n  return each((x) => 1);\n}",
       [':4:10: error[Z0803]: call to "each" is ambiguous', "help: annotate the closure's parameter types"]],
+    // Each member has `throws` where the other has none, so neither closure
+    // decides; and a closure that can fail needs a member that lets it.
+    ["overload function both(a: () => i32 throws String, b: () => i32): i32 { return 1; }\n"
+      + "overload function both(a: () => i32, b: () => i32 throws String): i32 { return 2; }\n"
+      + "function main(): i32 {\n  return both(() => 1, () => 2);\n}",
+      [':4:10: error[Z0803]: call to "both" is ambiguous']],
+    ["overload function once(f: () => i32): i32 { return 1; }\noverload function once(f: (x: i32) => i32): i32 { return 2; }\n"
+      + "function read(): i32 throws String { return 1; }\nfunction main(): i32 {\n  return once(() => try read());\n}",
+      [":5:21: error: try requires an enclosing throwing function"]],
     // In generic code an opaque T matches no concrete parameter type, and the
     // choice is checked with the body, instantiated or not.
     ["overload function size(x: i32): i32 { return x; }\noverload function size(x: String): i32 { return 0; }\n"
