@@ -5009,6 +5009,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(readAndChanged.status, 0, readAndChanged.stderr);
   assert.equal(readAndChanged.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-changes-while-reading.txt"), "utf8"));
+  const awaitedNewWorkers = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-await-new-workers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(awaitedNewWorkers.status, 0, awaitedNewWorkers.stderr);
+  assert.equal(awaitedNewWorkers.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-await-new-workers.txt"), "utf8"));
   // The same for a value found in a map, which a call may get a copy of while
   // it changes that map.
   const foundAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-found-values.zs")], {
