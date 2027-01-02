@@ -1023,8 +1023,11 @@ export function normalizeWorkerHops(
 // thread.main runs as the block `{ return value; }`: it lifts as a frame whose
 // placements hop, as a block worker's do, instead of making blocking direct
 // calls, which reach only named functions. So does a synchronous worker whose
-// expression holds a `try`, which only a statement can propagate. Runs once
-// after checking, before lowerability and lowering, over functions, methods,
+// expression holds a `try`, which only a statement can propagate, and a worker,
+// a closure lent a value, or an async closure whose expression holds a closure
+// or a `match`: theirs run as statements, which are built after the expression
+// around them, too late for it to capture what they read. Runs once after
+// checking, before lowerability and lowering, over functions, methods,
 // constructors, and `deinit`.
 export function blockPlacingWorkers(inout modules: Array<ParsedModule>): void {
   let moduleIndex: usize = 0;
@@ -1115,10 +1118,11 @@ function blockPlacingWorkerExpressions(inout body: StatementArena, in threadName
 }
 
 // The outermost closures written as an expression in a value that need a
-// block: a worker that holds a `try`, an async one that places work on
-// thread.main or only awaits a call that is passed a struct written there, and
-// any async closure with an await that may not run, whose scope
-// (waiting-blocks.zs) only a statement can run ahead of.
+// block: a worker, a closure lent a value, or an async one that holds a closure
+// or a `match`, one of the first two that holds a `try`, an async worker that
+// places work on thread.main or only awaits a call that is passed a struct
+// written there, and any async closure with an await that may not run, whose
+// scope (waiting-blocks.zs) only a statement can run ahead of.
 function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadNames: Array<String>): Array<usize> {
   let workers = Array<usize>();
   match (in value) {
@@ -1129,8 +1133,18 @@ function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadN
         while (cursor < pending.length) {
           const index = pending[cursor];
           cursor = cursor + 1;
-          if (closureSkipsAwaits(tree, index)) {
+          if (closureSkipsAwaits(tree, index) || (expressionClosureIsAsync(tree, index)
+            && treeHoldsClosureOrMatch(tree, closureExpressionBody(tree, index)))) {
             workers.push(index);
+            continue;
+          }
+          const lent = lentValueClosure(tree, index);
+          if (lent < tree.nodes.length && lentValueNeedsStatements(tree, closureExpressionBody(tree, lent))) {
+            workers.push(lent);
+            // The call's other operands may hold closures of their own.
+            for (const child of tree.nodes[index].children) {
+              if (child != lent) pending.push(child);
+            }
             continue;
           }
           if (isThreadSpawnCall(tree, index, threadNames) && tree.nodes[index].children.length == 2) {
@@ -1139,6 +1153,7 @@ function placingWorkerExpressions(in value: Option<ExpressionSyntax>, in threadN
             if (node.kind == ExpressionKind.closureExpression && node.labels.length >= 4
               && node.labels[2] == "expression"
               && (treeHoldsTry(tree, node.children[node.children.length - 1])
+                || treeHoldsClosureOrMatch(tree, node.children[node.children.length - 1])
                 || (node.labels[3] == "async" && (treePlacesWork(tree, node.children[node.children.length - 1])
                   || awaitPassesStruct(tree, node.children[node.children.length - 1]))))) {
               workers.push(closure);
@@ -1167,11 +1182,47 @@ function treePlacesWork(in tree: ExpressionTree, index: usize): boolean {
   return false;
 }
 
-function closureSkipsAwaits(in tree: ExpressionTree, index: usize): boolean {
+function expressionClosureIsAsync(in tree: ExpressionTree, index: usize): boolean {
   const node = view tree.nodes[index];
   return node.kind == ExpressionKind.closureExpression && node.labels.length >= 4
-    && node.labels[2] == "expression" && node.labels[3] == "async"
-    && treeSkipsAwaits(tree, node.children[node.children.length - 1]);
+    && node.labels[2] == "expression" && node.labels[3] == "async";
+}
+
+function closureSkipsAwaits(in tree: ExpressionTree, index: usize): boolean {
+  return expressionClosureIsAsync(tree, index)
+    && treeSkipsAwaits(tree, closureExpressionBody(tree, index));
+}
+
+// The closure written as an expression that `value.withLock(…)` or
+// `map.update(…)` at `index` lends a value, or the node count when there is
+// none. A method of the program's own with such a name may match too: its
+// closure runs the same as a block.
+function lentValueClosure(in tree: ExpressionTree, index: usize): usize {
+  const node = view tree.nodes[index];
+  if (node.kind != ExpressionKind.callExpression || node.children.length == 0) return tree.nodes.length;
+  const callee = view tree.nodes[node.children[0]];
+  if (callee.kind != ExpressionKind.memberExpression
+    || !((callee.value == "withLock" && node.children.length == 2)
+      || (callee.value == "update" && node.children.length == 4))) return tree.nodes.length;
+  const last = node.children[node.children.length - 1];
+  return tree.nodes[last].kind == ExpressionKind.closureExpression && tree.nodes[last].labels.length >= 3
+    && tree.nodes[last].labels[2] == "expression" ? last : tree.nodes.length;
+}
+
+// A `try` that is the whole value forwards its result without a statement.
+function lentValueNeedsStatements(in tree: ExpressionTree, body: usize): boolean {
+  if (treeHoldsClosureOrMatch(tree, body)) return true;
+  if (tree.nodes[body].kind == ExpressionKind.tryExpression) return treeHoldsTry(tree, tree.nodes[body].children[0]);
+  return treeHoldsTry(tree, body);
+}
+
+function treeHoldsClosureOrMatch(in tree: ExpressionTree, index: usize): boolean {
+  if (tree.nodes[index].kind == ExpressionKind.closureExpression
+    || tree.nodes[index].kind == ExpressionKind.matchExpression) return true;
+  for (const child of tree.nodes[index].children) {
+    if (treeHoldsClosureOrMatch(tree, child)) return true;
+  }
+  return false;
 }
 
 // Whether an operator under `index` holds an await and may skip an operand.
@@ -1223,9 +1274,12 @@ function blockedWorkerSyntax(
     const offset = tree.nodes[body].offset;
     const line = tree.nodes[body].line;
     const column = tree.nodes[body].column;
-    // A `try` that gives nothing is the whole statement.
-    const kind = tree.nodes[closure].labels[3] != "async" && tree.nodes[closure].labels[0] == "void"
-      ? StatementKind.expressionStatement : StatementKind.returnStatement;
+    // A `try` or a match that gives nothing is the whole statement.
+    let kind = StatementKind.returnStatement;
+    if (tree.nodes[closure].labels[3] != "async" && tree.nodes[closure].labels[0] == "void") {
+      kind = tree.nodes[body].kind == ExpressionKind.matchExpression
+        ? StatementKind.matchStatement : StatementKind.expressionStatement;
+    }
     added.push(Statement({
       kind,
       mutableBinding: false,

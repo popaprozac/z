@@ -4736,30 +4736,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "value", "waiting: not ready", "0 8", "state sized 2", "12 -1", "named", "announce plain", "announce 5",
     "require 6", "negative", "",
   ].join("\n"));
-  // An asynchronous closure's expression body has no statement to run it in.
-  const asyncClosureMatch = resolve(directory, "async-closure-match.zs");
-  writeFileSync(asyncClosureMatch, [
-    "enum Kind {",
-    "  plain,",
-    "  sized i32,",
-    "}",
-    "async function main(): i32 {",
-    "  const kind = Kind.plain;",
-    "  const read = async move (): i32 => match (kind) {",
-    "    plain => 0;",
-    "    sized(n) => n;",
-    "  };",
-    "  return await read();",
-    "}",
-    "",
-  ].join("\n"));
-  const asyncClosureMatchBuild = spawnSync(driver, ["build", asyncClosureMatch, resolve(directory, "async-closure-match")], {
+  // A worker, a closure lent a value, and an async closure run as a block when
+  // their expression holds another closure or a match.
+  const closuresInClosures = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-closures-in-expression-closures.zs")], {
     encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
   });
-  assert.equal(asyncClosureMatchBuild.status, 1, asyncClosureMatchBuild.stderr);
-  assert.ok(asyncClosureMatchBuild.stderr.includes(
-    `${asyncClosureMatch}:7:38: error[Z1000]: a match value is not executable here in the native compiler yet`,
-  ), asyncClosureMatchBuild.stderr);
+  assert.equal(closuresInClosures.status, 0, closuresInClosures.stderr);
+  assert.equal(closuresInClosures.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-closures-in-expression-closures.txt"), "utf8"));
   // A closure lowered as a block inside an expression closure keeps its
   // captures: the outer closure forwards them. Stage 0 refuses closures in
   // struct literals.

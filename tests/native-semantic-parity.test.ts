@@ -1008,14 +1008,13 @@ test("requires copy or move to destructure a named owner in both compilers", () 
 
 test("reports a match value native cannot place as Z1000", () => {
   // Native runs a match value anywhere an expression may be, except where
-  // nothing can run ahead of it. Stage 0 rejects the first and third of
-  // these with its direct-value rule, and async closures outside
-  // thread.spawn. A synchronous closure's expression body is a statement of
-  // its own, so a match runs there (native-closure-match-body.zs).
+  // nothing can run ahead of it. Stage 0 rejects these with its direct-value
+  // rule. A closure's expression body is a statement of its own, so a match
+  // runs there (native-closure-match-body.zs,
+  // native-closures-in-expression-closures.zs).
   const value = "match (kind) { one => 1; two => 2; }";
   const bodies = [
     `let n = 0; while (n < ${value}) { n = n + 1; } return n;`,
-    `const pick = async (kind: Kind): i32 => ${value}; return 0;`,
     `const outer = match (kind) { one => id(${value}); two => 5; }; return outer;`,
   ];
   const directory = mkdtempSync("/tmp/z-native-match-position-");
