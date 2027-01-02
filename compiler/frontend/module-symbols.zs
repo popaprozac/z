@@ -46,6 +46,9 @@ export struct ParsedModule {
   program: Program;
   // The errors in what loading left out of the program.
   loadErrors: Array<ModuleResolveError> = Array<ModuleResolveError>();
+  // Where the expressions were that `if comptime` left out after checking. The
+  // semantic evidence still describes them.
+  unbuiltOffsets: Array<usize> = Array<usize>();
 }
 
 export readonly struct ParsedModuleBatch {

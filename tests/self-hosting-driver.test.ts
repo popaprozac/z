@@ -10876,6 +10876,70 @@ test("reports struct literals in default arguments in native program metadata", 
   );
 }, 300_000);
 
+test("leaves what `if comptime` does not build out of native program metadata", () => {
+  const { directory, driver } = standaloneDriver();
+  const project = resolve(directory, "metadata-unbuilt-branches");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(resolve(project, "log.zs"), [
+    "export struct Entry { level: i32; }",
+    "export class Sink {",
+    "  constructor(size: i32) { }",
+    "  function put(entry: Entry): i32 { return entry.level; }",
+    "}",
+    "export function note(level: i32): i32 { return level; }",
+    "export function run(in work: () => i32): i32 { return work(); }",
+    "",
+  ].join("\n"));
+  const main = resolve(project, "main.zs");
+  const source = [
+    'import { build } from "std/build";',
+    'import { Entry, note, run, Sink } from "./log.zs";',
+    "class Page {",
+    "  level: i32;",
+    "  constructor() {",
+    "    this.level = 0;",
+    "    if comptime (build.release) this.level = note(1);",
+    "  }",
+    "  deinit {",
+    "    if comptime (build.release) { const left = note(2); }",
+    "  }",
+    "}",
+    "function early(): i32 {",
+    "  if comptime (!build.release) return note(10);",
+    "  else return note(3);",
+    "}",
+    "function main(): i32 {",
+    "  const page = new Page();",
+    "  if comptime (build.release) {",
+    "    const sink = new Sink(4);",
+    "    return sink.put(Entry({ level: note(5) })) + run((): i32 => { return note(6); });",
+    "  } else if comptime (!build.release) {",
+    "    const sink = new Sink(11);",
+    "    return sink.put(Entry({ level: note(12) })) + run((): i32 => { return note(13); }) + early();",
+    "  } else {",
+    "    return note(7);",
+    "  }",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(main, source);
+  const metadata = spawnSync(driver, ["metadata", main], { encoding: "utf8" });
+  assert.equal(metadata.status, 0, metadata.stderr);
+  type Site = { offset: number; end: number };
+  const document = JSON.parse(metadata.stdout) as { modules: Array<{ path: string; calls: Site[]; structLiterals: Site[] }> };
+  const written = document.modules.find((module) => module.path === realpathSync(main))!;
+  const textsOf = (sites: Site[]) => sites.map((site) => source.slice(site.offset, site.end)).sort();
+  assert.deepEqual(textsOf(written.calls), [
+    "((): i32 => { return note(13); })",
+    "(10)",
+    "(12)",
+    "(13)",
+    "(Entry({ level: note(12) }))",
+    "new Sink(11)",
+  ]);
+  assert.deepEqual(textsOf(written.structLiterals), ["({ level: note(12) })"]);
+}, 300_000);
+
 test("reports parameter names in native program metadata", () => {
   const { directory, driver } = standaloneDriver();
   const project = resolve(directory, "metadata-parameter-names");
