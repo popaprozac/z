@@ -9473,6 +9473,13 @@ function main(): i32 {
       ["@thread(main)\nclass T<Base: AppKit.NSControl> extends Base {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}"
         + "\n@thread(main)\nfunction use(in view: AppKit.NSView): boolean { return view instanceof T<AppKit.NSBox>; }",
         'AppKit.NSBox does not satisfy AppKit.NSControl for Base in "T"'],
+      // NSView marks its own designated initializers, so the `init` of
+      // NSResponder isn't one for it; each instance asks its own superclass.
+      ["@thread(main)\nclass T extends AppKit.NSView {\n  constructor() { super.init(); }\n}",
+        "error[Z0814]: superclass construction requires an imported designated `init` method returning instancetype; AppKit.NSView has `initWithFrame:`"],
+      ["@thread(main)\nclass T<Base: AppKit.NSResponder> extends Base {\n  constructor() { super.init(); }\n}"
+        + "\n@thread(main)\nfunction use(): void { const t = new T<AppKit.NSView>(); }",
+        "method returning instancetype; AppKit.NSView has `initWithFrame:`"],
       // Z traits on such a class: Objective-C protocols still wait, and a
       // trait that isn't bound to the main thread can't hold its objects.
       ["@thread(main)\nclass T extends AppKit.NSView implements AppKit.NSWindowDelegate {\n  constructor() { super.initWithFrame(AppKit.NSMakeRect(0, 0, 1, 1)); }\n}",

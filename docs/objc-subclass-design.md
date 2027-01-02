@@ -145,7 +145,9 @@ or enable arbitrary optional calls on Objective-C objects.
 ## Construction and restrictions
 
 An explicit `constructor` begins with exactly one direct superclass designated
-initializer. Its arguments cannot refer to `this` or `super`. After that call,
+initializer. A class that marks its own no longer offers the ones it inherits:
+a subclass of `NSView` calls `super.initWithFrame(...)`, not the `super.init()`
+of `NSResponder`. The call's arguments cannot refer to `this` or `super`. After it,
 ordinary native property assignments and synchronous calls are available.
 Constructor arguments accept scalars, enums, plain native records (including
 `NSRect`), and concrete imported Objective-C references by value. Native reference

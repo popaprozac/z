@@ -424,8 +424,59 @@ function firstSuperclassCall(
     aggregate.line, aggregate.column);
 }
 
+// The designated initializers a subclass of `baseName` may call: those of the
+// nearest class that marks any. That class no longer offers the ones it
+// inherits, as `NSView` doesn't offer the `init` of `NSResponder`. Empty where
+// a nearer class adds initializers without marking any: nobody knows then. One
+// that an ancestor has too, or a repeated protocol such as `NSCoding`, adds
+// nothing.
+function designatedInitializers(
+  in modules: Array<ResolvedModule>, moduleIndex: usize, in baseName: String
+): Array<String> {
+  let selectors = Array<String>();
+  let added = Array<String>();
+  let current = copy baseName;
+  while (current.byteLength > 0) {
+    const location = match (typeSymbolLocation(modules, moduleIndex, current)) {
+      some(value) => value;
+      none => return Array<String>();
+    };
+    let own = Array<String>();
+    let marked = Array<String>();
+    match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
+      some(signature) => {
+        for (const method of signature.methods) {
+          if (method.staticMethod || !nativeInitializerSelector(method.objectiveCSelector)) continue;
+          own.push(copy method.objectiveCSelector);
+          if (method.objectiveCDesignatedInitializer) marked.push(copy method.objectiveCSelector);
+        }
+        for (const method of signature.foreignObjCUnrepresentableMethods) {
+          if (method.staticMethod || !nativeInitializerSelector(method.objectiveCSelector)) continue;
+          own.push(copy method.objectiveCSelector);
+          if (method.objectiveCDesignatedInitializer) marked.push(copy method.objectiveCSelector);
+        }
+        current = rebaseTypeName(modules, location.moduleIndex, moduleIndex, signature.foreignObjCSuperName);
+      }
+      none => current = "";
+    }
+    let unknown = Array<String>();
+    for (const selector of added) {
+      let inherited = false;
+      for (const other of own) { if (other == selector) inherited = true; }
+      if (!inherited) unknown.push(copy selector);
+    }
+    if (selectors.length == 0) {
+      if (marked.length > 0) selectors = copy marked;
+      else for (const selector of own) { unknown.push(copy selector); }
+    }
+    added = copy unknown;
+  }
+  return added.length == 0 ? copy selectors : Array<String>();
+}
+
 function validateSuperclassCallContract(
-  in module: ParsedModule, in call: NativeSuperclassCallSite, in methods: Array<ModuleMethodSignature>
+  in module: ParsedModule, in call: NativeSuperclassCallSite, in methods: Array<ModuleMethodSignature>,
+  in baseName: String, in designated: Array<String>
 ): void throws ModuleResolveError {
   let selected = methods.length;
   let count: usize = 0;
@@ -445,9 +496,19 @@ function validateSuperclassCallContract(
   const method = view methods[selected];
   try requireNativeAvailability(module, method.objectiveCAvailability, method.objectiveCSelector, "", call.line, call.column);
   if (call.initializes) {
-    if (!nativeInitializerSelector(method.objectiveCSelector) || !method.objectiveCDesignatedInitializer
+    let offered = designated.length == 0;
+    let choices = "";
+    for (const selector of designated) {
+      if (selector == method.objectiveCSelector) offered = true;
+      for (const other of methods) {
+        const nullable = nullableTargetType(other.objectiveCNativeResultType);
+        if (other.objectiveCSelector != selector || nullable.byteLength > 0) continue;
+        choices = choices.byteLength == 0 ? `; ${baseName} has \`${selector}\`` : `${choices}, \`${selector}\``;
+      }
+    }
+    if (!offered || !nativeInitializerSelector(method.objectiveCSelector) || !method.objectiveCDesignatedInitializer
       || !method.objectiveCReturnsInstanceType) throw subclassError(module,
-      "superclass construction requires an imported designated `init` method returning instancetype",
+      `superclass construction requires an imported designated \`init\` method returning instancetype${choices}`,
       call.line, call.column);
     const nullableResult = nullableTargetType(method.objectiveCNativeResultType);
     if (nullableResult.byteLength > 0) throw subclassError(module,
@@ -604,6 +665,7 @@ export function validateNativeObjCSubclassDeclaration(
       "`extends` must name an imported Objective-C class; ordinary Z inheritance is not supported", base.line, base.column);
   }
   const methods = try nativeObjCSubclassInheritedMethods(module, modules, moduleIndex, aggregate, base.name);
+  const designated = designatedInitializers(modules, moduleIndex, base.name);
   for (const method of aggregate.methods) {
     if (method.objectiveCSelector.byteLength == 0) continue;
     let found = false;
@@ -621,7 +683,7 @@ export function validateNativeObjCSubclassDeclaration(
     }
   }
   for (const call of superclassCalls) {
-    try validateSuperclassCallContract(module, call, methods);
+    try validateSuperclassCallContract(module, call, methods, base.name, designated);
   }
 }
 
