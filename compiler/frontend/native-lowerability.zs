@@ -38,7 +38,7 @@ import {
   nullableTargetType,
   stringStartsWith,
 } from "./semantic-type-shapes.zs";
-import { typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
+import { substituteGenericType, typeArgumentBindings, typeHasCleanup, typeIsNativeFormattable, typeIsNativeObjCReference, typeIsThreadTransferable } from "./semantic-type-ownership.zs";
 import { channelTypeKind, programUsesChannels } from "./channel-shapes.zs";
 import { declaredMethodName } from "./semantic-overloads.zs";
 import { expressionResolutionIndex, iteratorStepKey, staticMethodValueAt } from "./semantic-evidence.zs";
@@ -3197,6 +3197,43 @@ function validateNativeBody(
   }
 }
 
+// An instance of a declared generic type, by the rules of an ordinary one: an
+// object is a counted reference, and a struct needs storage for its fields
+// with the type arguments in place.
+function genericAggregateFrameStorageSupported(
+  in modules: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in name: String,
+  in visiting: Array<String>
+): boolean {
+  const generic = match (genericTypeShape(name)) {
+    some(shape) => shape;
+    none => return false;
+  };
+  const location = match (typeSymbolLocation(graph.modules, moduleIndex, generic.base)) {
+    some(found) => found;
+    none => return false;
+  };
+  const identity = `${moduleIndex}:${name}`;
+  for (const seen of visiting) { if (seen == identity) return true; }
+  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  return match (in symbol.typeSignature) {
+    some(signature) => {
+      if (signature.foreignKind.byteLength != 0) return false;
+      if (symbol.kind == ModuleSymbolKind.classSymbol) return true;
+      if (symbol.kind != ModuleSymbolKind.structSymbol) return false;
+      let next = copy visiting;
+      next.push(identity);
+      const bindings = typeArgumentBindings(graph.modules, moduleIndex, location.moduleIndex,
+        signature.typeParameters, generic.arguments);
+      for (const field of signature.fields) {
+        const fieldType = substituteGenericType(field.typeName, bindings);
+        if (!nativeYieldFrameStorageSupported(modules, graph, location.moduleIndex, fieldType, next)) return false;
+      }
+      select true;
+    }
+    none => false;
+  };
+}
+
 function nativeYieldFrameStorageSupported(
   in modules: Array<ParsedModule>, in graph: ModuleGraph, moduleIndex: usize, in name: String,
   in visiting: Array<String>
@@ -3249,7 +3286,9 @@ function nativeYieldFrameStorageSupported(
         && generic.base != "AsyncGenerator") {
         if (parsedModule >= modules.length) return false;
         const channelKind = channelTypeKind(modules[parsedModule].program, generic.base);
-        if (channelKind.byteLength == 0) return false;
+        if (channelKind.byteLength == 0) {
+          return genericAggregateFrameStorageSupported(modules, graph, moduleIndex, name, visiting);
+        }
       }
       let argumentIndex: usize = 0;
       for (const argument of generic.arguments) {
