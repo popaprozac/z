@@ -27,7 +27,7 @@ import {
   statementFirstTierTailAwaitCount, statementIsFirstTierAwaitLocal,
   statementIsFirstTierPlacedAwaitLocal,
 } from "./native-tail-match-shape.zs";
-import { isThreadSpawnCall, asyncClosureRefusal, callWritesStruct, closureExpressionBody, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, workerHops, functionAwaitsStreamStep, functionAwaitsInArguments, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine, expressionTreeIsSchedulerYieldAwait } from "./async-yield-shape.zs";
+import { isThreadSpawnCall, asyncClosureRefusal, FrameRefusal, framedStatements, spawnedClosureOffsets, asyncClosureBodyRunsAsFrame, asyncClosureFrameHoldsBody, statementHoistedScopes, statementRunsValueScope, closureOwnedStatements, hopCapturesReceiver, mainPlacementThreadNames, nestedClosureMainTask, normalizeMainHops, normalizeMainPlacements, normalizeWorkerHops, functionAwaitsStreamStep, functionAwaitsInArguments, functionRunsMatchPrelude, functionContainsFrameDelay, functionContainsFrameSpawn, functionContainsNamedScope, functionSpawnsTask, functionUsesGeneralFrame, functionUsesYieldFrame, generalFrameRejection, isFrameSchedulerYield, isImportedStandardBinding, mainAffineUsesGeneralFrame, waitsInStraightLine, expressionTreeIsSchedulerYieldAwait } from "./async-yield-shape.zs";
 import { holdsAsyncClosure, scopeAsyncClosures, scopeStatements, returnAfterWait } from "./waiting-blocks.zs";
 import {
   fixedArrayShape,
@@ -1136,18 +1136,16 @@ function declaredLocalType(in graph: ModuleGraph, moduleIndex: usize, offset: us
 }
 
 // The workers in a body that lowering does not lift into a frame: those that
-// capture a `TaskScope`, and all in generic code.
+// capture a `TaskScope`.
 function unliftedClosures(
   in graph: ModuleGraph, moduleIndex: usize, in body: StatementArena, in parameters: Array<Parameter>,
-  in threadNames: Array<String>, generic: boolean
+  in threadNames: Array<String>
 ): Array<usize> {
   const captures = scopeCapturingClosures(graph, moduleIndex, parameters);
   let unlifted = Array<usize>();
   const workers = spawnedClosureOffsets(body, threadNames);
   for (const worker of workers) {
-    let kept = generic;
-    for (const offset of captures) { if (offset == worker) kept = true; }
-    if (kept) unlifted.push(worker);
+    for (const offset of captures) { if (offset == worker) unlifted.push(worker); }
   }
   return unlifted;
 }
@@ -2923,8 +2921,7 @@ function validateNativeBody(
   in typeParameters: Array<String>,
   scopeStart: usize,
   in parameters: Array<Parameter>,
-  frameScopes: boolean,
-  generic: boolean
+  frameScopes: boolean
 ): void throws ModuleResolveError {
   try validateNativeThreadBlockCaptures(path, moduleIndex, modules, graph, body, scopeStart, parameters);
   const armValues = matchArmValueStatements(body);
@@ -2932,7 +2929,7 @@ function validateNativeBody(
   let framed = Array<boolean>();
   if (parsedModule < modules.length) {
     const threadNames = mainPlacementThreadNames(modules[parsedModule].program);
-    const unlifted = unliftedClosures(graph, moduleIndex, body, parameters, threadNames, generic);
+    const unlifted = unliftedClosures(graph, moduleIndex, body, parameters, threadNames);
     framed = framedStatements(modules[parsedModule].program, body, frameScopes, unlifted);
   }
   let statementIndex: usize = 0;
@@ -3908,17 +3905,32 @@ function validateGeneralFrameStorage(
   }
 }
 
-// An async block closure runs as a frame of its own, and lowering lifts none
-// that is written in generic code yet. A worker block keeps its own tier.
-function refuseGenericAsyncBlocks(in path: String, in body: StatementArena): void throws ModuleResolveError {
+function refuseUnliftedAsyncClosures(
+  in path: String, moduleIndex: usize, in modules: Array<ParsedModule>, in graph: ModuleGraph, in body: StatementArena
+): void throws ModuleResolveError {
+  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
+  if (parsedModule >= modules.length) return;
+  try refuseUnframedAsyncClosures(path, moduleIndex, graph, modules[parsedModule].program, body);
+}
+
+// An async closure that runs as a frame of its own is lifted only when the
+// general frame holds its body, so one it cannot hold is refused as a
+// suspending function's body is. A worker block keeps its own tier.
+function refuseUnframedAsyncClosures(
+  in path: String, moduleIndex: usize, in graph: ModuleGraph, in program: Program, in body: StatementArena
+): void throws ModuleResolveError {
   for (const statement of body.nodes) {
-    try refuseGenericAsyncBlocksIn(path, statement.expression);
-    try refuseGenericAsyncBlocksIn(path, statement.secondExpression);
+    try refuseUnframedAsyncClosuresIn(path, moduleIndex, graph, program, body, statement.expression);
+    try refuseUnframedAsyncClosuresIn(path, moduleIndex, graph, program, body, statement.secondExpression);
   }
 }
 
-function refuseGenericAsyncBlocksIn(
+function refuseUnframedAsyncClosuresIn(
   in path: String,
+  moduleIndex: usize,
+  in graph: ModuleGraph,
+  in program: Program,
+  in body: StatementArena,
   in syntax: Option<ExpressionSyntax>
 ): void throws ModuleResolveError {
   match (in syntax) {
@@ -3935,92 +3947,17 @@ function refuseGenericAsyncBlocksIn(
         while (closure < tree.nodes.length) {
           const node = view tree.nodes[closure];
           closure = closure + 1;
-          if (node.kind != ExpressionKind.closureExpression || node.labels.length < 4
-            || node.labels[2] != "block" || node.labels[3] != "async" || node.statements.length == 0) continue;
-          let worker = false;
-          for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
-          if (worker) continue;
-          throw loweringBoundary(path, "Z0700",
-            "an async block closure in generic code is not executable in the native compiler yet",
-            node.line, node.column, 5);
-        }
-      }
-      none => {}
-    }
-    none => {}
-  }
-}
-
-function refuseUnliftedAsyncClosures(
-  in path: String, moduleIndex: usize, in modules: Array<ParsedModule>, in graph: ModuleGraph, in body: StatementArena,
-  generic: boolean
-): void throws ModuleResolveError {
-  if (generic) try refuseGenericAsyncBlocks(path, body);
-  const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
-  if (parsedModule >= modules.length) return;
-  try refuseUnframedAsyncClosures(path, moduleIndex, graph, modules[parsedModule].program, body, generic);
-}
-
-// An async closure that runs as a frame of its own is lifted only when the
-// general frame holds its body, and never in generic code, so one it cannot
-// hold is refused as a suspending function's body is. A worker block keeps
-// its own tier.
-function refuseUnframedAsyncClosures(
-  in path: String, moduleIndex: usize, in graph: ModuleGraph, in program: Program, in body: StatementArena,
-  generic: boolean
-): void throws ModuleResolveError {
-  for (const statement of body.nodes) {
-    try refuseUnframedAsyncClosuresIn(path, moduleIndex, graph, program, body, statement.expression, generic);
-    try refuseUnframedAsyncClosuresIn(path, moduleIndex, graph, program, body, statement.secondExpression, generic);
-  }
-}
-
-function refuseUnframedAsyncClosuresIn(
-  in path: String,
-  moduleIndex: usize,
-  in graph: ModuleGraph,
-  in program: Program,
-  in body: StatementArena,
-  in syntax: Option<ExpressionSyntax>,
-  generic: boolean
-): void throws ModuleResolveError {
-  match (in syntax) {
-    some(expression) => match (in expression.tree) {
-      some(tree) => {
-        let workers = Array<usize>();
-        // A worker that is only a call holds what it lends until the call is done.
-        let calling = Array<usize>();
-        const spawnNames = generic ? mainPlacementThreadNames(program) : Array<String>();
-        let index: usize = 0;
-        while (index < tree.nodes.length) {
-          const worker = threadSpawnBlockClosure(tree, index);
-          if (worker < tree.nodes.length) workers.push(worker);
-          if (generic && isThreadSpawnCall(tree, index, spawnNames) && tree.nodes[index].children.length == 2) {
-            calling.push(tree.nodes[index].children[1]);
-          }
-          index = index + 1;
-        }
-        let closure: usize = 0;
-        while (closure < tree.nodes.length) {
-          const node = view tree.nodes[closure];
-          closure = closure + 1;
           if (node.kind != ExpressionKind.closureExpression) continue;
           for (const held of node.statements) {
             if (statementContainsYield(body, held)) throw loweringBoundary(path, "Z0700",
               "a closure that yields is not executable in the native compiler yet; write a generator function",
               node.line, node.column, 1);
           }
-          let calls = false;
-          for (const candidate of calling) { if (candidate == closure - 1) calls = true; }
-          if (!asyncClosureBodyRunsAsFrame(tree, closure - 1)
-            && !(generic && !calls && closureLendsMadeValue(graph, moduleIndex, tree, closure - 1))) continue;
+          if (!asyncClosureBodyRunsAsFrame(tree, closure - 1)) continue;
           try refuseStoredBorrowingClosures(path, moduleIndex, graph, body, node.statements);
           let worker = false;
           for (const candidate of workers) { if (candidate == closure - 1) worker = true; }
           if (worker) continue;
-          if (generic) throw loweringBoundary(path, "Z0700",
-            "a suspending async closure in generic code is not executable in the native compiler yet",
-            node.line, node.column, 5);
           if (asyncClosureFrameHoldsBody(program, body, tree, closure - 1)) continue;
           let scoped = copy body;
           const threadNames = mainPlacementThreadNames(program);
@@ -4036,30 +3973,6 @@ function refuseUnframedAsyncClosuresIn(
     }
     none => {}
   }
-}
-
-// Whether the call that an async expression closure awaits is lent a struct
-// written there, or a Slice: the closure needs a frame to keep it in.
-function closureLendsMadeValue(in graph: ModuleGraph, moduleIndex: usize, in tree: ExpressionTree, closure: usize): boolean {
-  if (tree.nodes[closure].labels.length < 4 || tree.nodes[closure].labels[3] != "async"
-    || tree.nodes[closure].labels[2] != "expression") return false;
-  let call = closureExpressionBody(tree, closure);
-  while ((tree.nodes[call].kind == ExpressionKind.awaitExpression || tree.nodes[call].kind == ExpressionKind.tryExpression)
-    && tree.nodes[call].children.length == 1) {
-    call = tree.nodes[call].children[0];
-  }
-  for (const resolution of graph.modules[moduleIndex].semanticEvidence.callResolutions) {
-    if (resolution.offset != tree.nodes[call].offset || !resolution.asynchronous) continue;
-    let argument: usize = 1;
-    while (argument < tree.nodes[call].children.length && argument <= resolution.parameterTypes.length
-      && argument <= resolution.parameterModes.length) {
-      const taken = transparentTypeName(graph.modules, moduleIndex, resolution.parameterTypes[argument - 1]);
-      if (resolution.parameterModes[argument - 1] == "in"
-        && (callWritesStruct(tree, tree.nodes[call].children[argument]) || typeUsesGeneric(taken, "Slice"))) return true;
-      argument = argument + 1;
-    }
-  }
-  return false;
 }
 
 // Whether `name` is a view that a frame can keep: a pointer to a value that
@@ -4107,7 +4020,7 @@ export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph:
     let index: usize = 0;
     while (index < modules[moduleIndex].program.functions.length) {
       match (scopedBody(graph, inGraph, modules[moduleIndex].program, modules[moduleIndex].program.functions[index],
-        false, modules[moduleIndex].program.functions[index].typeParameters.length > 0)) {
+        false)) {
         some(body) => modules[moduleIndex].program.functions[index].body = body;
         none => {}
       }
@@ -4123,10 +4036,8 @@ export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph:
     while (index < modules[moduleIndex].program.aggregates.length) {
       let member: usize = 0;
       while (member < modules[moduleIndex].program.aggregates[index].methods.length) {
-        const generic = modules[moduleIndex].program.aggregates[index].typeParameters.length > 0
-          || modules[moduleIndex].program.aggregates[index].methods[member].typeParameters.length > 0;
         match (scopedBody(graph, inGraph, modules[moduleIndex].program,
-          modules[moduleIndex].program.aggregates[index].methods[member], true, generic)) {
+          modules[moduleIndex].program.aggregates[index].methods[member], true)) {
           some(body) => modules[moduleIndex].program.aggregates[index].methods[member].body = body;
           none => {}
         }
@@ -4145,8 +4056,7 @@ export function scopeWaitingBlocks(inout modules: Array<ParsedModule>, in graph:
           let body = copy modules[moduleIndex].program.aggregates[index].constructors[member].body;
           let changed = returnAfterWaits(graph, inGraph, modules[moduleIndex].program, inout body);
           const unlifted = unliftedClosures(graph, inGraph, body,
-            modules[moduleIndex].program.aggregates[index].constructors[member].parameters, threadNames,
-            modules[moduleIndex].program.aggregates[index].typeParameters.length > 0);
+            modules[moduleIndex].program.aggregates[index].constructors[member].parameters, threadNames);
           if (scopeAsyncClosures(modules[moduleIndex].program, inout body, unlifted)) changed = true;
           if (changed) modules[moduleIndex].program.aggregates[index].constructors[member].body = body;
         }
@@ -4191,8 +4101,7 @@ function keepsWorker(
 // A body with its scopes, or none where it needs none or the frame can't hold
 // it with them either: the refusal is then about what the program wrote.
 function scopedBody(
-  in graph: ModuleGraph, inGraph: usize, in program: Program, in declaration: FunctionDeclaration, method: boolean,
-  generic: boolean
+  in graph: ModuleGraph, inGraph: usize, in program: Program, in declaration: FunctionDeclaration, method: boolean
 ): Option<StatementArena> {
   const waits = declaration.asynchronous
     && (method || declaration.name != "main" || mainRunsAsFrame(graph, inGraph, program, declaration));
@@ -4200,7 +4109,7 @@ function scopedBody(
   const threadNames = mainPlacementThreadNames(program);
   let body = copy declaration.body;
   let changed = returnAfterWaits(graph, inGraph, program, inout body);
-  const unlifted = unliftedClosures(graph, inGraph, body, declaration.parameters, threadNames, generic);
+  const unlifted = unliftedClosures(graph, inGraph, body, declaration.parameters, threadNames);
   if (scopeAsyncClosures(program, inout body, unlifted)) changed = true;
   if (waits) {
     let scoped = copy declaration;
@@ -4638,7 +4547,7 @@ function validateNativeFunction(
       declaration
     );
   const typeParameters = declaredTypeParameterNames(ownerTypeParameters, declaration.typeParameters);
-  try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, declaration.body, typeParameters.length > 0);
+  try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, declaration.body);
   if (!asynchronous) {
     let yields = false;
     for (const root of declaration.body.roots) {
@@ -4669,8 +4578,7 @@ function validateNativeFunction(
     typeParameters,
     declaration.offset,
     declaration.parameters,
-    yieldFrame || generalFrame || generalMain,
-    typeParameters.length > 0
+    yieldFrame || generalFrame || generalMain
   );
 }
 
@@ -4711,7 +4619,7 @@ function validateNativeAggregate(
       }
       none => {}
     }
-    try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, initializer.body, typeParameters.length > 0);
+    try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, initializer.body);
     // A closure's `return` leaves the closure, not the constructor.
     const closureOwned = closureOwnedStatements(initializer.body);
     let statementIndex: usize = 0;
@@ -4742,8 +4650,7 @@ function validateNativeAggregate(
       typeParameters,
       initializer.offset,
       initializer.parameters,
-      false,
-      typeParameters.length > 0
+      false
     );
   }
   for (const field of aggregate.fields) {
@@ -4758,22 +4665,10 @@ function validateNativeAggregate(
       typeParameters,
       0,
       Array<Parameter>(),
-      false,
-      typeParameters.length > 0
+      false
     );
   }
   const parsedModule = parsedModuleIndexForGraphModule(modules, graph, moduleIndex);
-  // Workers of a generic type's constructors and deinit are not lifted either.
-  if (parsedModule < modules.length && typeParameters.length > 0) {
-    const threadNames = mainPlacementThreadNames(modules[parsedModule].program);
-    for (const initializer of aggregate.constructors) {
-      try requireWorkerHopsLowered(path, graph, moduleIndex, initializer.body, threadNames, false);
-    }
-    match (in aggregate.deinitializer) {
-      some(deinitializer) => try requireWorkerHopsLowered(path, graph, moduleIndex, deinitializer.body, threadNames, false);
-      none => {}
-    }
-  }
   for (const method of aggregate.methods) {
     if (parsedModule < modules.length) {
       // A method runs on thread.main by its own `@thread(main)`, or by its
@@ -4796,7 +4691,7 @@ function validateNativeAggregate(
   }
   match (in aggregate.deinitializer) {
     some(deinitializer) => {
-      try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, deinitializer.body, typeParameters.length > 0);
+      try refuseUnliftedAsyncClosures(path, moduleIndex, modules, graph, deinitializer.body);
       try validateNativeBody(
         path,
         moduleIndex,
@@ -4808,8 +4703,7 @@ function validateNativeAggregate(
         typeParameters,
         deinitializer.offset,
         Array<Parameter>(),
-        false,
-        typeParameters.length > 0
+        false
       );
     }
     none => {}
@@ -4905,14 +4799,7 @@ function validateNormalizedNativeFunction(
       "`task` on a `@thread(main)` call inside a closure nested in a worker is not executable in the native compiler yet; write it directly in the thread.spawn closure",
       declaration.body.nodes[nestedTask].line, declaration.body.nodes[nestedTask].column, 4);
   }
-  const generic = ownerTypeParameters.length > 0 || declaration.typeParameters.length > 0;
-  if (generic) {
-    try requireWorkerHopsLowered(path, graph, graphModuleIndex, declaration.body, threadNames, mainAffine);
-  }
-  // A generic type's methods and generic methods hop, but lowering does not
-  // lift their workers.
-  const lifts = owner.byteLength == 0 || !generic;
-  if (mainAffine && lifts && graphModuleIndex < graph.modules.length) {
+  if (mainAffine && graphModuleIndex < graph.modules.length) {
     let asyncCallOffsets = Array<usize>();
     for (const resolution of graph.modules[graphModuleIndex].semanticEvidence.callResolutions) {
       if (resolution.asynchronous) asyncCallOffsets.push(resolution.offset);
@@ -4929,7 +4816,7 @@ function validateNormalizedNativeFunction(
   } else if (declaration.asynchronous && declaration.executorAffinity.byteLength == 0) {
     let hopped = copy declaration;
     const keptWorkers = scopeCapturingClosures(graph, graphModuleIndex, declaration.parameters);
-    const workersHop = lifts && normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
+    const workersHop = normalizeWorkerHops(inout hopped.body, threadNames, keptWorkers);
     const mainHops = normalizeMainHops(inout hopped.body, threadNames);
     if ((mainHops || workersHop) && !structHopCapturesReceiver(graph, graphModuleIndex, program, owner, hopped.body)) {
       try validateNativeFunction(path, graphModuleIndex, modules, graph, hopped, owner, ownerTypeParameters);
@@ -4937,38 +4824,6 @@ function validateNormalizedNativeFunction(
     }
   }
   try validateNativeFunction(path, graphModuleIndex, modules, graph, declaration, owner, ownerTypeParameters);
-}
-
-// A worker of generic code is not lifted into a frame. Its hops run through the
-// task that started it, which can make them only on thread.main, and only for a
-// call it awaits of a function.
-function requireWorkerHopsLowered(
-  in path: String,
-  in graph: ModuleGraph,
-  graphModuleIndex: usize,
-  in body: StatementArena,
-  in threadNames: Array<String>,
-  mainAffine: boolean
-): void throws ModuleResolveError {
-  if (graphModuleIndex >= graph.modules.length) return;
-  const evidence = view graph.modules[graphModuleIndex].semanticEvidence;
-  const hops = workerHops(body, threadNames);
-  for (const hop of hops) {
-    const found = evidence.callResolutionIndices.get(hop.callOffset);
-    // A field read has no resolution.
-    const resolution: usize = match (in found) {
-      some(index) => index;
-      none => evidence.callResolutions.length;
-    };
-    const callsFunction = resolution < evidence.callResolutions.length
-      && evidence.callResolutions[resolution].kind != "method"
-      && evidence.callResolutions[resolution].kind != "staticMethod";
-    if (mainAffine && !hop.spawned && callsFunction) continue;
-    const keywordLength: usize = hop.spawned ? 4 : 5;
-    throw loweringBoundary(path, "Z0700",
-      "a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic",
-      hop.line, hop.column, keywordLength);
-  }
 }
 
 // Whether a hop of a struct's method captures `this`, which lowering cannot

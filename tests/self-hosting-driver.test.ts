@@ -1751,6 +1751,13 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(genericClosureRun.status, 0, genericClosureRun.stderr);
   assert.equal(genericClosureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     "number\nstring\nclass\nmethod number\nmethod class\n");
+  // Async closures with a block body, and workers that wait or call main.
+  const genericClosures = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-async-closures.zs")], {
+    encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericClosures.status, 0, genericClosures.stderr);
+  assert.equal(genericClosures.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-generic-async-closures.txt"), "utf8"));
   // A throwing async function's `return await f()`, where f does not throw,
   // suspends on f and returns its value as the success: awaited directly, as
   // a stored callable, beside a branch that propagates, and as a method (once
@@ -1811,37 +1818,6 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   });
   assert.equal(genericSignatureRun.status, 0, genericSignatureRun.stderr);
   assert.equal(genericSignatureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "count 4\n");
-  // What a native async frame cannot do yet is a located error, in generic
-  // code too: an async block closure in a generic function or in a generic
-  // class's constructor (both once stopped with an internal compiler error).
-  const frameLimit = resolve(directory, "frame-limit.zs");
-  for (const [source, message] of [
-    [[
-      'import { TaskScope } from "std/async";',
-      'import { thread } from "std/thread";',
-      "@thread(main)\nfunction c<T>(tasks: TaskScope, value: T): void {",
-      "  const started = tasks.schedule(thread.main, async move (): void => {",
-      "    const kept = value;",
-      "  });",
-      "}",
-      "@thread(main)\nfunction main(): i32 { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
-    ], "5:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
-    [[
-      'import { delay } from "std/time";',
-      "class Box<T> {\n  value: T;\n  go: async () => i32;\n  constructor(value: T) {\n    this.value = move value;",
-      "    this.go = async move (): i32 => {",
-      "      await delay(1);",
-      "      return 2;",
-      "    };\n  }\n}",
-      'function main(): i32 { const box = new Box<String>("a"); return 0; }',
-    ], "7:15: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
-  ] as const) {
-    writeFileSync(frameLimit, `${source.join("\n")}\n`);
-    const rejection = spawnSync(driver, ["run", frameLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
-    assert.equal(rejection.status, 1, `${message}: ${rejection.stderr}`);
-    assert.ok(rejection.stderr.includes(`${frameLimit}:${message}`), rejection.stderr);
-    assert.doesNotMatch(rejection.stderr, /internal compiler error/);
-  }
   // A stored async closure whose body is `try await f()` passes on f's typed
   // error across the suspension, as a named async function does: directly,
   // with a capture, and wrapping a generic function value (once an internal
@@ -1904,8 +1880,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     ].join("\n"));
   }
   // A closure body the frame cannot run yet is refused as the same body is in
-  // a named function, as is one in generic code, which no frame lifts: located
-  // errors, never an internal compiler error.
+  // a named function, generic code included: located errors, never an internal
+  // compiler error.
   const awaitLimit = resolve(directory, "await-limit.zs");
   const one = "async function one(): i32 { return 1; }";
   for (const [source, location, message] of [
@@ -1931,20 +1907,14 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
     [[
       one,
       "async function run(work: async () => i32): void { const value = await work(); }",
+      "async function pick(): async () => i32 { return one; }",
       "async function twice<T>(value: T): void {",
-      "  await run(async move () => (await one()) + 1);",
+      "  await run(async move (): i32 => {",
+      "    return 1 + await (await pick())();",
+      "  });",
       "}",
       "async function main(): i32 { await twice<i32>(1); return 0; }",
-    ], "4:13", "a suspending async closure in generic code is not executable in the native compiler yet"],
-    [[
-      "struct Point { x: i32; }",
-      "async function read(in point: Point): i32 { return point.x; }",
-      "async function twice<T>(value: T): i32 {",
-      "  const once = async (): i32 => await read(Point({ x: 2 }));",
-      "  return await once();",
-      "}",
-      "async function main(): i32 { return await twice<i32>(1); }",
-    ], "4:16", "a suspending async closure in generic code is not executable in the native compiler yet"],
+    ], "6:23", "an `await` for the function to call is not executable in the native compiler yet; bind its value to a const first"],
   ] as const) {
     writeFileSync(awaitLimit, `${source.join("\n")}\n`);
     const rejection = spawnSync(driver, ["run", awaitLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -17778,16 +17748,6 @@ test("checks and runs overloaded functions through the standalone native driver"
     [['import { AsyncGenerator } from "std/iteration";', "class Box {", "  count: i32;",
       "  async function each(): AsyncGenerator<i32> { yield this.count; }", "}", "function main(): i32 { return 0; }"].join("\n"),
       [':4:9: error[Z0700]: generator method "each" is not executable in the native compiler yet; write a generator function that takes the value as a parameter']],
-    // A worker that can't hand its main-only call to thread.main yet.
-    ...([
-      ["async function run<T>(value: T): i32 {", "return await thread.spawn(async (): i32 => await where());", "}",
-        ":5:46: error[Z0700]: a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic"],
-      ["class Box<T> { value: T; constructor(value: T) { this.value = move value;",
-        "const worker = thread.spawn(async (): i32 => await where());", "} }",
-        ":5:48: error[Z0700]: a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic"],
-    ] as const).map(([owner, worker, end, error]): [string, string[]] =>
-      [['import { thread } from "std/thread";', "@thread(main)", "async function where(): i32 { return 1; }", owner,
-        `  ${worker}`, end, "function main(): i32 { return 0; }"].join("\n"), [error]]),
     // A main-only call or read through a value that threads can't share.
     ...([
       ["async function run(): i32 { return await this.add(); }", "", ":5:44: error[Z0704]: `this` of type Counter cannot cross to thread.main"],

@@ -30429,13 +30429,14 @@ function liftedWorkerName(in arena: StatementArena, in statements: Array<usize>)
   return `__z_worker_${arena.nodes[statements[0]].offset}`;
 }
 
-function programLiftsWorker(in program: Program, in arena: StatementArena, in statements: Array<usize>): boolean {
-  const name = liftedWorkerName(arena, statements);
-  if (name.byteLength == 0) return false;
-  for (const declaration of program.functions) {
-    if (declaration.name == name) return true;
+// The function lifted from the closure at `offset`; none has the count of all.
+function liftedFunctionIndex(in program: Program, offset: usize): usize {
+  let index: usize = 0;
+  while (index < program.functions.length) {
+    if (offset != 0 && program.functions[index].liftedFromOffset == offset) return index;
+    index = index + 1;
   }
-  return false;
+  return index;
 }
 
 // `thread.spawn(async () => { ... })`: the body becomes a general frame of its
@@ -31093,10 +31094,8 @@ function lowerLiftedOperationAwait(
   closure: usize,
   inout output: Array<LoweredExpression>
 ): usize throws String {
-  const operationName = liftedOperationName(tree.nodes[closure].offset);
-  const closureName = liftedClosureName(tree.nodes[closure].offset);
   for (const declaration of program.functions) {
-    if (declaration.name != operationName && declaration.name != closureName) continue;
+    if (declaration.liftedFromOffset != tree.nodes[closure].offset) continue;
     const name = copy declaration.name;
     const functionType = try liftedOperationFunctionType(program, importedTypes, declaration);
     let arguments = Array<usize>();
@@ -31134,11 +31133,11 @@ function lowerLiftedOperationAwait(
     }
     return pushExpression(inout output, LoweredExpressionKind.asyncFunctionAwait, callableIdentity, children, labels);
   }
-  throw "native block-bodied async closures cannot yet capture without `move`, place work on an executor, or be written in generic code";
+  throw "native block-bodied async closures cannot yet capture without `move` or place work on an executor";
 }
 
 // A frame keeps a struct written in an awaited call until the call is done. A
-// worker without one, as in generic code, holds it as a plain call does.
+// worker without one, as when it captures a `TaskScope`, holds it as a plain call does.
 function holdLentStructs(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -31182,18 +31181,11 @@ function attachLiftedWorker(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
   in evidence: ModuleSemanticEvidence,
-  in arena: StatementArena,
   in ownerName: String,
   expressionIndex: usize,
   inout expressions: Array<LoweredExpression>
 ): void throws String {
-  const sourceStatements = copy expressions[expressionIndex].statements;
-  const name = liftedWorkerName(arena, sourceStatements);
-  let closureOffset: usize = 0;
-  for (const declaration of program.functions) {
-    if (declaration.name == name) closureOffset = declaration.liftedFromOffset;
-  }
-  if (closureOffset == 0) throw "native async worker frame lost its lifted declaration";
+  const closureOffset = expressions[expressionIndex].closureSourceOffset;
   const captures = try liftedWorkerCaptures(program, importedTypes, evidence, ownerName, closureOffset);
   for (const capture of captures) {
     expressions[expressionIndex].labels.push(copy capture.name);
@@ -31203,7 +31195,7 @@ function attachLiftedWorker(
   }
   expressions[expressionIndex].statements = Array<usize>();
   expressions[expressionIndex].labels[0] = "lowered-block";
-  expressions[expressionIndex].workerFrameName = name;
+  expressions[expressionIndex].workerFrameName = copy program.functions[liftedFunctionIndex(program, closureOffset)].name;
 }
 
 function mainHopName(offset: usize): String {
@@ -32340,9 +32332,9 @@ function completeNativeClosureBlocks(
       expressions[expressionIndex].kind == LoweredExpressionKind.threadSpawn
       && expressions[expressionIndex].labels.length >= 6
       && expressions[expressionIndex].labels[0] == "block"
-      && programLiftsWorker(program, arena, expressions[expressionIndex].statements)
+      && liftedFunctionIndex(program, expressions[expressionIndex].closureSourceOffset) < program.functions.length
     ) {
-      try attachLiftedWorker(program, importedTypes, evidence, arena, ownerName, expressionIndex, inout expressions);
+      try attachLiftedWorker(program, importedTypes, evidence, ownerName, expressionIndex, inout expressions);
       try resolveThreadCaptureBindingOffsets(program, evidence, ownerName, closureUseOffset, expressionIndex, inout expressions);
       expressionIndex = expressionIndex + 1;
       continue;
@@ -40029,7 +40021,8 @@ function rewriteModuleCallTargets(
   while (index < lowered.expressions.length) {
     // A lifted worker frame is a module function too.
     const workerFrame = copy lowered.expressions[index].workerFrameName;
-    if (workerFrame.byteLength > 0
+    // A generic instance's already has its module's name.
+    if (workerFrame.byteLength > 0 && !stringStartsWith(workerFrame, "_z_function_")
       && functionNeedsNativeNamespace(program, collisionNames, moduleIndex, entryIndex, workerFrame)) {
       lowered.expressions[index].workerFrameName = emittedModuleFunctionName(moduleIndex, workerFrame);
     }
@@ -44678,13 +44671,47 @@ function lowerInstanceConstructor(
   in sourcePath: String,
   in sourceOwnerName: String,
   in emittedOwnerName: String,
-  in declaration: ConstructorDeclaration
+  in declaration: ConstructorDeclaration,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
 ): LoweredFunction throws String {
   if (useIndex < structInstances.length && structInstances[useIndex].checked) {
     const instance = view structInstances[useIndex].lifecycle;
-    return try lowerConstructor(program, importedTypes, instance, sourcePath, sourceOwnerName, emittedOwnerName, declaration);
+    return try lowerLiftingConstructor(program, importedTypes, instance, sourcePath, sourceOwnerName, emittedOwnerName,
+      declaration, nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
   }
-  return try lowerConstructor(program, importedTypes, moduleEvidence, sourcePath, sourceOwnerName, emittedOwnerName, declaration);
+  return try lowerLiftingConstructor(program, importedTypes, moduleEvidence, sourcePath, sourceOwnerName, emittedOwnerName,
+    declaration, nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
+}
+
+function lowerLiftingConstructor(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in sourcePath: String,
+  in sourceOwnerName: String,
+  in emittedOwnerName: String,
+  in declaration: ConstructorDeclaration,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
+): LoweredFunction throws String {
+  const ownerName = semanticMethodOwnerName(sourceOwnerName, declaration.name);
+  const instanceName = userMethodTarget(emittedOwnerName, declaration.name, "");
+  const lifted = try liftedInstanceClosures(program, importedTypes, evidence, declaration.body, ownerName, instanceName,
+    moduleIndex, inout functionTypes);
+  if (lifted.length == 0) {
+    return try lowerConstructor(program, importedTypes, evidence, sourcePath, sourceOwnerName, emittedOwnerName, declaration);
+  }
+  const placing = Array<FunctionDeclaration>();
+  const extended = try lowerInstanceLifts(program, importedTypes, evidence, lifted, placing, sourcePath, instanceName,
+    nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
+  return try lowerConstructor(extended, importedTypes, evidence, sourcePath, sourceOwnerName, emittedOwnerName, declaration);
 }
 
 function lowerInstanceDeinitializer(
@@ -44694,14 +44721,49 @@ function lowerInstanceDeinitializer(
   useIndex: usize,
   in moduleEvidence: ModuleSemanticEvidence,
   in sourcePath: String,
-  in ownerName: String,
-  in body: StatementArena
+  in sourceOwnerName: String,
+  in emittedOwnerName: String,
+  in body: StatementArena,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
 ): LoweredFunction throws String {
   if (useIndex < structInstances.length && structInstances[useIndex].checked) {
     const instance = view structInstances[useIndex].lifecycle;
-    return try lowerDeinitializer(program, importedTypes, instance, sourcePath, ownerName, body);
+    return try lowerLiftingDeinitializer(program, importedTypes, instance, sourcePath, sourceOwnerName, emittedOwnerName,
+      body, nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
   }
-  return try lowerDeinitializer(program, importedTypes, moduleEvidence, sourcePath, ownerName, body);
+  return try lowerLiftingDeinitializer(program, importedTypes, moduleEvidence, sourcePath, sourceOwnerName,
+    emittedOwnerName, body, nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
+}
+
+function lowerLiftingDeinitializer(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in sourcePath: String,
+  in sourceOwnerName: String,
+  in emittedOwnerName: String,
+  in body: StatementArena,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
+): LoweredFunction throws String {
+  const ownerName = semanticMethodOwnerName(sourceOwnerName, "deinit");
+  const instanceName = userMethodTarget(emittedOwnerName, "deinit", "");
+  const lifted = try liftedInstanceClosures(program, importedTypes, evidence, body, ownerName, instanceName,
+    moduleIndex, inout functionTypes);
+  if (lifted.length == 0) {
+    return try lowerDeinitializer(program, importedTypes, evidence, sourcePath, sourceOwnerName, body);
+  }
+  const placing = Array<FunctionDeclaration>();
+  const extended = try lowerInstanceLifts(program, importedTypes, evidence, lifted, placing, sourcePath, instanceName,
+    nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
+  return try lowerDeinitializer(extended, importedTypes, evidence, sourcePath, sourceOwnerName, body);
 }
 
 // A placed block that runs where it is becomes a block helper, like an
@@ -44775,9 +44837,84 @@ function lowerFreeFunction(
     "", LoweredTypeKind.voidType, ReceiverMode.none);
 }
 
+// The async closures and workers of a generic instance's body that run as
+// functions of their own. Each instance has its own, named after it.
+function liftedInstanceClosures(
+  in program: Program, in importedTypes: Array<LoweredImportedType>, in evidence: ModuleSemanticEvidence,
+  in body: StatementArena, in ownerName: String, in instanceName: String, moduleIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>
+): Array<FunctionDeclaration> throws String {
+  let lifted = Array<FunctionDeclaration>();
+  try collectLiftedWorkers(program, importedTypes, evidence, body, ownerName, inout lifted);
+  try collectLiftedOperations(program, importedTypes, evidence, body, ownerName, inout lifted);
+  let index: usize = 0;
+  while (index < lifted.length) {
+    if (isLiftedClosureBody(lifted[index])) {
+      const operationType = try liftedOperationFunctionType(program, importedTypes, lifted[index]);
+      if (!containsLoweredFunctionType(functionTypes, operationType.name)) functionTypes.push(operationType);
+    }
+    lifted[index].name = `${emittedModuleFunctionName(moduleIndex, lifted[index].name)}_${instanceName}`;
+    index = index + 1;
+  }
+  return lifted;
+}
+
+// Lowers what was lifted out of a generic instance's body, and the blocks that
+// it or the body (`placing`) runs on the main executor. Their types are the
+// instance's. Gives the program in which the body finds them all.
+function lowerInstanceLifts(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in lifted: Array<FunctionDeclaration>,
+  in placing: Array<FunctionDeclaration>,
+  in sourcePath: String,
+  in instanceName: String,
+  in nativeCExportNames: Array<String>,
+  moduleIndex: usize,
+  entryIndex: usize,
+  inout functionTypes: Array<LoweredFunctionType>,
+  inout functions: Array<LoweredFunction>
+): Program throws String {
+  const threadNames = mainPlacementThreadNames(program);
+  let extended = copy program;
+  for (const closure of lifted) {
+    extended.functions.push(copy closure);
+  }
+  let hops = Array<FunctionDeclaration>();
+  for (const source of placing) {
+    try collectMainHops(extended, importedTypes, evidence, source, threadNames, inout hops);
+  }
+  for (const source of lifted) {
+    try collectMainHops(extended, importedTypes, evidence, source, threadNames, inout hops);
+  }
+  // Then those written in a hop's callee.
+  let index: usize = 0;
+  while (index < hops.length) {
+    const nested = copy hops[index];
+    try collectMainHops(extended, importedTypes, evidence, nested, threadNames, inout hops);
+    index = index + 1;
+  }
+  let owned = copy lifted;
+  for (const hop of hops) {
+    let named = copy hop;
+    named.name = `${emittedModuleFunctionName(moduleIndex, hop.name)}_${instanceName}`;
+    const resolution = mainHopCallResolution(named);
+    try collectProgramAsyncCallFunctionType(program, importedTypes, resolution, inout functionTypes);
+    extended.functions.push(copy named);
+    owned.push(named);
+  }
+  for (const source of owned) {
+    let lowered = try lowerFunction(extended, importedTypes, evidence, source, source.name, sourcePath,
+      "", LoweredTypeKind.voidType, ReceiverMode.none);
+    rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout lowered);
+    functions.push(move lowered);
+  }
+  return extended;
+}
+
 // A generic instance's function or method. Its placed work hops to the main
-// executor as any other's does. Its hops carry the instance's own types, so
-// each instance lifts and lowers its own.
+// executor as any other's does.
 function lowerInstanceFunction(
   in program: Program,
   in importedTypes: Array<LoweredImportedType>,
@@ -44796,39 +44933,21 @@ function lowerInstanceFunction(
   inout functions: Array<LoweredFunction>
 ): LoweredFunction throws String {
   const threadNames = mainPlacementThreadNames(program);
+  const lifted = try liftedInstanceClosures(program, importedTypes, evidence, declaration.body, semanticOwnerName,
+    instanceName, moduleIndex, inout functionTypes);
   let hopped = copy declaration;
-  if (!declaration.asynchronous || !normalizeMainHops(inout hopped.body, threadNames)) {
+  let placing = Array<FunctionDeclaration>();
+  if (declaration.asynchronous && normalizeMainHops(inout hopped.body, threadNames)) {
+    let owner = copy hopped;
+    owner.name = copy semanticOwnerName;
+    placing.push(owner);
+  }
+  if (lifted.length == 0 && placing.length == 0) {
     return try lowerFunction(program, importedTypes, evidence, declaration, semanticOwnerName, sourcePath,
       receiverName, receiverKind, receiverSourceMode);
   }
-  let extended = copy program;
-  // The hops of the function itself, then those written in a hop's callee.
-  let owner = copy hopped;
-  owner.name = copy semanticOwnerName;
-  let hops = Array<FunctionDeclaration>(owner);
-  let hopIndex: usize = 0;
-  while (hopIndex < hops.length) {
-    const nested = copy hops[hopIndex];
-    try collectMainHops(program, importedTypes, evidence, nested, threadNames, inout hops);
-    hopIndex = hopIndex + 1;
-  }
-  hopIndex = 1;
-  while (hopIndex < hops.length) {
-    hops[hopIndex].name = `${emittedModuleFunctionName(moduleIndex, hops[hopIndex].name)}_${instanceName}`;
-    const resolution = mainHopCallResolution(hops[hopIndex]);
-    try collectProgramAsyncCallFunctionType(program, importedTypes, resolution, inout functionTypes);
-    extended.functions.push(copy hops[hopIndex]);
-    hopIndex = hopIndex + 1;
-  }
-  hopIndex = 1;
-  while (hopIndex < hops.length) {
-    const hop = view hops[hopIndex];
-    let loweredHop = try lowerFunction(extended, importedTypes, evidence, hop, hop.name, sourcePath,
-      "", LoweredTypeKind.voidType, ReceiverMode.none);
-    rewriteModuleCallTargets(program, nativeCExportNames, moduleIndex, entryIndex, inout loweredHop);
-    functions.push(move loweredHop);
-    hopIndex = hopIndex + 1;
-  }
+  const extended = try lowerInstanceLifts(program, importedTypes, evidence, lifted, placing, sourcePath, instanceName,
+    nativeCExportNames, moduleIndex, entryIndex, inout functionTypes, inout functions);
   return try lowerFunction(extended, importedTypes, evidence, hopped, semanticOwnerName, sourcePath,
     receiverName, receiverKind, receiverSourceMode);
 }
@@ -45093,11 +45212,12 @@ function appendLoweredProgram(
   // Async worker bodies that need frames lower as functions of their own.
   let lifted = Array<FunctionDeclaration>();
   for (const declaration of program.functions) {
+    if (declaration.typeParameters.length > 0) continue;
     try collectLiftedWorkers(program, liftingTypes, evidence, declaration.body, declaration.name, inout lifted);
     try collectLiftedOperations(program, liftingTypes, evidence, declaration.body, declaration.name, inout lifted);
   }
-  // A closure written in a method lifts the same way. A generic aggregate's
-  // methods are checked per instance, so theirs keep the earlier limit.
+  // A closure written in a method lifts the same way. Each generic instance
+  // lifts its own (lowerInstanceLifts).
   for (const aggregate of program.aggregates) {
     if (aggregate.typeParameters.length > 0) continue;
     for (const method of aggregate.methods) {
@@ -45870,7 +45990,12 @@ function appendLoweredProgramBody(
         sourcePath,
         aggregate.name,
         use.emittedName,
-        source
+        source,
+        nativeCExportNames,
+        moduleIndex,
+        entryIndex,
+        inout functionTypes,
+        inout functions
       );
       rewriteModuleCallTargets(
         program,
@@ -45916,7 +46041,13 @@ function appendLoweredProgramBody(
             evidence,
             sourcePath,
             aggregate.name,
-            source.body
+            use.emittedName,
+            source.body,
+            nativeCExportNames,
+            moduleIndex,
+            entryIndex,
+            inout functionTypes,
+            inout functions
           );
           loweredDeinitializer.name = `Z_${use.emittedName}___deinitializer`;
           rewriteModuleCallTargets(
