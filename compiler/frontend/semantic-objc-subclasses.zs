@@ -323,6 +323,10 @@ function validateOverrideContract(
   let blockParameter = false;
   for (const parameter of native.signature.parameterTypes) {
     match (nativeFunctionSignature(parameter)) { some(_) => blockParameter = true; none => {} }
+    // A caller in Z passes null, but any other may pass a pointer.
+    if (parameter == "null") throw subclassError(module,
+      `Objective-C selector "${native.objectiveCSelector}" takes an untyped pointer, which an override can't do yet`,
+      method.line, method.column);
   }
   if (native.objectiveCVariadic || blockParameter || native.signature.asynchronous) {
     throw subclassError(module,

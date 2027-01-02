@@ -1078,6 +1078,15 @@ try files.trashItemAtURL(url, resultingItemURL: out trashed);
 try files.trashItemAtURL(other, resultingItemURL: null);
 ```
 
+A `void *` that the header marks `nullable`, such as `contextInfo:`, takes only
+the literal `null`. So does a `nullable` selector, which also takes one. Z has no
+value for any other `void *`, nor for a `const void *`, and a method that takes
+one isn't available:
+
+```z
+operation.runOperationModalForWindow(window, delegate: null, didRunSelector: null, contextInfo: null);
+```
+
 Two rules choose between methods that are called alike once the error is gone:
 
 - A method that differs from another only by its error parameter replaces it, so

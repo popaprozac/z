@@ -6345,7 +6345,7 @@ function validateObjCMethodContract(
       const typed = match (in callback.selectorSignature) { some(_) => true; none => false; };
       if (callback.target.byteLength > 0 || typed) {
         selector = true;
-      } else if (native.nativeType == "SEL") {
+      } else if (native.typeName == "objc.Selector") {
         place = ContractPlace({ line: callback.line, column: callback.column });
         throw "a selector callback requires both target <parameter>; and an inline type @thread(main) (...) => ...;";
       } else {
@@ -6403,7 +6403,7 @@ function normalizedSelectorCallbacks(
       place = ContractPlace({ line: callback.line, column: callback.column });
       const selectorIndex = try contractParameterIndex(contract.parameters, callback.parameter);
       const selector = view declarations.objectiveCParameters[method.parameterStart + selectorIndex];
-      if (selector.nativeType != "SEL") throw `selector callback "${callback.parameter}" requires a native SEL parameter`;
+      if (selector.typeName != "objc.Selector") throw `selector callback "${callback.parameter}" requires a native SEL parameter`;
       if (callback.target.byteLength == 0 || !hasSignature) throw "a selector callback requires both target <parameter>; and an inline type @thread(main) (...) => ...;";
       if (callback.context.byteLength > 0 || callback.release.byteLength > 0 || callback.thread.byteLength > 0 || contract.asyncCallback.byteLength > 0) {
         throw "a selector callback cannot mix target/type with context, deinit, thread, or async projection facts; delivery is chosen by native registration";
@@ -6452,6 +6452,13 @@ function normalizedSelectorCallbacks(
   return result;
 }
 
+// `void * _Nullable`. A `const` one leads to bytes that another argument counts.
+function isNullableUntypedPointer(in nativeType: String): boolean {
+  if (!nativeSpellingHasWord(nativeType, "_Nullable")) return false;
+  const bare = bareNativeSpelling(nativeType);
+  return compactNativeType(bare) == "void*";
+}
+
 function normalizedObjCMethod(
   in declarations: RawForeignModuleDeclarations,
   in method: RawForeignObjCMethod,
@@ -6495,6 +6502,10 @@ function normalizedObjCMethod(
         }
       }
       none => {}
+    }
+    // Z has no value for an untyped pointer. The header says when null is one.
+    if (method.ownerKind == "interface" && raw.typeName.byteLength == 0 && isNullableUntypedPointer(raw.nativeType)) {
+      parameter.typeName = "null";
     }
     if (parameter.typeName.byteLength == 0) representable = false;
     parameters.push(move parameter);

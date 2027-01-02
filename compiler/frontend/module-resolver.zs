@@ -19978,6 +19978,12 @@ function inferExpressionNodeKind(
                   tree.nodes[argumentNodes[blockParameter]].kind == ExpressionKind.nullExpression
                   && nativeTypeIsNullableObjCBlock(method.objectiveCParameterNativeTypes[blockParameter])
                 ) callableSignature.parameterTypes[blockParameter] = `${nativeObjCObjectTypeName} | null`;
+                // So does a selector.
+                if (
+                  tree.nodes[argumentNodes[blockParameter]].kind == ExpressionKind.nullExpression
+                  && callableSignature.parameterTypes[blockParameter] == "objc.Selector"
+                  && nativePointerMayBeNull(method.objectiveCParameterNativeTypes[blockParameter])
+                ) callableSignature.parameterTypes[blockParameter] = "null";
                 // A pointer the method fills an object through takes it too,
                 // and then the method has nowhere to write.
                 if (

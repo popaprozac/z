@@ -441,7 +441,7 @@ function appendMethod(
   let at: usize = 0;
   for (const parameter of parameters) {
     const type_ = nodeType(header, classes, owner.className, parameter);
-    const protocols = protocolQualifiers(header.nodes[parameter].written);
+    const protocols = protocolQualifiers(header.nodes[parameter].written, type_);
     output.append("K");
     appendText(inout output, owner.kind);
     appendNumber(inout output, owner.index);
@@ -543,7 +543,7 @@ function appendProperty(
   appendText(inout output, ownership);
   appendText(inout output, type_.native);
   appendText(inout output, type_.name);
-  const protocols = protocolQualifiers(header.nodes[index].written);
+  const protocols = protocolQualifiers(header.nodes[index].written, type_);
   appendNames(inout output, protocols);
   appendSource(inout output, source);
   appendThread(inout output, inout header, index, file);
