@@ -6,7 +6,7 @@ import { normalizeForeignContracts, parseForeignContracts } from "../../compiler
 import { buildResolvedModules, parseModule } from "../../compiler/frontend/module-graph.zs";
 import { ParsedModule } from "../../compiler/frontend/module-symbols.zs";
 import { ModuleResolveError, ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
-import { attachForeignContracts, NativeForeignModuleContract } from "../../compiler/frontend/semantic-foreign.zs";
+import { attachForeignContracts, ForeignTypeSignatures, NativeForeignModuleContract } from "../../compiler/frontend/semantic-foreign.zs";
 import {
   prepareNativeObjCSubclassTypes, validateNativeObjCSubclassDeclarations,
 } from "../../compiler/frontend/semantic-objc-subclasses.zs";
@@ -115,7 +115,8 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
   foreignModules.push(NativeForeignModuleContract({
     modulePath: "probe.zs", cacheKey: "subclass-wire", dependencyPath: "", contracts: normalized,
   }));
-  match (attempt attachForeignContracts(parsedModules, foreignModules, inout resolved)) {
+  let signatures = Array<ForeignTypeSignatures>();
+  match (attempt attachForeignContracts(parsedModules, foreignModules, inout resolved, inout signatures)) {
     success => {}
     failure(error) => throw copy error.message;
   }
