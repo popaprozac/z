@@ -23,6 +23,7 @@ import { ParsedModule } from "./module-symbols.zs";
 import { typeMentionsParameter } from "./semantic-generic-inference.zs";
 import {
   ExpressionKind,
+  ExpressionSyntax,
   ExpressionTree,
   StatementArena,
   StatementKind,
@@ -36,6 +37,61 @@ export struct NativeClosureSignatureShape {
   returnType: String;
   errorType: String;
   threadContract: String;
+}
+
+// Whether a closure can fail, by its text: it has a `throws` clause, or a
+// `throw` or `try` of its own. A call that can fail is always written with
+// `try`, so this needs no check of its body.
+export function closureCanFail(in arena: StatementArena, in tree: ExpressionTree, closure: usize): boolean {
+  const node = view tree.nodes[closure];
+  if (node.labels.length > 1 && node.labels[1].byteLength > 0) return true;
+  for (const child of node.children) {
+    if (expressionCanFail(arena, tree, child)) return true;
+  }
+  for (const statement of node.statements) {
+    if (statementCanFail(arena, statement)) return true;
+  }
+  return false;
+}
+
+function expressionCanFail(in arena: StatementArena, in tree: ExpressionTree, index: usize): boolean {
+  const node = view tree.nodes[index];
+  if (node.kind == ExpressionKind.tryExpression) return true;
+  // What fails in a closure inside it, in a block placed on an executor that
+  // has its own `throws`, or in a scope under `attempt`, stays there.
+  if (node.kind == ExpressionKind.closureExpression) return false;
+  if (node.kind == ExpressionKind.executorPlacementExpression && node.labels.length > 1
+    && node.labels[1].byteLength > 0) return false;
+  if (node.kind == ExpressionKind.attemptExpression && node.children.length == 1
+    && tree.nodes[node.children[0]].kind == ExpressionKind.asyncScopeExpression) return false;
+  for (const child of node.children) {
+    if (expressionCanFail(arena, tree, child)) return true;
+  }
+  for (const statement of node.statements) {
+    if (statementCanFail(arena, statement)) return true;
+  }
+  return false;
+}
+
+function statementCanFail(in arena: StatementArena, index: usize): boolean {
+  const statement = view arena.nodes[index];
+  if (statement.kind == StatementKind.throwStatement || statement.kind == StatementKind.forTryAwaitStatement) return true;
+  if (syntaxCanFail(arena, statement.expression) || syntaxCanFail(arena, statement.secondExpression)) return true;
+  for (const child of statement.children) {
+    if (statementCanFail(arena, child)) return true;
+  }
+  return false;
+}
+
+function syntaxCanFail(in arena: StatementArena, in value: Option<ExpressionSyntax>): boolean {
+  match (in value) {
+    some(syntax) => match (in syntax.tree) {
+      some(tree) => return expressionCanFail(arena, tree, tree.root);
+      none => {}
+    }
+    none => {}
+  }
+  return false;
 }
 
 function copyBindings(in bindings: Array<String>): Array<String> {

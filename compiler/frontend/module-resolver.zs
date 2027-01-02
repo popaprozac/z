@@ -80,6 +80,7 @@ import {
   requireSettledExpressionType,
 } from "./semantic-call-contracts.zs";
 import {
+  closureCanFail,
   collectClosureExpressionCaptures,
   collectClosureStatementCaptures,
   nativeClosureFunctionType,
@@ -8751,6 +8752,11 @@ struct OverloadCandidate {
   generic: boolean;
   variadic: boolean;
   usesDefaults: boolean;
+  // Whether a closure that can fail is given where the parameter has no `throws`.
+  refusesClosure: boolean;
+  // For each argument, whether it is a closure that cannot fail, given where
+  // the parameter has `throws`.
+  addsThrows: Array<boolean>;
 }
 
 // Set while a call is checked against each member of an overload set: a
@@ -8804,6 +8810,7 @@ function overloadCandidateBeats(
   in second: OverloadCandidate,
   argumentCount: usize
 ): boolean {
+  if (first.refusesClosure != second.refusesClosure) return second.refusesClosure;
   let better = false;
   let argument: usize = 0;
   while (argument < first.ranks.length && argument < second.ranks.length) {
@@ -8823,7 +8830,16 @@ function overloadCandidateBeats(
     if (overloadBoundsSuperset(modules, moduleIndex, secondSignature, firstSignature)) return false;
   }
   if (first.variadic != second.variadic) return !first.variadic;
-  return !first.usesDefaults && second.usesDefaults;
+  if (first.usesDefaults != second.usesDefaults) return second.usesDefaults;
+  // Last, so it decides only what nothing else does.
+  let addsFewer = false;
+  argument = 0;
+  while (argument < first.addsThrows.length && argument < second.addsThrows.length) {
+    if (first.addsThrows[argument] && !second.addsThrows[argument]) return false;
+    if (!first.addsThrows[argument] && second.addsThrows[argument]) addsFewer = true;
+    argument = argument + 1;
+  }
+  return addsFewer;
 }
 
 function overloadNote(
@@ -9006,11 +9022,26 @@ function selectOverloadMember(
           notes.push(overloadNote(modules, owner, member.line, member.column, `${display} returns ${returned}, but ${wanted} is expected here`));
         } else {
           let ranks = Array<usize>();
+          let refusesClosure = false;
+          let addsThrows = Array<boolean>();
           let argument: usize = 0;
           while (argument < argumentNodes.length) {
             const parameterType = argument < parameterTypes.length ? copy parameterTypes[argument] : "";
             ranks.push(overloadArgumentRank(modules, moduleIndex, literals[argument], argumentTypes[argument],
               parameterType));
+            let adds = false;
+            if (literals[argument] == "closure") {
+              const canFail = closureCanFail(arena, tree, argumentNodes[argument]);
+              const functionType = transparentTypeName(modules, moduleIndex, parameterType);
+              match (nativeFunctionSignature(functionType)) {
+                some(signature) => {
+                  if (canFail && signature.errorType.byteLength == 0) refusesClosure = true;
+                  adds = !canFail && signature.errorType.byteLength > 0;
+                }
+                none => {}
+              }
+            }
+            addsThrows.push(adds);
             argument = argument + 1;
           }
           candidates.push(OverloadCandidate({
@@ -9020,6 +9051,8 @@ function selectOverloadMember(
             generic: member.callable.typeParameters.length > 0,
             variadic: member.callable.variadic,
             usesDefaults: argumentNodes.length < member.callable.parameterTypes.length,
+            refusesClosure,
+            addsThrows,
           }));
           notes.push(overloadNote(modules, owner, member.line, member.column, display));
         }
