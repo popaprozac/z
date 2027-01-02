@@ -29287,6 +29287,7 @@ function lowerValueArmStatement(
     // root (the root's own is the destination's) and a `match` value.
     let preludes = Array<usize>();
     let lowered: usize = 0;
+    const preludeStart = expressions.length;
     match (in arena.nodes[index].expression) {
       some(expression) => {
         try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context, index,
@@ -29295,6 +29296,8 @@ function lowerValueArmStatement(
           false, inout expressions, inout statements, inout preludes);
         try appendNestedMatchPreludes(program, importedTypes, evidence, arena, ownerName, context, index,
           true, expression, inout expressions, inout statements, inout preludes);
+        try completeNativeClosureBlocks(program, importedTypes, evidence, arena, ownerName, context,
+          preludeStart, inout expressions, inout statements);
         lowered = try lowerValueDestination(
           program,
           importedTypes,
@@ -35791,6 +35794,7 @@ function lowerStatementWithResult(
     if (selected == index) {
       // The selected value may itself come from a scope, which runs first.
       let selectPreludes = Array<usize>();
+      const selectStart = expressions.length;
       match (in arena.nodes[index].expression) {
         some(syntax) => {
           try appendScopeValuePreludes(program, importedTypes, evidence, arena, ownerName, context,
@@ -35805,6 +35809,8 @@ function lowerStatementWithResult(
         }
         none => {}
       }
+      try completeNativeClosureBlocks(program, importedTypes, evidence, arena, ownerName, context,
+        selectStart, inout expressions, inout statements);
       const loweredSelect = try lowerScopeSelect(program, importedTypes, evidence, arena, ownerName, context, index,
         false, inout expressions, inout statements);
       if (selectPreludes.length == 0) return loweredSelect;
@@ -35860,6 +35866,7 @@ function lowerStatementWithResult(
     }
   }
   let preludeRoots = Array<usize>();
+  const preludeStart = expressions.length;
   if (isFrameSchedulerYield(program, arena, index)) {
     const placeholder = appendMainDelayPlaceholder(inout statements);
     statements[placeholder].kind = LoweredStatementKind.schedulerYieldStatement;
@@ -35954,6 +35961,10 @@ function lowerStatementWithResult(
     }
     none => {}
   }
+  // What runs ahead of a statement was lowered before the statement's own
+  // values, whose closures `lowerStatementCore` completes.
+  try completeNativeClosureBlocks(program, importedTypes, evidence, arena, ownerName, context,
+    preludeStart, inout expressions, inout statements);
   if (preludeRoots.length == 0) {
     return try lowerStatementCore(
       program,

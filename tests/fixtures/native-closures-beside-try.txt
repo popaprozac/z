@@ -1,0 +1,8 @@
+abc
+4 and 3
+5 8 10 14 5
+operands 5
+taken 23
+left 19
+nested 14
+stops late 7
