@@ -106,7 +106,10 @@ function pointedName(in spelling: String): String {
     let next = skipSpaces(spelling, end);
     if (next + 1 < spelling.byteLength && spelling.byteAt(next) == 60 && spelling.byteAt(next + 1) != 62) {
       let close = next + 1;
-      while (close < spelling.byteLength && spelling.byteAt(close) != 62) {
+      let nested: usize = 0;
+      while (close < spelling.byteLength && (nested > 0 || spelling.byteAt(close) != 62)) {
+        if (spelling.byteAt(close) == 60) nested = nested + 1;
+        else if (spelling.byteAt(close) == 62) nested = nested - 1;
         close = close + 1;
       }
       if (close < spelling.byteLength) next = skipSpaces(spelling, close + 1);
@@ -365,7 +368,10 @@ export function objcType(
   // Only Swift tells a completion handler's `_Nullable_result` apart.
   const spelling = replacedWord(written, "_Nullable_result", "_Nullable");
   const resolved = replacedWord(canonical, "_Nullable_result", "_Nullable");
-  if (isSelector(spelling)) return ObjCType({ native: "SEL", name: "objc.Selector" });
+  if (isSelector(spelling)) {
+    const mayBeNull = parameter && nativeSpellingHasWord(spelling, "_Nullable");
+    return ObjCType({ native: mayBeNull ? "SEL _Nullable" : "SEL", name: "objc.Selector" });
+  }
   const marked = bridgedName(header.bridged, spelling);
   match (header.bridged.types.get(marked)) {
     some(found) => {
@@ -408,12 +414,16 @@ export function objcType(
   const name = valueName(header, spelling, parameter);
   if (name.byteLength > 0 || !alternative) return ObjCType({ native: spelling, name: name });
   const resolvedName = valueName(header, resolved, parameter);
-  return ObjCType({ native: resolved, name: resolvedName });
+  // Only the written type says that an untyped pointer may be null.
+  const keeps = parameter && resolved == "void *" && nativeSpellingHasWord(spelling, "_Nullable");
+  return ObjCType({ native: keeps ? "void * _Nullable" : resolved, name: resolvedName });
 }
 
-// The protocols in the first `id<A, B>` of a spelling.
-export function protocolQualifiers(in spelling: String): Array<String> {
+// The protocols in the first `id<A, B>` of a spelling, unless that is what an
+// object of the class `type_` holds.
+export function protocolQualifiers(in spelling: String, in type_: ObjCType): Array<String> {
   let names = Array<String>();
+  if (type_.object && type_.native != "id") return names;
   let index: usize = 0;
   while (index < spelling.byteLength) {
     const end = wordEnd(spelling, index);
