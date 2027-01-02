@@ -4234,6 +4234,60 @@ test("checks calls to sleep and delay natively", () => {
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "done\n");
 });
 
+test("uses the memory of freed large lists again natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const input = resolve(directory, "large-lists.zs");
+  const program = resolve(directory, "large-lists");
+  // Each round makes a list, a text, a map, and a set of 8 MB or more step by
+  // step, then frees the ones of the round before.
+  writeFileSync(input, `import console from "std/console";
+import { Map, Set } from "std/collections";
+import { TextBuffer } from "std/text";
+struct Round { numbers: Array<u64>; text: String; squares: Map<u32, u32>; seen: Set<u32>; }
+function make(round: u32): Round {
+  let numbers = Array<u64>();
+  let text = TextBuffer();
+  let squares = Map<u32, u32>();
+  let seen = Set<u32>();
+  let next: u32 = 0;
+  while (next < 1100000) {
+    numbers.push(1);
+    text.append("12345678");
+    squares.set(next, round);
+    seen.add(next);
+    next = next + 1;
+  }
+  return Round({ numbers, text: text.finish(), squares, seen });
+}
+function main(): i32 {
+  let held = make(0);
+  let round: u32 = 1;
+  while (round < 12) {
+    held = make(round);
+    round = round + 1;
+  }
+  let sum: u64 = 0;
+  for (const number of held.numbers) { sum = sum + number; }
+  const last: u32 = match (held.squares.get(1099999)) { some(value) => value; none => 0; };
+  console.log(\`\${sum} \${held.text.byteLength} \${held.squares.length} \${last} \${held.seen.length}\`);
+  return 0;
+}
+`);
+  const build = spawnSync(driver, ["build", input, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(build.status, 0, build.stderr);
+  const measured = process.platform === "darwin";
+  const run = spawnSync(measured ? "/usr/bin/time" : program, measured ? ["-l", program] : [], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "1100000 8800000 1100000 11 1100000\n");
+  if (!measured) return;
+  // Two rounds and the blocks they grow through take about 275 MB, and about
+  // 570 MB when blocks that grew aren't used again.
+  const peak = Number(run.stderr.match(/(\d+)\s+peak memory footprint/)?.[1]);
+  assert.ok(peak > 0 && peak < 400_000_000, `peak memory was ${peak} bytes`);
+});
+
 test("asks for a direct await on calls that only wait natively", () => {
   const { directory, driver } = standaloneDriver();
   const before = `import { delay } from "std/time";

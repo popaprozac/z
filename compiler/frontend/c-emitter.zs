@@ -30779,7 +30779,9 @@ function appendMapRuntime(
       output.append("    free(self->entries);\n");
       output.append("    self->entries = storage;\n");
     } else {
-      output.append("    void *storage = realloc(self->entries, next * sizeof(Z_");
+      output.append("    void *storage = z_stage1_grow_block(self->entries, self->length * sizeof(Z_");
+      output.append(declaration.name);
+      output.append("_Entry), next * sizeof(Z_");
       output.append(declaration.name);
       output.append("_Entry));\n");
       output.append("    if (storage == NULL) abort();\n");
@@ -31193,7 +31195,9 @@ function appendSetRuntime(
       output.append("    free(self->values);\n");
       output.append("    self->values = storage;\n");
     } else {
-      output.append("    void *storage = realloc(self->values, next * sizeof(");
+      output.append("    void *storage = z_stage1_grow_block(self->values, self->length * sizeof(");
+      output.append(elementType);
+      output.append("), next * sizeof(");
       output.append(elementType);
       output.append("));\n");
       output.append("    if (storage == NULL) abort();\n");
@@ -32038,7 +32042,7 @@ static __attribute__((unused)) bool z_stage1_fs_is_windows_directory(const char 
     output.append("    if (used < room) break;\n");
     output.append("    if (room > SIZE_MAX / 2) abort();\n");
     output.append("    room *= 2;\n");
-    output.append("    char *grown = (char *)realloc(bytes, room);\n");
+    output.append("    char *grown = (char *)z_stage1_grow_block(bytes, used, room);\n");
     output.append("    if (grown == NULL) abort();\n");
     output.append("    bytes = grown;\n");
     output.append("  }\n");
@@ -34244,6 +34248,22 @@ function emitLoweredC(
   output.append("#ifndef Z_API\n#define Z_API\n#endif\n");
   // `cold function`: out of line, placed apart, optimized for size.
   output.append("#if defined(__clang__)\n#define Z_COLD_FUNCTION __attribute__((cold, noinline, minsize))\n#elif defined(__GNUC__)\n#define Z_COLD_FUNCTION __attribute__((cold, noinline, optimize(\"Os\")))\n#else\n#define Z_COLD_FUNCTION\n#endif\n");
+  // realloc, except that macOS never uses a block of some megabytes again that
+  // grew with it, once it is freed. There a large one grows into a new block.
+  output.append("static inline __attribute__((unused)) void *z_stage1_grow_block(void *block, size_t used, size_t size) {\n");
+  output.append("#if defined(__APPLE__)\n");
+  output.append("  if (block != NULL && size > 1048576) {\n");
+  output.append("    void *grown = malloc(size);\n");
+  output.append("    if (grown == NULL) return NULL;\n");
+  output.append("    memcpy(grown, block, used);\n");
+  output.append("    free(block);\n");
+  output.append("    return grown;\n");
+  output.append("  }\n");
+  output.append("#else\n");
+  output.append("  (void)used;\n");
+  output.append("#endif\n");
+  output.append("  return realloc(block, size);\n");
+  output.append("}\n\n");
   // Its C types are objects of Foundation's classes.
   if (program.usesFrameworks) output.append("#import <Foundation/Foundation.h>\n");
   for (const header of program.foreignHeaders) {
@@ -34707,7 +34727,7 @@ function emitLoweredC(
   output.append("  if (self->capacity == 0 && self->data != NULL) {\n");
   output.append("    storage = malloc(next);\n");
   output.append("    if (storage != NULL) memcpy(storage, self->data, self->length);\n");
-  output.append("  } else storage = realloc((void *)self->data, next);\n");
+  output.append("  } else storage = z_stage1_grow_block((void *)self->data, self->length, next);\n");
   output.append("  if (storage == NULL) abort();\n");
   output.append("  self->data = (const char *)storage;\n");
   output.append("  self->capacity = next;\n");
@@ -35606,7 +35626,9 @@ function emitLoweredC(
       output.append("    free(previous);\n");
       output.append("    self->data = storage;\n");
     } else {
-      output.append("    void *storage = realloc(self->data, next * sizeof(");
+      output.append("    void *storage = z_stage1_grow_block(self->data, self->length * sizeof(");
+      output.append(elementType);
+      output.append("), next * sizeof(");
       output.append(elementType);
       output.append("));\n");
       output.append("    if (storage == NULL) abort();\n");
