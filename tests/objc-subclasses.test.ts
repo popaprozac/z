@@ -59,6 +59,9 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
         'override function sum(left: i32, right: i32): i32 as "add:to:" { return left + right; }'),
       nativeBaseline.replace('override function value(): i32 as "value" { return super.value() + 2; }',
         'override function read(in object: native.ZWireBase): i32 as "readObject:" { return 0; }'),
+      // Its header doesn't name a thread. The class does.
+      nativeBaseline.replace("extends native.ZWireBase", "extends native.ZWireUnisolated")
+        .replace('override function value(): i32 as "value" { return super.value() + 2; }', 'function value(): i32 as "value" { return 42; }'),
     ]) {
       const checked = runDeclaration(source);
       assert.equal(checked.status, 0, checked.stdout + checked.stderr);
@@ -150,7 +153,6 @@ hostToolchainTest("checks native subclass declarations using normalized Clang sa
       ["static", nativeBaseline.replace("override function", "override static function"), /synchronous, non-throwing/],
       ["throwing", nativeBaseline.replace('i32 as "value"', 'i32 throws i32 as "value"'), /synchronous, non-throwing/],
       ["final", nativeBaseline.replace("extends native.ZWireBase", "extends native.ZWireFinal"), /forbids subclassing/],
-      ["unisolated", nativeBaseline.replace("extends native.ZWireBase", "extends native.ZWireUnisolated"), /main-executor contract/],
       ["unknown selector", nativeBaseline.replace('as "value"', 'as "missing"'), /no inherited.*selector/],
       ["wrong return", nativeBaseline.replace('value(): i32 as', 'value(): i64 as'), /returns i32.*returns i64/],
       ["wrong arity", nativeBaseline.replace('value(): i32 as', 'value(extra: i32): i32 as'), /expects 0 parameter/],
@@ -668,7 +670,7 @@ hostToolchainTest("executes native subclass lifecycle and reentrant receiver acc
     assert.match(native.stdout, /\[super value\]/);
     assert.match(native.stdout, /!_z_native_subclass_is_instance\(self, \[ZNative_0_Counter class\]\)/);
     assert.match(native.stdout, /if \(!self->_z_native_subclass_ready\) \{ if \(class_getInstanceMethod\(class_getSuperclass\(objc_getClass\("ZNative_0_Counter"\)\), @selector\(value\)\) == NULL\) \{[^\n]*abort\(\); \}\n_Pragma\("clang diagnostic push"\) _Pragma\("clang diagnostic ignored \\"-Wdeprecated-declarations\\""\) return \[super value\];\n_Pragma\("clang diagnostic pop"\) \}/);
-    assert.match(native.stdout, /- \(void\)dealloc \{\s+(?:\(void\)self;\s+)?if \(!\[NSThread isMainThread\]\) abort\(\);\s+self->_z_native_subclass_ready = 0;/);
+    assert.match(native.stdout, /- \(void\)dealloc \{\s+(?:\(void\)self;\s+)?if \(!\[NSThread isMainThread\]\) \{\s+fputs\("Z runtime error: [^\n]*\s+abort\(\);\s+\}\s+self->_z_native_subclass_ready = 0;/);
     assert.doesNotMatch(native.stdout, /Z_Counter.*_z_refcount|typedef struct Z_ZNative_0_Counter/);
     assert.match(native.stdout, /access_begin\(&self->_z_native_subclass_access, true\)/);
     assert.match(native.stdout, /ns_returns_retained.*ZNative_0_Counter_new/);

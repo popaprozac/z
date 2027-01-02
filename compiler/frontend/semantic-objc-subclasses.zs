@@ -167,7 +167,6 @@ export function nativeObjCSubclassInheritedMethods(
   let methods = Array<ModuleMethodSignature>();
   let visited = Array<String>();
   let current = copy baseName;
-  let mainIsolated = false;
   while (current.byteLength > 0) {
     const location = match (typeSymbolLocation(modules, moduleIndex, current)) {
       some(value) => value;
@@ -183,7 +182,6 @@ export function nativeObjCSubclassInheritedMethods(
     match (in modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature) {
       some(signature) => {
         try requireNativeAvailability(module, signature.foreignObjCAvailability, current, "", aggregate.line, aggregate.column);
-        if (signature.executorAffinity == "thread.main") mainIsolated = true;
         for (const method of signature.methods) {
           appendInheritedMethod(modules, location.moduleIndex, moduleIndex, method, inout methods);
         }
@@ -195,9 +193,6 @@ export function nativeObjCSubclassInheritedMethods(
       none => break;
     }
   }
-  if (!mainIsolated) throw subclassError(module,
-    "the first native subclass tier requires a superclass with a main-executor contract",
-    aggregate.line, aggregate.column);
   return methods;
 }
 

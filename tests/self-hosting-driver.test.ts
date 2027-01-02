@@ -8812,6 +8812,7 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // An override of a selector declared only in a deprecated NSObject
       // category builds under -Werror.
       ["tests/fixtures/native-objc-deprecated-override.zs", "first true\nsecond false\ncalls 2\n"],
+      ["tests/fixtures/native-nsobject-subclass.zs", "sheet ended 3\nfalse true\nreleased sheet\ndone\n"],
       // `NSError **` as `throws`, for each kind of result, and the objects that
       // methods fill through other pointers. Nothing stays alive.
       ["tests/fixtures/native-objc-errors.zs", [
@@ -8994,6 +8995,30 @@ async function main(): i32 {
       ), `${body}: ${stopped.stderr}`);
       assert.doesNotMatch(stopped.stdout, /not reached/, body);
     }
+    // An object of a class that extends NSObject, let go of on another thread.
+    const ended = resolve(directory, "nsobject-subclass");
+    mkdirSync(ended);
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-nsobject-subclass.h"), resolve(ended, "native-nsobject-subclass.h"));
+    writeFileSync(resolve(ended, "main.zs"), `import native from "./native-nsobject-subclass.h";
+import console from "std/console";
+import objc from "std/objc";
+import { thread } from "std/thread";
+@thread(main)
+class Ended extends native.NSObject { constructor() { super.init(); } }
+@thread(main)
+function main(): i32 {
+  objc.pool(@thread(main) (): void => { const ended = new Ended(); native.ZPost.keep(ended); });
+  native.ZPost.dropElsewhere();
+  console.log("not reached");
+  return 0;
+}
+`);
+    const dropped = spawnSync(driver, ["run", resolve(ended, "main.zs")], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.notEqual(dropped.status, 0);
+    assert.match(dropped.stderr, /Z runtime error: the last reference to Ended was released on another thread than main/);
+    assert.doesNotMatch(dropped.stdout, /not reached/);
     // `thread any` settles it when the program is built instead.
     for (const [body, message] of [
       ["const total = new Total({ value: 0 });\n  native.ZBT.everywhere(1, move (value: i32): void => { total.value = value; });",
