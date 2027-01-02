@@ -18765,6 +18765,32 @@ test("answers z lsp hover, definition, and diagnostics from the native check", a
     assert.equal(await hover(gaugeUri, gauge, "native.ZTone", 1, 7), "```z\nenum ZTone\n```");
     assert.match(await hover(gaugeUri, gauge, "ZGaugeLimit"), /^```z\nZGaugeLimit: /);
 
+    // A COM handler that its line lets be null says so, in a program and in
+    // the `.zd`.
+    for (const file of ["native-com-corrections.h", "native-com-corrections.h.zd"]) {
+      copyFileSync(resolve(projectRoot, "tests/fixtures", file), resolve(project, file));
+    }
+    const tellPath = resolve(project, "tell.zs");
+    const tellUri = `file://${tellPath}`;
+    const tell = [
+      'import com from "./native-com-corrections.h";',
+      "export function tell(in node: com.INode, in other: com.INode2): void throws com.HRESULT {",
+      "  try com.TellNode(node, null);",
+      '  try other.Tell("loud", null);',
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(tellPath, tell);
+    server.notify("textDocument/didOpen", { textDocument: { uri: tellUri, languageId: "z", version: 1, text: tell } });
+    assert.deepEqual(await server.diagnosticsFor(tellUri), []);
+    assert.match(await hover(tellUri, tell, "TellNode"), /function TellNode\(node: com\.INode, handler: \(\(.*\) \| null\): void throws /);
+    assert.match(await hover(tellUri, tell, "Tell(", 1), /function Tell\(in name: cstring, handler: \(\(.*\) \| null\): void throws /);
+    const tellContractPath = resolve(project, "native-com-corrections.h.zd");
+    const tellContract = readFileSync(tellContractPath, "utf8");
+    const tellContractUri = `file://${tellContractPath}`;
+    server.notify("textDocument/didOpen", { textDocument: { uri: tellContractUri, languageId: "z", version: 1, text: tellContract } });
+    assert.match(await hover(tellContractUri, tellContract, "TellNode"), /, move handler: \(\(.*\) \| null\): void throws /);
+
     // `Iterator` is declared in a module the compiler has built in: it hovers
     // as any trait, and there is no file to open.
     const stepsPath = resolve(project, "steps.zs");

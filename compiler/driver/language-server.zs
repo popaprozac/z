@@ -781,7 +781,7 @@ function signatureMarkdown(
   output.append(displayName);
   output.append("(");
   output.append(parameterList(graph, moduleIndex, signature.parameterModes, signature.parameterNames, signature.parameterTypes,
-    signature.defaultedParameters));
+    signature.defaultedParameters, signature.comCall));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, signature.returnType));
   if (signature.errorType.byteLength > 0) {
@@ -814,7 +814,7 @@ function resolutionMarkdown(
   output.append("function ");
   output.append(displayName);
   output.append("(");
-  output.append(parameterList(graph, moduleIndex, modes, names, types, 0));
+  output.append(parameterList(graph, moduleIndex, modes, names, types, 0, resolution.comCall));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, resolution.returnType));
   if (resolution.errorType.byteLength > 0) {
@@ -848,8 +848,8 @@ function contractFunctionSite(
   return Option<SourceSite>.none;
 }
 
-// The names a header gives the parameters of the function or C++ method a
-// call reached; overloads differ in their parameter types.
+// The names a header gives the parameters of the function or method a call
+// reached; C++ overloads differ in their parameter types.
 function foreignParameterNames(in symbol: ModuleSymbol, in resolution: ModuleCallResolution, in name: String): Array<String> {
   match (in symbol.functionSignature) {
     some(shared) => return copy shared.signature.parameterNames;
@@ -859,8 +859,10 @@ function foreignParameterNames(in symbol: ModuleSymbol, in resolution: ModuleCal
     some(signature) => {
       for (const method of signature.methods) {
         const types = view method.signature.parameterTypes;
-        if (method.name == name && types.length == resolution.parameterTypes.length
-          && samePrefix(types, resolution.parameterTypes, types.length)) {
+        // A COM method has no overloads, and its record starts with the object.
+        if (method.name == name && (resolution.comCall.slot.byteLength > 0
+          || (types.length == resolution.parameterTypes.length
+            && samePrefix(types, resolution.parameterTypes, types.length)))) {
           return copy method.signature.parameterNames;
         }
       }
@@ -1389,7 +1391,7 @@ function contractSignature(in project: NativeProject, in contractModulePath: Str
         names.push(copy parameter.name);
         types.push(copy parameter.typeName);
       }
-      let signature = `function ${declared.name}(${parameterList(graph, graph.entry, modes, names, types, 0)}): ${sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType)}`;
+      let signature = `function ${declared.name}(${parameterList(graph, graph.entry, modes, names, types, 0, declared.comCall)}): ${sourceTypeDisplayName(graph.modules, graph.entry, declared.returnType)}`;
       match (in declared.errorType) {
         some(error) => signature = `${signature} throws ${sourceTypeDisplayName(graph.modules, graph.entry, error)}`;
         none => {}
