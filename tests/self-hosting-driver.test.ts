@@ -5254,6 +5254,12 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(sharedGenericClasses.status, 0, sharedGenericClasses.stderr);
   assert.equal(sharedGenericClasses.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-shared-generic-classes.txt"), "utf8"));
+  const genericValuesInAsync = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-generic-values-in-async.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(genericValuesInAsync.status, 0, genericValuesInAsync.stderr);
+  assert.equal(genericValuesInAsync.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-generic-values-in-async.txt"), "utf8"));
   // What a type argument or a field stores can still keep threads apart.
   for (const [type, value, reason] of [
     ["Box<Array<i32>>", "Array<i32>(1, 2)", "threads cannot share Box<Array<i32>>.value of type Array<i32>"],
