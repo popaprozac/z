@@ -58,6 +58,10 @@ class SmoothWindow extends AppKit.NSWindow {
 }
 ```
 
+The superclass can be any class that permits subclassing. Its header needn't say
+that it belongs to the main thread: `class Target extends Foundation.NSObject`
+is enough, since the class's own `@thread(main)` covers every entry.
+
 This class passes strict Clang compilation through both compilers. It is not a complete
 resize implementation: its override forwards unchanged behavior. Construction
 uses `new SmoothWindow(frame)`, not an object-literal initializer.
@@ -393,6 +397,8 @@ padding, in the native object. Allocation zero-initializes it. The initializer
 opens the gate only after the constructor body **and local cleanup** finish.
 Generated ARC `dealloc` closes it before the superclass deallocator; no explicit
 `[super dealloc]` is emitted. The existing main-thread check precedes forwarding.
+`dealloc` runs on the thread that releases the last reference, and stops the
+program with a message when that isn't main.
 Fallback sends use checked native selector/parameter/result evidence, including
 void and plain-record returns. The gate adds no wrapper or per-call heap allocation;
 the flag and entry branch are intentional runtime costs, not zero overhead.

@@ -18584,6 +18584,15 @@ function appendDispatchEntry(
   output.append("#else\n");
 }
 
+// Any thread may hold a reference to the object, so the last one may go anywhere.
+function nativeObjCReleaseCheck(in program: LoweredProgram, in nativeName: String): String {
+  let name = copy nativeName;
+  for (const plan of program.objectiveCSubclasses) {
+    if (plan.nativeName == nativeName) name = copy plan.sourceName;
+  }
+  return `  if (![NSThread isMainThread]) {\n    fputs("Z runtime error: the last reference to ${name} was released on another thread than main\\n", stderr);\n    abort();\n  }\n`;
+}
+
 function appendFunction(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -18678,7 +18687,8 @@ function appendFunction(
     none => {}
   }
   if (declaration.nativeObjCClass.byteLength > 0) {
-    if (!declaration.nativeObjCAnyThread) output.append("  if (![NSThread isMainThread]) abort();\n");
+    if (declaration.compilerIntrinsic == "objcDeinitializer") output.append(nativeObjCReleaseCheck(program, declaration.nativeObjCClass));
+    else if (!declaration.nativeObjCAnyThread) output.append("  if (![NSThread isMainThread]) abort();\n");
     if (declaration.compilerIntrinsic == "objcDeinitializer") {
       output.append("  self->_z_native_subclass_ready = 0;\n  {\n");
     } else if (declaration.compilerIntrinsic == "objcZMethod") {
@@ -36153,7 +36163,9 @@ function emitLoweredC(
       if (declaration.nativeObjCClass == plan.nativeName && declaration.compilerIntrinsic == "objcDeinitializer") hasDeinitializer = true;
     }
     if (!hasDeinitializer) {
-      output.append("- (void)dealloc {\n  if (![NSThread isMainThread]) abort();\n  self->_z_native_subclass_ready = 0;\n");
+      output.append("- (void)dealloc {\n");
+      output.append(nativeObjCReleaseCheck(program, plan.nativeName));
+      output.append("  self->_z_native_subclass_ready = 0;\n");
       appendNativeObjCStoredCleanup(inout output, plan);
       output.append("}\n");
     }
