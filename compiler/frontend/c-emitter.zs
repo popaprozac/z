@@ -5193,6 +5193,10 @@ function appendClassFinalizationBody(
   output.append("if (_z_stage1_weak_control != NULL) _z_stage1_weak_control->value = NULL;\n");
   match (in aggregate.deinitializer) {
     some(deinitializer) => {
+      // The object owns itself while its `deinit` runs, so that a reference
+      // made there can end without destroying it again.
+      appendIndent(inout output, depth);
+      output.append("__atomic_store_n(&self->_z_refcount, 1, __ATOMIC_RELAXED);\n");
       for (const root of deinitializer.roots) {
         try appendStatement(inout output, deinitializer, root, depth);
       }
@@ -5201,6 +5205,20 @@ function appendClassFinalizationBody(
         deinitializer.fallthroughCleanups,
         depth
       );
+      const name = aggregate.displayName.byteLength > 0 ? copy aggregate.displayName : copy aggregate.name;
+      appendIndent(inout output, depth);
+      output.append("if (__atomic_load_n(&self->_z_refcount, __ATOMIC_ACQUIRE) != 1) {\n");
+      appendIndent(inout output, depth + 1);
+      output.append(`fputs("Z runtime error: ${name} was kept by its own deinit\\n", stderr);\n`);
+      appendIndent(inout output, depth + 1);
+      output.append("abort();\n");
+      appendIndent(inout output, depth);
+      output.append("}\n");
+      // The object's first weak reference may have been made there.
+      appendIndent(inout output, depth);
+      output.append("_z_stage1_weak_control = self->_z_weak;\n");
+      appendIndent(inout output, depth);
+      output.append("if (_z_stage1_weak_control != NULL) _z_stage1_weak_control->value = NULL;\n");
     }
     none => {}
   }

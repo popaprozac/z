@@ -16143,7 +16143,12 @@ function collectCallableBlockCaptures(
     ownerName, expressions, uses, statements, statementStart, useOffset, hints);
 }
 
+function ownerIsDeinit(in ownerName: String, in aggregate: AggregateDeclaration): boolean {
+  return ownerName == semanticMethodOwnerName(aggregate.name, "deinit");
+}
+
 function ownerReceiverAggregate(in ownerName: String, in aggregate: AggregateDeclaration): boolean {
+  if (ownerIsDeinit(ownerName, aggregate)) return true;
   for (const method of aggregate.methods) {
     if (semanticMethodOwnerMatches(ownerName, aggregate.name, method.name)) return true;
   }
@@ -16169,8 +16174,8 @@ function ownerReceiverCapture(
   in checkedType: String
 ): LoweredClosureCapture throws String {
   for (const aggregate of program.aggregates) {
-    // A constructor initializes its `this`.
-    if (ownerConstructor(ownerName, aggregate) < aggregate.constructors.length) {
+    // A constructor initializes its `this`, and a `deinit` may change it.
+    if (ownerConstructor(ownerName, aggregate) < aggregate.constructors.length || ownerIsDeinit(ownerName, aggregate)) {
       const type = try lowerModuleTypeName(program, importedTypes, aggregate.name);
       return LoweredClosureCapture({
         name: "this", owned: moduleTypeNeedsCleanup(program, importedTypes, type),

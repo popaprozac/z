@@ -5009,6 +5009,42 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(deinitUsesLists.status, 0, deinitUsesLists.stderr);
   assert.equal(deinitUsesLists.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-deinit-uses-lists.txt"), "utf8"));
+  // References to `this` made in a `deinit` may be used there and have to end there.
+  const deinitWithThis = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-deinit-with-this.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(deinitWithThis.status, 0, deinitWithThis.stderr);
+  assert.equal(deinitWithThis.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-deinit-with-this.txt"), "utf8"));
+  for (const [type, made, body, name] of [
+    ["Desk", "Desk", "let shelf = this.shelf; shelf.add(this);", "Desk"],
+    ["Desk", "Desk", "this.back();", "Desk"],
+    ["Box<T>", "Box<i32>", "let shelf = this.shelf; shelf.keep(move (): void => { const box = this; });", "Box<i32>"],
+  ]) {
+    const source = resolve(directory, "kept-by-deinit.zs");
+    writeFileSync(source, `class Shelf {
+  desks: Array<Desk>;
+  uses: Array<() => void>;
+  constructor() { this.desks = Array<Desk>(); this.uses = Array<() => void>(); }
+  function add(inout this, desk: Desk): void { this.desks.push(desk); }
+  function keep(inout this, use: () => void): void { this.uses.push(move use); }
+}
+${type === "Desk" ? "" : "class Desk { }\n"}class ${type} {
+  shelf: Shelf;
+  constructor(shelf: Shelf) { this.shelf = shelf; }
+  ${type === "Desk" ? "function back(): void { let shelf = this.shelf; shelf.add(this); }" : ""}
+  deinit { ${body} }
+}
+function main(): i32 {
+  const shelf = new Shelf();
+  { const made = new ${made}(shelf); }
+  return 0;
+}
+`);
+    const kept = spawnSync(driver, ["run", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.notEqual(kept.status, 0, body);
+    assert.ok(kept.stderr.includes(`Z runtime error: ${name} was kept by its own deinit\n`), kept.stderr);
+  }
   // Two names for one object: a change through one of them is fine once nothing
   // uses what the other is reading.
   const readAndChanged = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-changes-while-reading.zs")], {
