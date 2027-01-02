@@ -289,8 +289,10 @@ export function foldCompileTimeBranches(
         hops,
         threadName,
       });
-      foldProgram(inout program, fold, modules, graph);
+      let unbuilt = Array<usize>();
+      foldProgram(inout program, inout unbuilt, fold, modules, graph);
       modules[moduleIndex].program = program;
+      modules[moduleIndex].unbuiltOffsets = unbuilt;
     }
     moduleIndex = moduleIndex + 1;
   }
@@ -315,6 +317,7 @@ function foldsConstants(in module: ParsedModule, in resolved: ResolvedModule): b
 
 function foldProgram(
   inout program: Program,
+  inout unbuilt: Array<usize>,
   in fold: CompileTimeFold,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph
@@ -344,7 +347,7 @@ function foldProgram(
   let functionIndex: usize = 0;
   while (functionIndex < program.functions.length) {
     let declaration = copy program.functions[functionIndex];
-    foldFunction(inout declaration, fold, modules, graph);
+    foldFunction(inout declaration, inout unbuilt, fold, modules, graph);
     program.functions[functionIndex] = declaration;
     functionIndex = functionIndex + 1;
   }
@@ -357,21 +360,21 @@ function foldProgram(
       foldOptionalFacts(inout defaultValue, fold);
       aggregate.fields[fieldIndex].defaultValue = defaultValue;
       let defaultStatements = copy aggregate.fields[fieldIndex].defaultStatements;
-      foldArena(inout defaultStatements, fold, modules, graph);
+      foldArena(inout defaultStatements, inout unbuilt, fold, modules, graph);
       aggregate.fields[fieldIndex].defaultStatements = defaultStatements;
       fieldIndex = fieldIndex + 1;
     }
     let constructorIndex: usize = 0;
     while (constructorIndex < aggregate.constructors.length) {
       let body = copy aggregate.constructors[constructorIndex].body;
-      foldArena(inout body, fold, modules, graph);
+      foldArena(inout body, inout unbuilt, fold, modules, graph);
       aggregate.constructors[constructorIndex].body = body;
       constructorIndex = constructorIndex + 1;
     }
     let methodIndex: usize = 0;
     while (methodIndex < aggregate.methods.length) {
       let method = copy aggregate.methods[methodIndex];
-      foldFunction(inout method, fold, modules, graph);
+      foldFunction(inout method, inout unbuilt, fold, modules, graph);
       aggregate.methods[methodIndex] = method;
       methodIndex = methodIndex + 1;
     }
@@ -380,7 +383,7 @@ function foldProgram(
       some(source) => {
         let folded = copy source;
         let body = copy folded.body;
-        foldArena(inout body, fold, modules, graph);
+        foldArena(inout body, inout unbuilt, fold, modules, graph);
         folded.body = body;
         deinitializer = Option.some(folded);
       }
@@ -397,12 +400,13 @@ function foldProgram(
 
 function foldFunction(
   inout declaration: FunctionDeclaration,
+  inout unbuilt: Array<usize>,
   in fold: CompileTimeFold,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph
 ): void {
   let body = copy declaration.body;
-  foldArena(inout body, fold, modules, graph);
+  foldArena(inout body, inout unbuilt, fold, modules, graph);
   declaration.body = body;
   let parameterIndex: usize = 0;
   while (parameterIndex < declaration.parameters.length) {
@@ -410,7 +414,7 @@ function foldFunction(
     foldOptionalFacts(inout defaultValue, fold);
     declaration.parameters[parameterIndex].defaultValue = defaultValue;
     let defaultStatements = copy declaration.parameters[parameterIndex].defaultStatements;
-    foldArena(inout defaultStatements, fold, modules, graph);
+    foldArena(inout defaultStatements, inout unbuilt, fold, modules, graph);
     declaration.parameters[parameterIndex].defaultStatements = defaultStatements;
     parameterIndex = parameterIndex + 1;
   }
@@ -418,6 +422,7 @@ function foldFunction(
 
 function foldArena(
   inout arena: StatementArena,
+  inout unbuilt: Array<usize>,
   in fold: CompileTimeFold,
   in modules: Array<ParsedModule>,
   in graph: ModuleGraph
@@ -457,15 +462,20 @@ function foldArena(
         }
         none => {}
       }
-      keepLiveBranch(inout arena, index, live);
+      keepLiveBranch(inout arena, inout unbuilt, index, live);
     }
     index = index + 1;
   }
 }
 
 // The `if comptime` at `index` becomes a block of its live branch, and the
-// other branch is emptied.
-function keepLiveBranch(inout arena: StatementArena, index: usize, live: boolean): void {
+// other branch is emptied. `unbuilt` gets the offsets of its expressions.
+function keepLiveBranch(
+  inout arena: StatementArena,
+  inout unbuilt: Array<usize>,
+  index: usize,
+  live: boolean
+): void {
   const branches = copy arena.nodes[index].children;
   let kept = Array<usize>();
   let dropped = Array<usize>();
@@ -475,7 +485,7 @@ function keepLiveBranch(inout arena: StatementArena, index: usize, live: boolean
     else dropped.push(branches[branch]);
     branch = branch + 1;
   }
-  clearStatements(inout arena, dropped);
+  clearStatements(inout arena, inout unbuilt, dropped);
   arena.nodes[index].kind = StatementKind.blockStatement;
   arena.nodes[index].expression = Option<ExpressionSyntax>.none;
   arena.nodes[index].compileTime = false;
@@ -874,7 +884,11 @@ function pruneArena(
         none => {}
       }
       match (decided) {
-        some(live) => keepLiveBranch(inout arena, index, live);
+        some(live) => {
+          // Nothing is checked yet, so no evidence describes what this leaves out.
+          let unbuilt = Array<usize>();
+          keepLiveBranch(inout arena, inout unbuilt, index, live);
+        }
         none => {}
       }
     }
@@ -1046,7 +1060,11 @@ export function targetFactList(): String {
 // Empties each statement under `roots`, with those of the closures and value
 // blocks in their expressions, so a pass that reads the whole arena never
 // meets the dead branch.
-function clearStatements(inout arena: StatementArena, in roots: Array<usize>): void {
+function clearStatements(
+  inout arena: StatementArena,
+  inout unbuilt: Array<usize>,
+  in roots: Array<usize>
+): void {
   let pending = copy roots;
   let cursor: usize = 0;
   while (cursor < pending.length) {
@@ -1056,8 +1074,8 @@ function clearStatements(inout arena: StatementArena, in roots: Array<usize>): v
     for (const child of arena.nodes[index].children) {
       pending.push(child);
     }
-    appendExpressionStatements(arena.nodes[index].expression, inout pending);
-    appendExpressionStatements(arena.nodes[index].secondExpression, inout pending);
+    appendExpressionContents(arena.nodes[index].expression, inout pending, inout unbuilt);
+    appendExpressionContents(arena.nodes[index].secondExpression, inout pending, inout unbuilt);
     arena.nodes[index].kind = StatementKind.blockStatement;
     arena.nodes[index].name = "";
     arena.nodes[index].typeAnnotation = Option<TypeReference>.none;
@@ -1071,12 +1089,17 @@ function clearStatements(inout arena: StatementArena, in roots: Array<usize>): v
   }
 }
 
-function appendExpressionStatements(in value: Option<ExpressionSyntax>, inout pending: Array<usize>): void {
+function appendExpressionContents(
+  in value: Option<ExpressionSyntax>,
+  inout statements: Array<usize>,
+  inout offsets: Array<usize>
+): void {
   match (in value) {
     some(syntax) => match (in syntax.tree) {
       some(tree) => for (const node of tree.nodes) {
+        offsets.push(node.offset);
         for (const owned of node.statements) {
-          pending.push(owned);
+          statements.push(owned);
         }
       }
       none => {}

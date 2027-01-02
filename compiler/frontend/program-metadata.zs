@@ -1,3 +1,4 @@
+import { Set } from "std/collections";
 import { TextBuffer } from "std/text";
 import {
   ExpressionKind,
@@ -1125,9 +1126,14 @@ export function emitProgramMetadata(
       appendExportedSymbols(inout output, resolved);
     }
     output.append("],\"calls\":[");
+    // What `if comptime` left out was checked, but isn't part of this build.
+    let unbuilt = Set<usize>();
+    for (const offset of parsed.unbuiltOffsets) {
+      unbuilt.add(offset);
+    }
     let emittedCalls: usize = 0;
     for (const resolution of resolved.semanticEvidence.callResolutions) {
-      if (resolution.kind == "intrinsic") continue;
+      if (resolution.kind == "intrinsic" || unbuilt.has(resolution.offset)) continue;
       if (resolution.targetModuleIndex >= graph.modules.length) continue;
       const targetModule = view graph.modules[resolution.targetModuleIndex];
       if (resolution.targetSymbolIndex >= targetModule.symbols.length) continue;
@@ -1171,6 +1177,7 @@ export function emitProgramMetadata(
     let emittedLiterals: usize = 0;
     for (const index of order) {
       const literal = view literals[index];
+      if (unbuilt.has(literal.offset)) continue;
       if (literal.targetModuleIndex >= graph.modules.length) continue;
       const targetModule = view graph.modules[literal.targetModuleIndex];
       if (literal.targetSymbolIndex >= targetModule.symbols.length) continue;
