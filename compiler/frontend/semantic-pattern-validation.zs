@@ -51,7 +51,7 @@ export function requireObjectDestructureCleanup(
   const actual = transparentTypeName(modules, moduleIndex, sourceType);
   match (typeSymbolLocation(modules, moduleIndex, actual)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind == ModuleSymbolKind.structSymbol) {
         match (in symbol.typeSignature) {
           some(signature) => if (signature.customDeinit) {

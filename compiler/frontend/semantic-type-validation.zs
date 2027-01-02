@@ -1050,7 +1050,7 @@ function validateViewReturn(
   let borrowedHandle = false;
   match (typeSymbolLocation(modules, moduleIndex, target)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       match (in symbol.typeSignature) {
         some(signature) => {
           structTarget = symbol.kind == ModuleSymbolKind.structSymbol
@@ -2023,7 +2023,7 @@ function nativeTypeHasMainLifecycle(
   symbolIndex: usize,
   inout visiting: Array<String>
 ): boolean {
-  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  const symbol = modules[moduleIndex].symbols[symbolIndex];
   const key = `${moduleIndex}:${symbolIndex}`;
   for (const active of visiting) {
     if (active == key) return false;
@@ -2119,7 +2119,7 @@ function requireSafeOncePayload(
       column
     );
   };
-  const symbol = view modules[location.moduleIndex].symbols[
+  const symbol = modules[location.moduleIndex].symbols[
     location.symbolIndex
   ];
   if (symbol.kind != ModuleSymbolKind.classSymbol) {
@@ -2321,7 +2321,7 @@ function requireFiniteValueLayout(
     some(found) => found;
     none => return;
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol) return;
   const key = semanticTypeIdentity(modules, spelledIn, transparent);
   for (const known of finite) {

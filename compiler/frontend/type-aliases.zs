@@ -23,6 +23,8 @@ import {
   ModuleSymbolKind,
   moduleResolutionError,
   ResolvedModule,
+  moduleSymbol,
+  symbolDraft,
 } from "./semantic-model.zs";
 import {
   isZTypeAlias,
@@ -144,14 +146,15 @@ export function circularAliases(
             for (const step of cycle) {
               names = `${names}${modules[step.moduleIndex].symbols[step.symbolIndex].name} -> `;
             }
-            const first = view modules[cycle[0].moduleIndex].symbols[cycle[0].symbolIndex];
+            const first = modules[cycle[0].moduleIndex].symbols[cycle[0].symbolIndex];
             let error = moduleResolutionError(ModuleResolveErrorKind.typeMismatch, modules[cycle[0].moduleIndex].path,
               `circular type alias: ${names}${first.name}`, first.line, first.column);
             error.help = "make at least one link a concrete struct, class, enum, or other non-alias type";
             circular.push(CircularAlias({ moduleIndex: cycle[0].moduleIndex, offset: first.offset, error }));
             for (const step of cycle) {
-              const own = copy modules[step.moduleIndex].symbols[step.symbolIndex].name;
-              modules[step.moduleIndex].symbols[step.symbolIndex].importedName = own;
+              let own = symbolDraft(modules[step.moduleIndex].symbols[step.symbolIndex]);
+              own.importedName = copy own.name;
+              modules[step.moduleIndex].symbols[step.symbolIndex] = moduleSymbol(move own);
             }
           }
         }

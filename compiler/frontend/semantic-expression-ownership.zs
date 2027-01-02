@@ -336,7 +336,7 @@ export function consumeOwnedExpressionNode(
       const receiverType = valueBindingType(bindings, "this");
       match (typeSymbolLocation(modules, moduleIndex, receiverType)) {
         some(location) => {
-          const symbol = view modules[location.moduleIndex].symbols[
+          const symbol = modules[location.moduleIndex].symbols[
             location.symbolIndex
           ];
           if (symbol.kind == ModuleSymbolKind.structSymbol) {

@@ -47,7 +47,7 @@ export function typeNameIsArena(
   if (typeName == "Arena") return true;
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], typeName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return false;
-  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  const symbol = modules[moduleIndex].symbols[symbolIndex];
   return symbol.kind == ModuleSymbolKind.importedSymbol
     && symbol.importedName == "Arena";
 }
@@ -233,7 +233,7 @@ function typeIsThreadShareableInner(
   if (containsString(visiting, actual)) return true;
   match (typeSymbolLocation(modules, moduleIndex, actual)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[
+      const symbol = modules[location.moduleIndex].symbols[
         location.symbolIndex
       ];
       // No trait requires its implementors to be shareable yet, so a trait
@@ -412,7 +412,7 @@ function typeIsThreadTransferableInner(
   if (containsString(visiting, actual)) return true;
   match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[
+      const symbol = modules[location.moduleIndex].symbols[
         location.symbolIndex
       ];
       // Nor transferable: the trait does not promise it of every implementor.
@@ -553,7 +553,7 @@ export function typeHoldsThreadBoundStorage(
     some(found) => found;
     none => return false;
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.foreignHeader.byteLength > 0) return false;
   // Its concrete value may be bound to the thread that created it.
   if (symbolIsZTrait(symbol)) return true;
@@ -701,7 +701,7 @@ export function typeContainsMoveOnlyNative(
   }
   match (typeSymbolLocation(modules, moduleIndex, typeName)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind == ModuleSymbolKind.classSymbol) return false;
       match (in symbol.typeSignature) {
         some(signature) => {
@@ -1075,7 +1075,7 @@ export function typeContainsOpaqueCleanupStorage(
   }
   match (inferredTypeSymbolLocation(modules, moduleIndex, actual)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       // ARC identity is not inline storage. Transferring an alias neither
       // partially moves the referenced object nor invokes its deinitializer.
       if (symbol.kind == ModuleSymbolKind.classSymbol) return false;
@@ -1159,7 +1159,7 @@ export function typeContainsNativeObjCStorage(
     some(value) => value;
     none => return false;
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   // Z ARC classes have their own shareability/isolation proof. This walk is
   // about native references copied as inline value/container storage.
   if (symbol.kind == ModuleSymbolKind.classSymbol) return false;
@@ -1232,7 +1232,7 @@ export function typeHoldsUntransferableEndpoint(
     some(value) => value;
     none => return false;
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   // A Z ARC class crosses threads by its own shareability proof.
   if (symbol.kind == ModuleSymbolKind.classSymbol) return false;
   const identity = semanticTypeIdentity(modules, moduleIndex, actual);
@@ -1665,7 +1665,7 @@ export function typeIsRetainedParameterViewAggregate(
   if (typeIsArenaOwnerBundle(modules, moduleIndex, typeName)) return false;
   match (typeSymbolLocation(modules, moduleIndex, typeName)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[
+      const symbol = modules[location.moduleIndex].symbols[
         location.symbolIndex
       ];
       if (symbol.kind != ModuleSymbolKind.structSymbol) return false;
@@ -2080,7 +2080,7 @@ export function typeIsImplicitPlacementCopy(
     some(found) => found;
     none => return false;
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind == ModuleSymbolKind.classSymbol) return false;
   const identity = semanticTypeIdentity(modules, moduleIndex, actual);
   if (containsString(visiting, identity)) return true;

@@ -79,7 +79,7 @@ function isComparableEnumType(
 ): boolean {
   return match (typeSymbolLocation(modules, moduleIndex, typeName)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind != ModuleSymbolKind.enumSymbol) return false;
       match (in symbol.typeSignature) {
         some(signature) => {
@@ -110,7 +110,7 @@ export function typeIsHashed(
     || isUnresolvedExternalType(modules, moduleIndex, name)) return true;
   return match (inferredTypeSymbolLocation(modules, moduleIndex, name)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind != ModuleSymbolKind.structSymbol) return false;
       match (in symbol.typeSignature) {
         some(signature) => {
@@ -141,7 +141,7 @@ export function typeCanBeKey(in modules: Array<ResolvedModule>, moduleIndex: usi
   }
   match (inferredTypeSymbolLocation(modules, moduleIndex, name)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.foreignHeader.byteLength > 0) return true;
       return symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol;
     }

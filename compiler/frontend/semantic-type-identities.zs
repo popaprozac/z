@@ -142,7 +142,7 @@ export function transparentTypeLocation(
   in modules: Array<ResolvedModule>,
   in location: ModuleSymbolLocation
 ): ModuleSymbolLocation {
-  const symbol = view modules[location.moduleIndex].symbols[
+  const symbol = modules[location.moduleIndex].symbols[
     location.symbolIndex
   ];
   if (symbol.kind != ModuleSymbolKind.typeAliasSymbol) return location;
@@ -604,13 +604,13 @@ function localTypeSpelling(
   const own = moduleIndex == location.moduleIndex;
   for (const link of modules[moduleIndex].moduleLinks) {
     if (own && link >= location.symbolIndex) break;
-    const symbol = view modules[moduleIndex].symbols[link];
+    const symbol = modules[moduleIndex].symbols[link];
     if (symbol.kind != ModuleSymbolKind.importedSymbol || symbol.importedName != targetName) continue;
     if (linksToModule(symbol, location.moduleIndex)) return copy symbol.name;
   }
   if (own) return targetName;
   for (const link of modules[moduleIndex].moduleLinks) {
-    const symbol = view modules[moduleIndex].symbols[link];
+    const symbol = modules[moduleIndex].symbols[link];
     if (symbol.kind != ModuleSymbolKind.namespaceSymbol || !linksToModule(symbol, location.moduleIndex)) continue;
     // A name the namespace does not show (a private trait in a public
     // signature) keeps its hidden identity below.
@@ -645,7 +645,7 @@ function standardTypeName(
 // A type alias a Z module declares. A header's second name for a class is an
 // alias symbol too, and stays the name that the header gave.
 export function isZTypeAlias(in modules: Array<ResolvedModule>, in location: ModuleSymbolLocation): boolean {
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   return symbol.kind == ModuleSymbolKind.typeAliasSymbol && symbol.foreignHeader.byteLength == 0
     && symbol.importedName != symbol.name;
 }
@@ -983,7 +983,7 @@ export function weakTargetTypeSupported(
   if (name == nativeObjCObjectTypeName) return true;
   match (typeSymbolLocation(modules, moduleIndex, name)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind == ModuleSymbolKind.classSymbol) return true;
       if (symbol.kind != ModuleSymbolKind.traitSymbol) return false;
       return match (in symbol.typeSignature) {

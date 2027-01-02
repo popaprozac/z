@@ -396,7 +396,7 @@ export function foreignValueSymbolLocation(
     if (symbolIndex >= modules[moduleIndex].symbols.length) {
       return Option<ModuleSymbolLocation>.none;
     }
-    const symbol = view modules[moduleIndex].symbols[symbolIndex];
+    const symbol = modules[moduleIndex].symbols[symbolIndex];
     if (
       symbol.kind == ModuleSymbolKind.constantSymbol
       && symbol.valueType.byteLength > 0
@@ -476,7 +476,7 @@ export function valueSymbolTargetName(
   in modules: Array<ResolvedModule>,
   in location: ModuleSymbolLocation
 ): String {
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind == ModuleSymbolKind.constantSymbol) {
     return `__z_module_${location.moduleIndex}_${symbol.name}`;
   }

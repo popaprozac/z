@@ -4,8 +4,8 @@ import console from "std/console";
 import { decodeRawForeignDeclarations } from "../../compiler/frontend/foreign-declaration-protocol.zs";
 import { normalizeForeignContracts, parseForeignContracts } from "../../compiler/frontend/foreign-contracts.zs";
 import { parseModule, buildResolvedModules } from "../../compiler/frontend/module-graph.zs";
-import { ParsedModule, moduleSymbolIndex } from "../../compiler/frontend/module-symbols.zs";
-import { ModuleResolveError, ModuleSource, ModuleTypeSignature, ResolvedModule, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
+import { ParsedModule, moduleSymbolIndex, symbolPosition } from "../../compiler/frontend/module-symbols.zs";
+import { ModuleResolveError, ModuleSource, ModuleTypeSignature, ResolvedModule, moduleSymbol, moduleTypeSignatureWithMethods, symbolDraft } from "../../compiler/frontend/semantic-model.zs";
 import { ForeignTypeSignatures, NativeForeignModuleContract, attachForeignContracts } from "../../compiler/frontend/semantic-foreign.zs";
 
 function signature(in modules: Array<ResolvedModule>, index: usize, in name: String): ModuleTypeSignature throws String {
@@ -33,7 +33,8 @@ function inspect(in wirePath: String): void throws String {
   while (index < 4) {
     const namespace = index == 2 ? "other" : "native";
     const path = `/sharing-${index}.zs`;
-    const source = `import ${namespace} from "foreign-signature-sharing.h";`;
+    const before = index == 1 ? "\n\n" : "";
+    const source = `${before}import ${namespace} from "foreign-signature-sharing.h";`;
     const input = ModuleSource({ path: copy path, source, packageSpecifiers: Array<String>() });
     const module = match (attempt parseModule(input)) {
       success(value) => value;
@@ -61,6 +62,16 @@ function inspect(in wirePath: String): void throws String {
   if (first != second) throw "identical contract and namespace did not share";
   if (first == renamed || first == isolatedType) throw "distinct namespace or contract merged";
   if (first.executorAffinity != "" || isolatedType.executorAffinity != "thread.main") throw "affinity leaked between contracts";
+  const at = moduleSymbolIndex(modules[0], "native.ZSharedObject");
+  const elsewhere = moduleSymbolIndex(modules[1], "native.ZSharedObject");
+  if (modules[0].symbols[at] != modules[1].symbols[elsewhere]) throw "two imports of a header did not share its names";
+  const firstPlace = symbolPosition(modules[0], at);
+  const secondPlace = symbolPosition(modules[1], elsewhere);
+  if (firstPlace.line != 1 || secondPlace.line != 3) throw "a shared name lost the place of its import";
+  let changed = symbolDraft(modules[0].symbols[at]);
+  changed.valueType = "changed";
+  modules[0].symbols[at] = moduleSymbol(move changed);
+  if (modules[1].symbols[elsewhere].valueType != "") throw "a changed name changed in the other module";
   let checkedReturn = false;
   for (const method of renamed.methods) {
     if (method.name == "next") {

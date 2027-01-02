@@ -396,7 +396,7 @@ function nativeTypeNameHoldsCxx(
     some(found) => found;
     none => return false;
   };
-  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind == ModuleSymbolKind.classSymbol) return false;
   match (in symbol.typeSignature) {
     some(signature) => {
@@ -611,7 +611,7 @@ function resolvedTargetOffset(in graph: ModuleGraph, in resolution: ModuleCallRe
     resolution.targetModuleIndex >= graph.modules.length
     || resolution.targetSymbolIndex >= graph.modules[resolution.targetModuleIndex].symbols.length
   ) return 0;
-  const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
+  const symbol = graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
   return symbol.overloaded ? symbol.offset : 0;
 }
 
@@ -3214,7 +3214,7 @@ function genericAggregateFrameStorageSupported(
   };
   const identity = `${moduleIndex}:${name}`;
   for (const seen of visiting) { if (seen == identity) return true; }
-  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   return match (in symbol.typeSignature) {
     some(signature) => {
       if (signature.foreignKind.byteLength != 0) return false;
@@ -3312,7 +3312,7 @@ function nativeYieldFrameStorageSupported(
   };
   const identity = `${location.moduleIndex}:${location.symbolIndex}`;
   for (const seen of visiting) { if (seen == identity) return true; }
-  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   match (in symbol.typeSignature) {
     some(signature) => {
       if (signature.foreignKind == "objcInterface"
@@ -3833,7 +3833,7 @@ function typeHoldsObjCReference(in graph: ModuleGraph, moduleIndex: usize, in na
     some(found) => found;
     none => return false;
   };
-  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.enumSymbol) return false;
   const identity = `${location.moduleIndex}:${location.symbolIndex}`;
   for (const seen of visiting) {

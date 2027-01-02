@@ -24,6 +24,7 @@ import {
   ModuleForeignUnionVariantSignature,
   ModuleFunctionSignature,
   ModuleFieldSignature,
+  ModuleHeaderImport,
   ModuleLeftOutMethod,
   ModuleMethodSignature,
   ModuleObjCAvailabilitySignature,
@@ -32,13 +33,17 @@ import {
   ModuleResolveError,
   ModuleResolveErrorKind,
   ModuleSymbol,
+  ModuleSymbolDraft,
   ModuleSymbolKind,
   ModuleTypeParameterConstraint,
   ModuleTypeSignature,
   ModuleVariantSignature,
   ResolvedModule,
   SharedFunctionSignature,
+  SharedHeaderNames,
   moduleResolutionError,
+  moduleSymbol,
+  symbolDraft,
 } from "./semantic-model.zs";
 import {
   nativeFunctionSignature,
@@ -71,8 +76,8 @@ struct ForeignNameIndices {
 // One immutable semantic projection per validated contract identity and local
 // namespace. Different sidecars, aliases, and target facts must never merge.
 // A caller that resolves one graph after another may keep the cache, as `z lsp`
-// does; symbols keep their own source locations, headers, and visibility while
-// retaining these shared signatures.
+// does; a module's own symbols for what it imports by name keep their locations
+// while retaining these shared signatures.
 export readonly class ForeignTypeSignatures {
   contracts: NativeForeignContractSet;
   namespace: String;
@@ -81,11 +86,13 @@ export readonly class ForeignTypeSignatures {
   types: Array<ModuleTypeSignature>;
   interfaces: Array<ModuleTypeSignature>;
   protocols: Array<ModuleTypeSignature>;
+  names: SharedHeaderNames;
 }
 
 function sharedForeignTypeSignatures(
   in contracts: NativeForeignContractSet,
   in namespace: String,
+  selective: boolean,
   inout cache: Array<ForeignTypeSignatures>
 ): ForeignTypeSignatures {
   for (const entry of cache) {
@@ -110,6 +117,18 @@ function sharedForeignTypeSignatures(
   for (const protocol of contracts.objectiveCProtocols) {
     protocols.push(objcProtocolTypeSignature(protocol, contracts, indices, namespace));
   }
+  let symbols = Array<ModuleSymbol>();
+  appendForeignTypes(inout symbols, contracts, indices, types, namespace);
+  appendForeignObjCTypes(inout symbols, contracts, protocols, interfaces, namespace);
+  if (!selective) {
+    appendNamespaceFunctions(inout symbols, contracts, indices, functions, namespace);
+    appendNamespaceConstants(inout symbols, contracts, indices, namespace);
+  }
+  const names = new SharedHeaderNames({
+    namespace: copy namespace,
+    indices: buildModuleSymbolIndices(symbols),
+    symbols,
+  });
   const signatures = new ForeignTypeSignatures({
     contracts,
     namespace: copy namespace,
@@ -118,6 +137,7 @@ function sharedForeignTypeSignatures(
     types,
     interfaces,
     protocols,
+    names,
   });
   cache.push(signatures);
   return signatures;
@@ -1062,39 +1082,38 @@ function attachSelectiveFunction(
       overloadIndex = overloadIndex + 1;
       if (contract.name != importedName) continue;
       const symbol = foreignFunctionSymbol(
-        contract, signature, contracts, indices, namespace, localName,
+        contract, signature, contracts, indices, namespace, localName, "",
         modules[moduleIndex].symbols[symbolIndex].offset, line, column
       );
       if (first) {
         modules[moduleIndex].symbols[symbolIndex] = symbol;
         first = false;
-      } else modules[moduleIndex].symbols.push(symbol);
+      } else addSymbols(moduleIndex, inout modules, Array<ModuleSymbol>(symbol));
     }
-    modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
-      modules[moduleIndex].symbols
-    );
     return;
   }
-  modules[moduleIndex].symbols[symbolIndex].importedName =
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.importedName =
     contracts.functions[contractIndex].nativeName.copyBytes(
       0,
       contracts.functions[contractIndex].nativeName.byteLength
     );
-  modules[moduleIndex].symbols[symbolIndex].valueType = "";
-  modules[moduleIndex].symbols[symbolIndex].functionSignature =
+  entry.valueType = "";
+  entry.functionSignature =
     Option<SharedFunctionSignature>.some(signatures.functions[contractIndex]);
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader =
+  entry.foreignHeader =
     contracts.moduleSpecifier.copyBytes(
       0,
       contracts.moduleSpecifier.byteLength
     );
-  modules[moduleIndex].symbols[symbolIndex].foreignArguments =
+  entry.foreignArguments =
     foreignArgumentPlan(contracts.functions[contractIndex], contracts, indices, namespace);
   for (const successValue of contracts.functions[contractIndex].successValues) {
-    modules[moduleIndex].symbols[symbolIndex].foreignSuccessValues.push(
+    entry.foreignSuccessValues.push(
       successValue.copyBytes(0, successValue.byteLength)
     );
   }
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
 }
 
 function foreignLeafName(in name: String): String {
@@ -1135,6 +1154,7 @@ function foreignFunctionSymbol(
   in indices: ForeignNameIndices,
   in namespace: String,
   in name: String,
+  in memberRole: String,
   offset: usize,
   line: usize,
   column: usize
@@ -1145,7 +1165,7 @@ function foreignFunctionSymbol(
       successValue.copyBytes(0, successValue.byteLength)
     );
   }
-  return ModuleSymbol({
+  return moduleSymbol(ModuleSymbolDraft({
     name: name.copyBytes(0, name.byteLength),
     kind: ModuleSymbolKind.importedSymbol,
     exported: false,
@@ -1171,61 +1191,51 @@ function foreignFunctionSymbol(
     foreignOverloadName: contract.overloaded
       ? contract.name.copyBytes(0, contract.name.byteLength)
       : "",
-  });
+    foreignMemberRole: copy memberRole,
+  }));
 }
 
-function attachNamespaceFunctions(
-  moduleIndex: usize,
-  inout modules: Array<ResolvedModule>,
+function appendNamespaceFunctions(
+  inout symbols: Array<ModuleSymbol>,
   in contracts: NativeForeignContractSet,
-  in signatures: ForeignTypeSignatures,
-  in namespace: String,
-  offset: usize,
-  line: usize,
-  column: usize
+  in indices: ForeignNameIndices,
+  in signatures: Array<SharedFunctionSignature>,
+  in namespace: String
 ): void {
-  const indices = view signatures.indices;
   let names = Array<String>();
   let index: usize = 0;
   for (const contract of contracts.functions) {
     names.push(contract.name.copyBytes(0, contract.name.byteLength));
     const name = `${namespace}.${contract.name}`;
-    const signature = signatures.functions[index];
-    modules[moduleIndex].symbols.push(foreignFunctionSymbol(
-      contract, signature, contracts, indices, namespace, name, offset, line, column
+    const signature = signatures[index];
+    symbols.push(foreignFunctionSymbol(
+      contract, signature, contracts, indices, namespace, name, "", 0, 0, 0
     ));
     index = index + 1;
   }
   const ambiguous = ambiguousForeignLeafNames(names);
   index = 0;
   for (const contract of contracts.functions) {
-    const signature = signatures.functions[index];
+    const signature = signatures[index];
     index = index + 1;
     const leaf = foreignLeafName(contract.name);
     if (leaf.byteLength == contract.name.byteLength || ambiguous.has(leaf)) continue;
     const name = `${namespace}.${leaf}`;
-    modules[moduleIndex].symbols.push(foreignFunctionSymbol(
-      contract, signature, contracts, indices, namespace, name, offset, line, column
+    symbols.push(foreignFunctionSymbol(
+      contract, signature, contracts, indices, namespace, name, "", 0, 0, 0
     ));
   }
-  modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
-    modules[moduleIndex].symbols
-  );
 }
 
-function attachNamespaceConstants(
-  moduleIndex: usize,
-  inout modules: Array<ResolvedModule>,
+function appendNamespaceConstants(
+  inout symbols: Array<ModuleSymbol>,
   in contracts: NativeForeignContractSet,
   in indices: ForeignNameIndices,
-  in namespace: String,
-  offset: usize,
-  line: usize,
-  column: usize
+  in namespace: String
 ): void {
   for (const contract of contracts.constants) {
     const name = `${namespace}.${contract.name}`;
-    modules[moduleIndex].symbols.push(ModuleSymbol({
+    symbols.push(moduleSymbol(ModuleSymbolDraft({
       name,
       kind: ModuleSymbolKind.importedSymbol,
       exported: false,
@@ -1250,15 +1260,12 @@ function attachNamespaceConstants(
       ),
       foreignSuccessValues: Array<String>(),
       foreignArguments: Array<ModuleForeignArgument>(),
-      offset,
-      line,
-      column,
+      offset: 0,
+      line: 0,
+      column: 0,
       foreignStored: contract.stored,
-    }));
+    })));
   }
-  modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
-    modules[moduleIndex].symbols
-  );
 }
 
 // A C++ member as a function contract named by its qualified C++ path, so it
@@ -1338,8 +1345,7 @@ function interfaceMethodSignatures(
 // Constructors and static methods of a C++ value type are reachable through
 // the type's path: `T(args)` and `T.method(args)` call them directly.
 function pushCxxValueCallables(
-  moduleIndex: usize,
-  inout modules: Array<ResolvedModule>,
+  inout symbols: Array<ModuleSymbol>,
   in type: NativeForeignTypeContract,
   in contracts: NativeForeignContractSet,
   in indices: ForeignNameIndices,
@@ -1358,9 +1364,9 @@ function pushCxxValueCallables(
     const signature = new SharedFunctionSignature({
       signature: foreignFunctionSignature(contract, contracts, indices, namespace),
     });
-    let symbol = foreignFunctionSymbol(contract, signature, contracts, indices, namespace, name, offset, line, column);
-    symbol.foreignMemberRole = member.role.copyBytes(0, member.role.byteLength);
-    modules[moduleIndex].symbols.push(move symbol);
+    symbols.push(foreignFunctionSymbol(
+      contract, signature, contracts, indices, namespace, name, member.role, offset, line, column
+    ));
   }
 }
 
@@ -1501,11 +1507,33 @@ function foreignTypeSignature(
   });
 }
 
-function attachForeignTypes(
+function addSymbols(moduleIndex: usize, inout modules: Array<ResolvedModule>, added: Array<ModuleSymbol>): void {
+  for (const symbol of added) {
+    modules[moduleIndex].symbols.push(symbol);
+  }
+  // A header's names are found through its import, not here.
+  let indices = Map<String, usize>();
+  let header: usize = 0;
+  let index: usize = 0;
+  while (index < modules[moduleIndex].symbols.length) {
+    if (header < modules[moduleIndex].headerImports.length
+      && modules[moduleIndex].headerImports[header].start == index) {
+      index = index + modules[moduleIndex].headerImports[header].names.symbols.length;
+      header = header + 1;
+      continue;
+    }
+    indices.set(copy modules[moduleIndex].symbols[index].name, index);
+    index = index + 1;
+  }
+  modules[moduleIndex].symbolIndices = indices;
+}
+
+// Gives a module the names of a header it imports as `namespace`.
+function attachHeaderNames(
   moduleIndex: usize,
   inout modules: Array<ResolvedModule>,
   in contracts: NativeForeignContractSet,
-  in signatures: ForeignTypeSignatures,
+  names: SharedHeaderNames,
   in namespace: String,
   offset: usize,
   line: usize,
@@ -1520,7 +1548,7 @@ function attachForeignTypes(
     namespace
   );
   if (namespaceIndex >= modules[moduleIndex].symbols.length) {
-    modules[moduleIndex].symbols.push(ModuleSymbol({
+    addSymbols(moduleIndex, inout modules, Array<ModuleSymbol>(moduleSymbol(ModuleSymbolDraft({
       name: namespace.copyBytes(0, namespace.byteLength),
       kind: ModuleSymbolKind.namespaceSymbol,
       exported: false,
@@ -1546,40 +1574,45 @@ function attachForeignTypes(
       foreignLeftOutFunctions: copy contracts.leftOutFunctions,
       foreignFramework: contracts.framework.byteLength > 0,
       foreignUndeclaredClasses: undeclaredClasses,
-    }));
+    }))));
   } else {
-    modules[moduleIndex].symbols[namespaceIndex].foreignLeftOutFunctions = copy contracts.leftOutFunctions;
-    modules[moduleIndex].symbols[namespaceIndex].foreignFramework = contracts.framework.byteLength > 0;
-    modules[moduleIndex].symbols[namespaceIndex].foreignUndeclaredClasses = undeclaredClasses;
-    modules[moduleIndex].symbols[namespaceIndex].importedName =
-      contracts.moduleSpecifier.copyBytes(
-        0,
-        contracts.moduleSpecifier.byteLength
-      );
-    modules[moduleIndex].symbols[namespaceIndex].foreignHeader =
-      contracts.moduleSpecifier.copyBytes(
-        0,
-        contracts.moduleSpecifier.byteLength
-      );
+    let entry = symbolDraft(modules[moduleIndex].symbols[namespaceIndex]);
+    entry.foreignLeftOutFunctions = copy contracts.leftOutFunctions;
+    entry.foreignFramework = contracts.framework.byteLength > 0;
+    entry.foreignUndeclaredClasses = undeclaredClasses;
+    entry.importedName = copy contracts.moduleSpecifier;
+    entry.foreignHeader = copy contracts.moduleSpecifier;
+    modules[moduleIndex].symbols[namespaceIndex] = moduleSymbol(move entry);
   }
+  const start = modules[moduleIndex].symbols.length;
+  for (const symbol of names.symbols) {
+    modules[moduleIndex].symbols.push(symbol);
+  }
+  modules[moduleIndex].headerImports.push(ModuleHeaderImport({ start, names, offset, line, column }));
+}
+
+function appendForeignTypes(
+  inout symbols: Array<ModuleSymbol>,
+  in contracts: NativeForeignContractSet,
+  in indices: ForeignNameIndices,
+  in signatures: Array<ModuleTypeSignature>,
+  in namespace: String
+): void {
   let names = Array<String>();
   let added = Set<String>();
   let typeIndex: usize = 0;
   for (const type of contracts.types) {
     names.push(type.name.copyBytes(0, type.name.byteLength));
     const name = `${namespace}.${type.name}`;
-    if (
-      added.has(name)
-      || moduleSymbolIndex(modules[moduleIndex], name) < modules[moduleIndex].symbols.length
-    ) {
+    if (added.has(name)) {
       typeIndex = typeIndex + 1;
       continue;
     }
-    modules[moduleIndex].symbols.push(foreignTypeSymbol(
-      type, contracts, signatures, typeIndex, name, offset, line, column
+    symbols.push(foreignTypeSymbol(
+      type, contracts, signatures[typeIndex], name, 0, 0, 0
     ));
     if (type.kind == "value") pushCxxValueCallables(
-      moduleIndex, inout modules, type, contracts, signatures.indices, namespace, name, offset, line, column
+      inout symbols, type, contracts, indices, namespace, name, 0, 0, 0
     );
     added.add(copy name);
     typeIndex = typeIndex + 1;
@@ -1595,35 +1628,29 @@ function attachForeignTypes(
       leaf.byteLength != type.name.byteLength
       && !ambiguous.has(leaf)
       && !added.has(name)
-      && moduleSymbolIndex(modules[moduleIndex], name) >= modules[moduleIndex].symbols.length
     ) {
-      modules[moduleIndex].symbols.push(foreignTypeSymbol(
-        type, contracts, signatures, typeIndex, name, offset, line, column
+      symbols.push(foreignTypeSymbol(
+        type, contracts, signatures[typeIndex], name, 0, 0, 0
       ));
       if (type.kind == "value") pushCxxValueCallables(
-        moduleIndex, inout modules, type, contracts, signatures.indices, namespace, name, offset, line, column
+        inout symbols, type, contracts, indices, namespace, name, 0, 0, 0
       );
       added.add(copy name);
     }
     typeIndex = typeIndex + 1;
   }
-  modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
-    modules[moduleIndex].symbols
-  );
 }
 
 function foreignTypeSymbol(
   in type: NativeForeignTypeContract,
   in contracts: NativeForeignContractSet,
-  in signatures: ForeignTypeSignatures,
-  typeIndex: usize,
+  signature: ModuleTypeSignature,
   in name: String,
   offset: usize,
   line: usize,
   column: usize
 ): ModuleSymbol {
-  const signature = signatures.types[typeIndex];
-  return ModuleSymbol({
+  return moduleSymbol(ModuleSymbolDraft({
     name: name.copyBytes(0, name.byteLength),
     kind: type.kind == "enum"
       ? ModuleSymbolKind.enumSymbol
@@ -1645,41 +1672,24 @@ function foreignTypeSymbol(
     offset,
     line,
     column,
-  });
+  }));
 }
 
-function attachForeignObjCTypes(
-  moduleIndex: usize,
-  inout modules: Array<ResolvedModule>,
+function appendForeignObjCTypes(
+  inout symbols: Array<ModuleSymbol>,
   in contracts: NativeForeignContractSet,
-  in signatures: ForeignTypeSignatures,
-  in namespace: String,
-  offset: usize,
-  line: usize,
-  column: usize
+  in protocols: Array<ModuleTypeSignature>,
+  in interfaces: Array<ModuleTypeSignature>,
+  in namespace: String
 ): void {
+  const types = buildModuleSymbolIndices(symbols);
   let protocolIndex: usize = 0;
   for (const protocol of contracts.objectiveCProtocols) {
-    const signature = signatures.protocols[protocolIndex];
+    const signature = protocols[protocolIndex];
     protocolIndex = protocolIndex + 1;
     const name = `${namespace}.${protocol.name}`;
-    const existingProtocol = moduleSymbolIndex(modules[moduleIndex], name);
-    if (existingProtocol < modules[moduleIndex].symbols.length) {
-      modules[moduleIndex].symbols[existingProtocol].kind =
-        ModuleSymbolKind.traitSymbol;
-      modules[moduleIndex].symbols[existingProtocol].importedName =
-        protocol.nativeName.copyBytes(0, protocol.nativeName.byteLength);
-      modules[moduleIndex].symbols[existingProtocol].valueType = "";
-      modules[moduleIndex].symbols[existingProtocol].typeSignature =
-        Option<ModuleTypeSignature>.some(signature);
-      modules[moduleIndex].symbols[existingProtocol].foreignHeader =
-        contracts.moduleSpecifier.copyBytes(
-          0,
-          contracts.moduleSpecifier.byteLength
-        );
-      continue;
-    }
-    modules[moduleIndex].symbols.push(ModuleSymbol({
+    const present = indexedForeignName(types, name);
+    const symbol = moduleSymbol(ModuleSymbolDraft({
       name,
       kind: ModuleSymbolKind.traitSymbol,
       exported: false,
@@ -1699,39 +1709,22 @@ function attachForeignObjCTypes(
       ),
       foreignSuccessValues: Array<String>(),
       foreignArguments: Array<ModuleForeignArgument>(),
-      offset,
-      line,
-      column,
+      offset: 0,
+      line: 0,
+      column: 0,
     }));
+    match (present) {
+      some(index) => symbols[index] = symbol;
+      none => symbols.push(symbol);
+    }
   }
   let interfaceIndex: usize = 0;
   for (const interface_ of contracts.objectiveCInterfaces) {
-    const signature = signatures.interfaces[interfaceIndex];
+    const signature = interfaces[interfaceIndex];
     interfaceIndex = interfaceIndex + 1;
     const name = `${namespace}.${interface_.name}`;
-    const existingInterface = moduleSymbolIndex(modules[moduleIndex], name);
-    if (existingInterface < modules[moduleIndex].symbols.length) {
-      // Preserve every protocol until concrete interfaces are attached. When
-      // an SDK retains a legacy protocol with the same public spelling as a
-      // modern class, the later interface owns ordinary Z type positions.
-      modules[moduleIndex].symbols[existingInterface].kind =
-        ModuleSymbolKind.classSymbol;
-      modules[moduleIndex].symbols[existingInterface].importedName =
-        interface_.nativeName.copyBytes(
-          0,
-          interface_.nativeName.byteLength
-        );
-      modules[moduleIndex].symbols[existingInterface].valueType = "";
-      modules[moduleIndex].symbols[existingInterface].typeSignature =
-        Option<ModuleTypeSignature>.some(signature);
-      modules[moduleIndex].symbols[existingInterface].foreignHeader =
-        contracts.moduleSpecifier.copyBytes(
-          0,
-          contracts.moduleSpecifier.byteLength
-        );
-      continue;
-    }
-    modules[moduleIndex].symbols.push(ModuleSymbol({
+    const present = indexedForeignName(types, name);
+    const symbol = moduleSymbol(ModuleSymbolDraft({
       name,
       kind: ModuleSymbolKind.classSymbol,
       exported: false,
@@ -1751,15 +1744,22 @@ function attachForeignObjCTypes(
       ),
       foreignSuccessValues: Array<String>(),
       foreignArguments: Array<ModuleForeignArgument>(),
-      offset,
-      line,
-      column,
+      offset: 0,
+      line: 0,
+      column: 0,
     }));
+    // Preserve every protocol until concrete interfaces are attached. When
+    // an SDK retains a legacy protocol with the same public spelling as a
+    // modern class, the later interface owns ordinary Z type positions.
+    match (present) {
+      some(index) => symbols[index] = symbol;
+      none => symbols.push(symbol);
+    }
   }
   for (const alias of contracts.objectiveCAliases) {
     const name = `${namespace}.${alias.name}`;
-    if (moduleSymbolIndex(modules[moduleIndex], name) < modules[moduleIndex].symbols.length) continue;
-    modules[moduleIndex].symbols.push(ModuleSymbol({
+    if (types.has(name)) continue;
+    symbols.push(moduleSymbol(ModuleSymbolDraft({
       name,
       kind: ModuleSymbolKind.typeAliasSymbol,
       exported: false,
@@ -1773,14 +1773,11 @@ function attachForeignObjCTypes(
       foreignHeader: copy contracts.moduleSpecifier,
       foreignSuccessValues: Array<String>(),
       foreignArguments: Array<ModuleForeignArgument>(),
-      offset,
-      line,
-      column,
-    }));
+      offset: 0,
+      line: 0,
+      column: 0,
+    })));
   }
-  modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
-    modules[moduleIndex].symbols
-  );
 }
 
 // The Z type that `CFStringRef` or `CFTypeRef` names.
@@ -1798,22 +1795,24 @@ function attachSelectiveConstant(
   constantIndex: usize
 ): void {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], localName);
-  modules[moduleIndex].symbols[symbolIndex].importedName =
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.importedName =
     contracts.constants[constantIndex].nativeName.copyBytes(
       0,
       contracts.constants[constantIndex].nativeName.byteLength
     );
-  modules[moduleIndex].symbols[symbolIndex].valueType = localObjCTypeName(
+  entry.valueType = localObjCTypeName(
     contracts,
     indices,
     namespace,
     contracts.constants[constantIndex].typeName
   );
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader =
+  entry.foreignHeader =
     contracts.moduleSpecifier.copyBytes(
       0,
       contracts.moduleSpecifier.byteLength
     );
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
 }
 
 function attachSelectiveType(
@@ -1826,25 +1825,27 @@ function attachSelectiveType(
   typeIndex: usize
 ): void {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], localName);
-  modules[moduleIndex].symbols[symbolIndex].kind =
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.kind =
     contracts.types[typeIndex].kind == "enum"
       ? ModuleSymbolKind.enumSymbol
       : ModuleSymbolKind.structSymbol;
-  modules[moduleIndex].symbols[symbolIndex].importedName =
+  entry.importedName =
     contracts.types[typeIndex].nativeName.copyBytes(
       0,
       contracts.types[typeIndex].nativeName.byteLength
     );
-  modules[moduleIndex].symbols[symbolIndex].valueType = "";
-  modules[moduleIndex].symbols[symbolIndex].typeSignature =
+  entry.valueType = "";
+  entry.typeSignature =
     Option<ModuleTypeSignature>.some(
       signatures.types[typeIndex]
     );
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader =
+  entry.foreignHeader =
     contracts.moduleSpecifier.copyBytes(
       0,
       contracts.moduleSpecifier.byteLength
     );
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
 }
 
 function foreignNamespaceImported(
@@ -1877,15 +1878,18 @@ function attachSelectiveNamespace(
   const offset = modules[moduleIndex].symbols[symbolIndex].offset;
   const line = modules[moduleIndex].symbols[symbolIndex].line;
   const column = modules[moduleIndex].symbols[symbolIndex].column;
-  modules[moduleIndex].symbols[symbolIndex].kind = ModuleSymbolKind.namespaceSymbol;
-  modules[moduleIndex].symbols[symbolIndex].targetModule = Option<usize>.none;
-  modules[moduleIndex].symbols[symbolIndex].importedName =
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.kind = ModuleSymbolKind.namespaceSymbol;
+  entry.targetModule = Option<usize>.none;
+  entry.importedName =
     contracts.moduleSpecifier.copyBytes(0, contracts.moduleSpecifier.byteLength);
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader =
+  entry.foreignHeader =
     contracts.moduleSpecifier.copyBytes(0, contracts.moduleSpecifier.byteLength);
-  modules[moduleIndex].symbols[symbolIndex].valueType = "";
-  modules[moduleIndex].symbols[symbolIndex].functionSignature =
+  entry.valueType = "";
+  entry.functionSignature =
     Option<SharedFunctionSignature>.none;
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
+  let symbols = Array<ModuleSymbol>();
   const prefix = `${importedName}.`;
   let functionIndex: usize = 0;
   for (const contract of contracts.functions) {
@@ -1894,8 +1898,8 @@ function attachSelectiveNamespace(
     if (!stringStartsWith(contract.name, prefix)) continue;
     const rest = contract.name.copyBytes(prefix.byteLength, contract.name.byteLength);
     const name = `${localName}.${rest}`;
-    modules[moduleIndex].symbols.push(foreignFunctionSymbol(
-      contract, signature, contracts, signatures.indices, namespace, name, offset, line, column
+    symbols.push(foreignFunctionSymbol(
+      contract, signature, contracts, signatures.indices, namespace, name, "", offset, line, column
     ));
   }
   let typeIndex: usize = 0;
@@ -1903,18 +1907,16 @@ function attachSelectiveNamespace(
     if (stringStartsWith(type.name, prefix)) {
       const rest = type.name.copyBytes(prefix.byteLength, type.name.byteLength);
       const name = `${localName}.${rest}`;
-      modules[moduleIndex].symbols.push(foreignTypeSymbol(
-        type, contracts, signatures, typeIndex, name, offset, line, column
+      symbols.push(foreignTypeSymbol(
+        type, contracts, signatures.types[typeIndex], name, offset, line, column
       ));
       if (type.kind == "value") pushCxxValueCallables(
-        moduleIndex, inout modules, type, contracts, signatures.indices, namespace, name, offset, line, column
+        inout symbols, type, contracts, signatures.indices, namespace, name, offset, line, column
       );
     }
     typeIndex = typeIndex + 1;
   }
-  modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
-    modules[moduleIndex].symbols
-  );
+  addSymbols(moduleIndex, inout modules, move symbols);
 }
 
 function attachSelectiveObjCInterface(
@@ -1928,18 +1930,20 @@ function attachSelectiveObjCInterface(
 ): void {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], localName);
   const interface_ = view contracts.objectiveCInterfaces[typeIndex];
-  modules[moduleIndex].symbols[symbolIndex].kind = ModuleSymbolKind.classSymbol;
-  modules[moduleIndex].symbols[symbolIndex].importedName =
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.kind = ModuleSymbolKind.classSymbol;
+  entry.importedName =
     interface_.nativeName.copyBytes(0, interface_.nativeName.byteLength);
-  modules[moduleIndex].symbols[symbolIndex].valueType = "";
-  modules[moduleIndex].symbols[symbolIndex].typeSignature = Option<ModuleTypeSignature>.some(
+  entry.valueType = "";
+  entry.typeSignature = Option<ModuleTypeSignature>.some(
     signatures.interfaces[typeIndex]
   );
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader =
+  entry.foreignHeader =
     contracts.moduleSpecifier.copyBytes(
       0,
       contracts.moduleSpecifier.byteLength
     );
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
 }
 
 function attachSelectiveObjCAlias(
@@ -1951,11 +1955,13 @@ function attachSelectiveObjCAlias(
   in localName: String
 ): void {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], localName);
-  modules[moduleIndex].symbols[symbolIndex].kind = ModuleSymbolKind.typeAliasSymbol;
-  modules[moduleIndex].symbols[symbolIndex].importedName = objcAliasTarget(alias, namespace);
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader = copy header;
-  modules[moduleIndex].symbols[symbolIndex].targetModule = Option<usize>.none;
-  modules[moduleIndex].symbols[symbolIndex].valueType = "";
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.kind = ModuleSymbolKind.typeAliasSymbol;
+  entry.importedName = objcAliasTarget(alias, namespace);
+  entry.foreignHeader = copy header;
+  entry.targetModule = Option<usize>.none;
+  entry.valueType = "";
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
 }
 
 function attachSelectiveObjCProtocol(
@@ -1969,18 +1975,20 @@ function attachSelectiveObjCProtocol(
 ): void {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], localName);
   const protocol = view contracts.objectiveCProtocols[typeIndex];
-  modules[moduleIndex].symbols[symbolIndex].kind = ModuleSymbolKind.traitSymbol;
-  modules[moduleIndex].symbols[symbolIndex].importedName =
+  let entry = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+  entry.kind = ModuleSymbolKind.traitSymbol;
+  entry.importedName =
     protocol.nativeName.copyBytes(0, protocol.nativeName.byteLength);
-  modules[moduleIndex].symbols[symbolIndex].valueType = "";
-  modules[moduleIndex].symbols[symbolIndex].typeSignature = Option<ModuleTypeSignature>.some(
+  entry.valueType = "";
+  entry.typeSignature = Option<ModuleTypeSignature>.some(
     signatures.protocols[typeIndex]
   );
-  modules[moduleIndex].symbols[symbolIndex].foreignHeader =
+  entry.foreignHeader =
     contracts.moduleSpecifier.copyBytes(
       0,
       contracts.moduleSpecifier.byteLength
     );
+  modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move entry);
 }
 
 function attachModuleContract(
@@ -2008,23 +2016,15 @@ function attachModuleContract(
     if (declaration.header != binding.contracts.moduleSpecifier) continue;
     matched = true;
     const namespace = moduleBindingName(declaration);
-    const signatures = sharedForeignTypeSignatures(binding.contracts, namespace, inout cache);
-    const indices = view signatures.indices;
-    attachForeignTypes(
-      moduleIndex,
-      inout modules,
-      binding.contracts,
-      signatures,
-      namespace,
-      declaration.offset,
-      declaration.line,
-      declaration.column
+    const signatures = sharedForeignTypeSignatures(
+      binding.contracts, namespace, declaration.selective, inout cache
     );
-    attachForeignObjCTypes(
+    const indices = view signatures.indices;
+    attachHeaderNames(
       moduleIndex,
       inout modules,
       binding.contracts,
-      signatures,
+      signatures.names,
       namespace,
       declaration.offset,
       declaration.line,
@@ -2146,27 +2146,6 @@ function attachModuleContract(
           }
         }
       }
-    } else {
-      attachNamespaceFunctions(
-        moduleIndex,
-        inout modules,
-        binding.contracts,
-        signatures,
-        namespace,
-        declaration.offset,
-        declaration.line,
-        declaration.column
-      );
-      attachNamespaceConstants(
-        moduleIndex,
-        inout modules,
-        binding.contracts,
-        indices,
-        namespace,
-        declaration.offset,
-        declaration.line,
-        declaration.column
-      );
     }
   }
   // An import left out for an error leaves its contract without one.
