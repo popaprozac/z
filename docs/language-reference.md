@@ -2562,6 +2562,31 @@ remain explicit at both declaration and call sites.
 owned value storage or when the final strong class reference ends. Fallible
 resource shutdown belongs in an explicit operation such as `close()`.
 
+A class's `deinit` can use `this` as a method can: keep it in a local, pass it
+on, or capture it in a closure. Each reference made there has to end before the
+`deinit` does. One that is still held stops the program:
+
+```z
+class Desk {
+  name: String;
+  shelf: Shelf;
+
+  constructor(name: String, shelf: Shelf) {
+    this.name = name;
+    this.shelf = shelf;
+  }
+
+  deinit {
+    const desk = this; // ends with the `deinit`
+    console.log(desk.name);
+    let shelf = this.shelf;
+    shelf.add(desk); // Z runtime error: Desk was kept by its own deinit
+  }
+}
+```
+
+A `Weak<T>` made in the `deinit` is expired afterwards.
+
 Custom cleanup is thread-local unless it opts into a checked contract:
 
 ```z
