@@ -5,7 +5,9 @@ import { TextBuffer } from "std/text";
 import { Token, TokenKind } from "../frontend/lexer.zs";
 import { iterationModulePath, iterationModuleSource } from "../frontend/module-paths.zs";
 import { moduleSymbolIndex, reexportSymbolIndex } from "../frontend/module-symbols.zs";
-import { ModuleGraph, ModuleSymbol, ModuleSymbolKind } from "../frontend/semantic-model.zs";
+import {
+  ModuleComCall, ModuleGraph, ModuleSymbol, ModuleSymbolKind, comHandlerMayBeNull,
+} from "../frontend/semantic-model.zs";
 import { sourceTypeDisplayName } from "../frontend/semantic-type-identities.zs";
 import { SourceCache, readSourceText } from "./foreign-project.zs";
 
@@ -345,7 +347,8 @@ export function parameterList(
   in modes: Array<String>,
   in names: Array<String>,
   in types: Array<String>,
-  defaulted: usize
+  defaulted: usize,
+  in comCall: ModuleComCall
 ): String {
   let output = TextBuffer();
   let index: usize = 0;
@@ -359,7 +362,10 @@ export function parameterList(
       output.append(names[index]);
       output.append(": ");
     }
-    output.append(sourceTypeDisplayName(graph.modules, moduleIndex, types[index]));
+    const type = sourceTypeDisplayName(graph.modules, moduleIndex, types[index]);
+    // A closure's type has no null of its own; the call takes it.
+    if (comHandlerMayBeNull(comCall, index)) output.append(`(${type}) | null`);
+    else output.append(type);
     // The last `defaulted` ones may be left off. Only methods that Z provides
     // are shown this way, and each of their defaults is 0.
     if (index + defaulted >= types.length) output.append(" = 0");

@@ -387,7 +387,7 @@ function signatureText(
     output.append(">");
   }
   output.append("(");
-  output.append(parameterList(graph, moduleIndex, signature.parameterModes, names, signature.parameterTypes, signature.defaultedParameters));
+  output.append(parameterList(graph, moduleIndex, signature.parameterModes, names, signature.parameterTypes, signature.defaultedParameters, signature.comCall));
   output.append("): ");
   output.append(sourceTypeDisplayName(graph.modules, moduleIndex, signature.returnType));
   if (signature.errorType.byteLength > 0) {
