@@ -1,0 +1,16 @@
+plain 6 3
+text lamp! lamp
+nested 4
+alias 7
+field 4
+link 2
+main 2
+this 6
+method 4
+any 1
+scope 1
+many 800
+result 8
+held 5
+released
+done

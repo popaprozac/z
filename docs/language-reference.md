@@ -1647,7 +1647,9 @@ such storage across threads when every reachable element is also shareable.
 When every reachable field is similarly immutable and safe to destroy on any
 thread, Z infers the class as shareable and uses atomic ARC for its references.
 Mutable collections, mutable receiver methods, unannotated custom `deinit`, and native
-identity without a threading contract prevent that inference.
+identity without a threading contract prevent that inference. The type arguments of a
+generic class count as what its fields hold: threads share a `Box<String>`, but not a
+`Box<Array<i32>>`.
 
 ## Ownership capabilities
 

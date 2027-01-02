@@ -387,6 +387,7 @@ import {
   arenaOwnerBundleFieldName,
   nativeHandleAddressProblem,
   substituteGenericType,
+  typeArgumentBindings,
   typeContainsForeignValueStorage,
   typeContainsNativeObjCStorage,
   typeHoldsThreadBoundStorage,
@@ -7943,6 +7944,11 @@ function inferCVariadicArgumentType(
   );
 }
 
+function typeIsCollection(in typeName: String): boolean {
+  return typeName == "TextBuffer" || stringStartsWith(typeName, "Array<")
+    || stringStartsWith(typeName, "Map<") || stringStartsWith(typeName, "Set<");
+}
+
 // A class captured by thread.spawn crosses only as deeply readonly shared
 // identity, as in Stage 0 (Z0704), which names the first reason it cannot.
 // Only those named reasons reject here; Stage 0 also accepts some identities
@@ -7995,6 +8001,25 @@ function requireThreadSpawnClassCapture(
               }
             }
             none => {}
+          }
+        }
+        let arguments = Array<String>();
+        match (genericTypeShape(actual)) {
+          some(generic) => arguments = copy generic.arguments;
+          none => {}
+        }
+        const substitutions = typeArgumentBindings(
+          modules, moduleIndex, location.moduleIndex, signature.typeParameters, arguments
+        );
+        for (const field of signature.fields) {
+          if (reason.byteLength > 0) continue;
+          const fieldType = substituteGenericType(field.typeName, substitutions);
+          if (typeIsThreadShareable(modules, location.moduleIndex, fieldType)) continue;
+          const visiting = Array<String>();
+          const held = transparentTypeName(modules, location.moduleIndex, fieldType);
+          if (typeIsCollection(held)
+            || typeHoldsThreadBoundStorage(modules, location.moduleIndex, fieldType, visiting)) {
+            reason = `: threads cannot share ${captureType}.${field.name} of type ${fieldType}`;
           }
         }
       }
