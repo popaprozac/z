@@ -4779,6 +4779,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
     "direct 7", "ordered 7 7", "param 8", "deep 9", "blocky 10", "try 7", "shadow parameter", "owned 7 7 owned 7 7",
     "borrowing 7", "",
   ].join("\n"));
+  // A worker reads what it captured through a pointer, an async closure inside
+  // it from a copy of its own.
+  const closuresInWorkers = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-closures-in-workers.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closuresInWorkers.status, 0, closuresInWorkers.stderr);
+  assert.equal(closuresInWorkers.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-async-closures-in-workers.txt"), "utf8"));
   // A class field holds a TaskScope; work scheduled from main may capture a
   // callable that runs on main; a placed block lends the scope on; a
   // TaskControl may be discarded.
