@@ -5256,6 +5256,33 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(workersWithThis.status, 0, workersWithThis.stderr);
   assert.equal(workersWithThis.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-workers-with-this.txt"), "utf8"));
+  const sharedGenericClasses = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-shared-generic-classes.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(sharedGenericClasses.status, 0, sharedGenericClasses.stderr);
+  assert.equal(sharedGenericClasses.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-shared-generic-classes.txt"), "utf8"));
+  // What a type argument or a field stores can still keep threads apart.
+  for (const [type, value, reason] of [
+    ["Box<Array<i32>>", "Array<i32>(1, 2)", "threads cannot share Box<Array<i32>>.value of type Array<i32>"],
+    ["Box<Counter>", "new Counter(1)", "threads cannot share Box<Counter>.value of type Counter"],
+    ["Counter", "1", 'Counter has mutable field "n"'],
+  ]) {
+    const source = resolve(directory, "shared-generic-class.zs");
+    writeFileSync(source, `import { thread } from "std/thread";
+class Counter { n: i32; constructor(n: i32) { this.n = n; } }
+readonly class Box<T> { value: T; constructor(value: T) { this.value = move value; } }
+async function main(): i32 {
+  const held = new ${type}(${value});
+  const worker = thread.spawn(move (): i32 => { const other = held; return 1; });
+  return await worker;
+}
+`);
+    const refused = spawnSync(driver, ["check", source], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    assert.equal(refused.status, 1, type);
+    assert.ok(refused.stderr.includes(`error[Z0704]: capture "held" of type ${type} cannot cross a native thread boundary: ${reason}`),
+      refused.stderr);
+  }
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {

@@ -117,6 +117,7 @@ import {
 import {
   substituteGenericType,
   typeHasCleanup,
+  declarationAllowsSharing,
   typeIsThreadShareable,
   typeIsThreadTransferable,
 } from "./semantic-type-ownership.zs";
@@ -1473,6 +1474,8 @@ struct LoweredGenericStructUse {
   customDeinit: boolean;
   deinitThreadAny: boolean = false;
   referenceType: boolean;
+  // A class whose declaration lets threads share its objects.
+  sharedClass: boolean = false;
   executorBound: boolean;
   traitInstance: boolean = false;
   // An instance of a generic class that extends an Objective-C one: its actual
@@ -2555,6 +2558,7 @@ function collectGenericStructUseFromType(
                   customDeinit: signature.customDeinit,
                   deinitThreadAny: signature.deinitThreadAny,
                   referenceType: symbol.kind == ModuleSymbolKind.classSymbol,
+                  sharedClass: symbol.kind == ModuleSymbolKind.classSymbol && declarationAllowsSharing(signature),
                   executorBound: symbol.kind == ModuleSymbolKind.classSymbol
                     && signature.executorAffinity.byteLength > 0,
                   traitInstance: symbol.kind == ModuleSymbolKind.traitSymbol,
@@ -2588,6 +2592,7 @@ function collectGenericStructUseFromType(
                   customDeinit: signature.customDeinit,
                   deinitThreadAny: signature.deinitThreadAny,
                   referenceType: symbol.kind == ModuleSymbolKind.classSymbol,
+                  sharedClass: symbol.kind == ModuleSymbolKind.classSymbol && declarationAllowsSharing(signature),
                   executorBound: symbol.kind == ModuleSymbolKind.classSymbol
                     && signature.executorAffinity.byteLength > 0,
                   traitInstance: symbol.kind == ModuleSymbolKind.traitSymbol,
@@ -41293,6 +41298,12 @@ function loweredStructExecutorBound(
   return false;
 }
 
+// Whether threads may share this instance, before its fields are asked.
+function instanceAllowsSharing(in use: LoweredGenericStructUse): boolean {
+  if (use.referenceType) return use.sharedClass;
+  return !use.customDeinit || use.deinitThreadAny;
+}
+
 function loweredStructThreadShareable(
   in structs: Array<LoweredStruct>,
   in name: String
@@ -41423,8 +41434,8 @@ function appendConcreteGenericStructs(
         ? LoweredTypeKind.classType
         : LoweredTypeKind.structType,
       executorBound: use.executorBound,
-      threadShareable: (!use.customDeinit || use.deinitThreadAny) && !use.referenceType,
-      workerDestructible: (!use.customDeinit || use.deinitThreadAny) && !use.referenceType,
+      threadShareable: instanceAllowsSharing(use),
+      workerDestructible: instanceAllowsSharing(use),
       needsDeinit: use.customDeinit || use.referenceType,
       resourceRelease: "",
       fields: Array<LoweredField>(),
@@ -41509,8 +41520,8 @@ function appendConcreteGenericStructs(
         const use = view uses[pending[position]];
         const slot = slots[position];
         let needsDeinit = use.customDeinit || use.referenceType;
-        let threadShareable = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
-        let workerDestructible = (!use.customDeinit || use.deinitThreadAny) && !use.referenceType;
+        let threadShareable = instanceAllowsSharing(use);
+        let workerDestructible = instanceAllowsSharing(use);
         let executorBound = use.executorBound;
         let fieldIndex: usize = 0;
         for (const sourceField of use.fields) {
@@ -41542,6 +41553,8 @@ function appendConcreteGenericStructs(
             visiting
           )) executorBound = true;
         }
+        // A worker that takes an object over shares it with its other owners.
+        if (use.referenceType) workerDestructible = threadShareable;
         if (
           importedTypes[slot].needsDeinit != needsDeinit
           || importedTypes[slot].threadShareable != threadShareable
@@ -41943,8 +41956,12 @@ function appendDeferredGenericAliasType(
       return true;
     }
     let fields = Array<LoweredField>();
+    let sharedClass = false;
     match (loweredStructCleanup(structs, use.emittedName)) {
-      some(_) => fields = loweredStructFields(structs, use.emittedName);
+      some(_) => {
+        fields = loweredStructFields(structs, use.emittedName);
+        sharedClass = use.referenceType && loweredStructThreadShareable(structs, use.emittedName);
+      }
       none => {}
     }
     types.push(LoweredImportedType({
@@ -41955,8 +41972,8 @@ function appendDeferredGenericAliasType(
         ? LoweredTypeKind.classType
         : LoweredTypeKind.structType,
       executorBound: use.executorBound,
-      threadShareable: false,
-      workerDestructible: (!use.customDeinit || use.deinitThreadAny) && !use.referenceType,
+      threadShareable: sharedClass,
+      workerDestructible: use.referenceType ? sharedClass : instanceAllowsSharing(use),
       needsDeinit: use.customDeinit || use.referenceType,
       resourceRelease: "",
       fields,
@@ -45371,25 +45388,25 @@ function appendLoweredProgram(
   // a function of its own, called through checked call evidence of its shape.
   let hops = Array<FunctionDeclaration>();
   for (const declaration of extended.functions) {
-    try collectMainHops(extended, importedTypes, evidence, declaration, threadNames, inout hops);
+    try collectMainHops(extended, liftingTypes, evidence, declaration, threadNames, inout hops);
   }
   // A method's hops name its bindings by its owned name.
   hoppedIndex = 0;
   while (hoppedIndex < hoppedMethods.length) {
     let owner = copy hoppedMethods[hoppedIndex];
     owner.name = semanticMethodOwnerName(program.aggregates[hoppedAggregates[hoppedIndex]].name, owner.name);
-    try collectMainHops(extended, importedTypes, evidence, owner, threadNames, inout hops);
+    try collectMainHops(extended, liftingTypes, evidence, owner, threadNames, inout hops);
     hoppedIndex = hoppedIndex + 1;
   }
   let hopCursor: usize = 0;
   while (hopCursor < hops.length) {
     const nested = copy hops[hopCursor];
-    try collectMainHops(extended, importedTypes, evidence, nested, threadNames, inout hops);
+    try collectMainHops(extended, liftingTypes, evidence, nested, threadNames, inout hops);
     hopCursor = hopCursor + 1;
   }
   for (const hop of hops) {
     const resolution = mainHopCallResolution(hop);
-    try collectProgramAsyncCallFunctionType(extended, importedTypes, resolution, inout functionTypes);
+    try collectProgramAsyncCallFunctionType(extended, liftingTypes, resolution, inout functionTypes);
     extended.functions.push(copy hop);
   }
   try appendLoweredProgramBody(extended, sourcePath, inout importedTypes, genericStructUses, genericMethodUses,

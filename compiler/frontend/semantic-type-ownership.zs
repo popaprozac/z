@@ -27,6 +27,7 @@ import {
 } from "./semantic-type-shapes.zs";
 import {
   ModuleSymbolKind,
+  ModuleTypeSignature,
   ResolvedModule,
 } from "./semantic-model.zs";
 
@@ -82,6 +83,42 @@ function copySymbolLocations(
     }));
   }
   return copied;
+}
+
+// What the parameters of a generic type stand for, named as its own module
+// names them.
+export function typeArgumentBindings(
+  in modules: Array<ResolvedModule>,
+  moduleIndex: usize,
+  ownerModuleIndex: usize,
+  in parameters: Array<String>,
+  in arguments: Array<String>
+): Array<NativeValueBinding> {
+  let bindings = Array<NativeValueBinding>();
+  let index: usize = 0;
+  while (index < parameters.length && index < arguments.length) {
+    const argument = rebaseTypeName(modules, moduleIndex, ownerModuleIndex, arguments[index]);
+    addValueBinding(inout bindings, parameters[index], argument);
+    index = index + 1;
+  }
+  return bindings;
+}
+
+// Whether several threads may use one value of this type at once, as far as
+// its own declaration tells: what its fields hold decides the rest.
+export function declarationAllowsSharing(in signature: ModuleTypeSignature): boolean {
+  if (
+    signature.foreignNativeName.byteLength > 0
+    || signature.executorAffinity.byteLength > 0
+    || (signature.customDeinit && !signature.deinitThreadAny)
+  ) return false;
+  for (const method of signature.methods) {
+    if (method.receiverMode == "inout") return false;
+  }
+  for (const field of signature.fields) {
+    if (!field.readonlyField || field.executorAffinity.byteLength > 0) return false;
+  }
+  return true;
 }
 
 function typeIsThreadShareableInner(
@@ -157,6 +194,7 @@ function typeIsThreadShareableInner(
       inout visiting
     );
   }
+  let arguments = Array<String>();
   match (genericTypeShape(actual)) {
     some(generic) => {
       if (generic.base == "Mutex" && generic.arguments.length == 1) {
@@ -188,7 +226,7 @@ function typeIsThreadShareableInner(
         }
         return true;
       }
-      return false;
+      arguments = copyStrings(generic.arguments);
     }
     none => {}
   }
@@ -204,14 +242,10 @@ function typeIsThreadShareableInner(
       match (in symbol.typeSignature) {
         some(signature) => {
           if (signature.foreignObjCThreadShare) return signature.executorAffinity.byteLength == 0;
-          if (
-            signature.foreignNativeName.byteLength > 0
-            || signature.executorAffinity.byteLength > 0
-            || (signature.customDeinit && !signature.deinitThreadAny)
-          ) return false;
-          for (const method of signature.methods) {
-            if (method.receiverMode == "inout") return false;
-          }
+          if (!declarationAllowsSharing(signature)) return false;
+          const substitutions = typeArgumentBindings(
+            modules, moduleIndex, location.moduleIndex, signature.typeParameters, arguments
+          );
           let nextVisiting = copyStrings(visiting);
           nextVisiting.push(actual.copyBytes(0, actual.byteLength));
           if (symbol.kind == ModuleSymbolKind.enumSymbol) {
@@ -230,18 +264,13 @@ function typeIsThreadShareableInner(
             }
           } else {
             for (const field of signature.fields) {
-              if (
-                !field.readonlyField
-                || field.executorAffinity.byteLength > 0
-                || !typeIsThreadShareableInner(
-                  modules,
-                  location.moduleIndex,
-                  field.typeName,
-                  inout nextVisiting
-                )
-              ) {
-                return false;
-              }
+              const fieldType = substituteGenericType(field.typeName, substitutions);
+              if (!typeIsThreadShareableInner(
+                modules,
+                location.moduleIndex,
+                fieldType,
+                inout nextVisiting
+              )) return false;
             }
           }
           return true;
