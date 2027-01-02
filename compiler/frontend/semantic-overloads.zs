@@ -198,8 +198,8 @@ export function overloadSourceName(in name: String): String {
 export function overloadMemberName(in symbol: ModuleSymbol): String {
   if (!symbol.overloaded) return copy symbol.name;
   return match (in symbol.functionSignature) {
-    some(signature) => {
-      const spelling = overloadSpelling(signature);
+    some(shared) => {
+      const spelling = overloadSpelling(shared.signature);
       select memberName(symbol.name, spelling);
     }
     none => copy symbol.name;
@@ -400,15 +400,14 @@ export function validateOverloadSets(
     let laterPosition: usize = 0;
     while (laterPosition < members.length) {
       const later = members[laterPosition];
-      const laterSignature = copy symbols[later].functionSignature;
       let earlierPosition: usize = 0;
       while (earlierPosition < laterPosition) {
         const earlier = members[earlierPosition];
         if (symbols[earlier].name == symbols[later].name) {
           match (in symbols[earlier].functionSignature) {
-            some(earlierSignature) => match (in laterSignature) {
-              some(laterMember) => try requireDistinctMembers(parsed[moduleIndex].path, modules, moduleIndex,
-                symbols[later].name, earlierSignature, symbols[earlier].line, symbols[earlier].column, laterMember,
+            some(earlierShared) => match (in symbols[later].functionSignature) {
+              some(laterShared) => try requireDistinctMembers(parsed[moduleIndex].path, modules, moduleIndex,
+                symbols[later].name, earlierShared.signature, symbols[earlier].line, symbols[earlier].column, laterShared.signature,
                 symbols[later].line, symbols[later].column);
               none => {}
             }

@@ -852,7 +852,7 @@ function contractFunctionSite(
 // call reached; overloads differ in their parameter types.
 function foreignParameterNames(in symbol: ModuleSymbol, in resolution: ModuleCallResolution, in name: String): Array<String> {
   match (in symbol.functionSignature) {
-    some(signature) => return copy signature.parameterNames;
+    some(shared) => return copy shared.signature.parameterNames;
     none => {}
   }
   match (in symbol.typeSignature) {

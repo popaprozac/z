@@ -848,7 +848,8 @@ function expressionNodeClassAliasIdentity(
         match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
-            some(signature) => {
+            some(shared) => {
+              const signature = view shared.signature;
               // An overloaded name does not say which member the call reached.
               if (
                 signature.classIdentitySource.byteLength > 0
@@ -984,7 +985,8 @@ function recordAggregateClassAliasFields(
         match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
-            some(signature) => {
+            some(shared) => {
+              const signature = view shared.signature;
               let sourceIndex: usize = 0;
               while (
                 !modules[location.moduleIndex].symbols[location.symbolIndex].overloaded
@@ -8679,7 +8681,7 @@ function inferCxxConstructorCall(
   const available = valueBindingType(bindings, "__z_native_available");
   try requireFunctionAvailability(module, symbol, available, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
   const signature = match (in symbol.functionSignature) {
-    some(signature) => rebaseModuleFunctionSignature(modules, found.moduleIndex, moduleIndex, signature);
+    some(shared) => rebaseModuleFunctionSignature(modules, found.moduleIndex, moduleIndex, shared.signature);
     none => throw resolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
@@ -8839,13 +8841,13 @@ function selectFunctionOverload(
       && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
     ) {
       match (in symbol.functionSignature) {
-        some(declared) => members.push(OverloadMember({
+        some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex,
           line: symbol.line,
           column: symbol.column,
-          display: overloadDisplay(name, declared),
-          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, declared),
+          display: overloadDisplay(name, shared.signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
         }));
         none => {}
@@ -9154,13 +9156,13 @@ function selectFunctionValue(
       && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
     ) {
       match (in symbol.functionSignature) {
-        some(signature) => members.push(OverloadMember({
+        some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex,
           line: symbol.line,
           column: symbol.column,
-          display: overloadValueDisplay(modules, owner, name, signature),
-          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          display: overloadValueDisplay(modules, owner, name, shared.signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
         }));
         none => {}
@@ -9589,7 +9591,8 @@ function inferCallableSymbolCall(
   match (location) {
     some(location) => {
       match (in modules[location.moduleIndex].symbols[location.symbolIndex].functionSignature) {
-        some(signature) => {
+        some(shared) => {
+          const signature = view shared.signature;
           let functionName = modules[location.moduleIndex].symbols[location.symbolIndex].name.copyBytes(
             0,
             modules[location.moduleIndex].symbols[location.symbolIndex].name.byteLength
@@ -9835,13 +9838,13 @@ function selectForeignOverload(
     }
     if (considered) {
       match (in candidate.functionSignature) {
-        some(signature) => members.push(OverloadMember({
+        some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex: candidateIndex,
           line: candidate.line,
           column: candidate.column,
-          display: overloadDisplay(qualifiedName, signature),
-          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          display: overloadDisplay(qualifiedName, shared.signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
         }));
         none => {}
@@ -11715,12 +11718,12 @@ function callableSymbolTypeName(
   match (in modules[location.moduleIndex].symbols[
     location.symbolIndex
   ].functionSignature) {
-    some(signature) => {
+    some(shared) => {
       const callableSignature = rebaseModuleFunctionSignature(
         modules,
         location.moduleIndex,
         moduleIndex,
-        signature
+        shared.signature
       );
       return Option.some(functionValueTypeName(callableSignature));
     }
@@ -25422,8 +25425,8 @@ function collectBoundTraitDispatches(
 // bounds a type parameter of this name.
 function symbolBoundsTypeParameter(in symbol: ModuleSymbol, in parameter: String): boolean {
   match (in symbol.functionSignature) {
-    some(signature) => {
-      for (const constraint of signature.typeParameterConstraints) {
+    some(shared) => {
+      for (const constraint of shared.signature.typeParameterConstraints) {
         if (constraint.parameter == parameter) return true;
       }
     }
