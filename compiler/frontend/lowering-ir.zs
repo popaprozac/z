@@ -8687,39 +8687,6 @@ function markWorkerOwnedMoveRange(
   }
 }
 
-// A by-value parameter an expression body returns, directly or as the arm a
-// conditional selects, moves out of the call.
-function moveReturnedClosureParameters(
-  in tree: ExpressionTree,
-  input: usize,
-  value: usize,
-  in flags: Array<LoweredLiveFlag>,
-  inout output: Array<LoweredExpression>
-): usize {
-  if (tree.nodes[input].kind == ExpressionKind.identifierExpression
-    && output[value].kind == LoweredExpressionKind.localValue) {
-    for (const flag of flags) {
-      if (flag.owner != tree.nodes[input].value) continue;
-      return pushExpression(inout output, LoweredExpressionKind.moveValue, "",
-        Array<usize>(value), Array<String>());
-    }
-    return value;
-  }
-  if (tree.nodes[input].kind != ExpressionKind.conditionalExpression
-    || tree.nodes[input].children.length != 3
-    || output[value].kind != LoweredExpressionKind.conditionalValue
-    || output[value].children.length != 3) return value;
-  let branch: usize = 1;
-  while (branch < 3) {
-    const arm = tree.nodes[input].children[branch];
-    const lowered = output[value].children[branch];
-    const moved = moveReturnedClosureParameters(tree, arm, lowered, flags, inout output);
-    output[value].children[branch] = moved;
-    branch = branch + 1;
-  }
-  return value;
-}
-
 function attachMoveLiveFlags(
   inout expressions: Array<LoweredExpression>,
   in liveFlags: Array<LoweredLiveFlag>
@@ -13737,6 +13704,27 @@ function wrapOwnedStorage(
   );
 }
 
+// What a closure's one expression gives back is its caller's own, as after
+// `{ return <body>; }`: a named value moves out or shares its object, and so
+// does the arm a conditional selects.
+function ownClosureResult(
+  in program: Program,
+  in importedTypes: Array<LoweredImportedType>,
+  in evidence: ModuleSemanticEvidence,
+  in tree: ExpressionTree,
+  input: usize,
+  in resultTypeName: String,
+  value: usize,
+  inout output: Array<LoweredExpression>
+): usize throws String {
+  if (resultTypeName == "void" || stringStartsWith(resultTypeName, "view ")) return value;
+  const storageTypeName = match (resolvedExpressionTypeName(evidence, tree, input)) {
+    some(name) => name;
+    none => copy resultTypeName;
+  };
+  return try wrapOwnedStorage(program, importedTypes, tree, input, storageTypeName, value, inout output);
+}
+
 // An async function whose result, error, or by-value parameter holds a C++
 // value takes the general frame: only it constructs and destroys C++ frame
 // storage (Z_FrameCxx). Mirrors nativeAsyncSignatureHoldsCxx (lowerability).
@@ -18045,6 +18033,8 @@ function lowerLentValueCall(
       input,
       inout output
     );
+    if (!tailTry) body = try ownClosureResult(program, importedTypes, evidence, tree, input,
+      callbackSignature.returnType, body, inout output);
     expressionVoidSuccess = callbackSignature.errorType.byteLength > 0
       && callbackSignature.returnType == "void" && !tailTry;
     if (
@@ -21655,6 +21645,8 @@ function lowerExpressionNode(
             resultTypeName,
             inout output
           );
+          body = try ownClosureResult(program, importedTypes, evidence, tree, bodyInput, resultTypeName, body,
+            inout output);
           if (errorTypeName.byteLength > 0) {
             let successChildren = Array<usize>();
             successChildren.push(body);
@@ -27274,6 +27266,8 @@ function lowerExpressionExpected(
             expectedBodyType,
             inout output
           );
+          body = try ownClosureResult(program, importedTypes, evidence, tree, bodyInput, signature.returnType, body,
+            inout output);
         }
         if (
           (
@@ -27305,7 +27299,6 @@ function lowerExpressionExpected(
             owned = owned + 1;
           }
           if (parameterFlags.length > 0) {
-            body = moveReturnedClosureParameters(tree, bodyInput, body, parameterFlags, inout output);
             attachMoveLiveFlagsRange(inout output, parameterFlags, bodyStart, output.length);
             markWorkerOwnedMoveRange(inout output, bodyStart, output.length);
           }
