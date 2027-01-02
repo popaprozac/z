@@ -27517,6 +27517,20 @@ function lowerExpressionExpected(
             lent = lent + 1;
           }
         }
+        // A poll binds each capture under its name. The closure around this one
+        // can capture the same variable, and reads it another way.
+        if (closureAsynchronous) {
+          let captureUses = Array<usize>();
+          const noStatements = Array<LoweredStatement>();
+          const noLocals = Array<String>();
+          try collectCallableExpressionUses(output, noStatements, body, noLocals, inout captureUses, false, false);
+          for (const use of captureUses) {
+            if (output[use].kind != LoweredExpressionKind.localValue) continue;
+            for (const captureName of captureNames) {
+              if (captureName == output[use].value) output[use].labels.push("closure-local");
+            }
+          }
+        }
         // The body of an async `move` closure may move an owned capture on,
         // into the call it awaits: the environment then no longer owns it.
         if (closureAsynchronous && tree.nodes[index].value == "move") {
