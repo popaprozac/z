@@ -70,9 +70,10 @@ struct ForeignNameIndices {
 
 // One immutable semantic projection per validated contract identity and local
 // namespace. Different sidecars, aliases, and target facts must never merge.
-// The cache lives only for one graph resolution; symbols keep their own source
-// locations, headers, and visibility while retaining these shared signatures.
-readonly class ForeignTypeSignatures {
+// A caller that resolves one graph after another may keep the cache, as `z lsp`
+// does; symbols keep their own source locations, headers, and visibility while
+// retaining these shared signatures.
+export readonly class ForeignTypeSignatures {
   contracts: NativeForeignContractSet;
   namespace: String;
   indices: ForeignNameIndices;
@@ -2183,9 +2184,9 @@ function attachModuleContract(
 export function attachForeignContracts(
   in parsed: Array<ParsedModule>,
   in contracts: Array<NativeForeignModuleContract>,
-  inout modules: Array<ResolvedModule>
+  inout modules: Array<ResolvedModule>,
+  inout cache: Array<ForeignTypeSignatures>
 ): void throws ModuleResolveError {
-  let cache = Array<ForeignTypeSignatures>();
   for (const binding of contracts) {
     try attachModuleContract(parsed, binding, inout modules, inout cache);
   }

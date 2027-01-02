@@ -21,6 +21,7 @@ import {
 } from "../frontend/module-paths.zs";
 import { ParsedModule } from "../frontend/module-symbols.zs";
 import {
+  ForeignTypeSignatures,
   NativeForeignModuleContract,
 } from "../frontend/semantic-foreign.zs";
 import { ModuleSource } from "../frontend/semantic-model.zs";
@@ -49,10 +50,12 @@ export struct OverlayText {
 }
 
 // A header import's contract, under the identity of everything it was read
-// from and the dependency stamp its artifact had ("" when none was taken).
+// from and the dependency stamp its artifact had ("" when none was taken), and
+// the name its module gives the header.
 export struct CachedContract {
   identity: String;
   stamp: String;
+  moduleName: String;
   contract: NativeForeignModuleContract;
 }
 
@@ -70,17 +73,19 @@ export struct CachedParse {
 }
 
 // What a long-lived checker (`z lsp`) keeps between checks: unsaved editor
-// text, the contract of each header import and, with `keepsParses`, the
-// parse of each module. Contracts and parses are reused while their inputs
-// are unchanged. `fileStamps` holds each foreign dependency's stamp for one
-// load, at its path's index, so header imports that share system headers
-// stat them once; `toolchainStamp` is taken once per load as well.
+// text, the contract of each header import, the signatures made from it and,
+// with `keepsParses`, the parse of each module. Contracts and parses are
+// reused while their inputs are unchanged. `fileStamps` holds each foreign
+// dependency's stamp for one load, at its path's index, so header imports that
+// share system headers stat them once; `toolchainStamp` is taken once per load
+// as well.
 // `sdkDirectory` is the macOS SDK's, once a load needed it. `headerProject`
 // is the project a load read a header for, else "", and `unsharedEntries` the
 // machine entries it could not publish.
 export struct SourceCache {
   overlay: Array<OverlayText> = Array<OverlayText>();
   foreignContracts: Array<CachedContract> = Array<CachedContract>();
+  foreignSignatures: Array<ForeignTypeSignatures> = Array<ForeignTypeSignatures>();
   keepsParses: boolean = false;
   parseIndices: Map<String, usize> = Map<String, usize>();
   parses: Array<CachedParse> = Array<CachedParse>();
@@ -129,17 +134,60 @@ function cachedContract(in cache: SourceCache, in identity: String, in stamp: St
   return Option<NativeForeignModuleContract>.none;
 }
 
+// What another import of the same contents was read as, so that files which
+// import a header share it, whichever check read it first.
+function contractsOfContents(in cache: SourceCache, in key: String, in moduleName: String): Option<NativeForeignContractSet> {
+  for (const entry of cache.foreignContracts) {
+    if (entry.contract.cacheKey == key && entry.moduleName == moduleName) return Option.some(entry.contract.contracts);
+  }
+  return Option<NativeForeignContractSet>.none;
+}
+
 // Keeps a contract in place of any earlier one of its identity.
-function keepContract(inout cache: SourceCache, in identity: String, in stamp: String, in contract: NativeForeignModuleContract): void {
+function keepContract(
+  inout cache: SourceCache,
+  in identity: String,
+  in stamp: String,
+  in moduleName: String,
+  in contract: NativeForeignModuleContract
+): void {
+  const kept = CachedContract({
+    identity: copy identity,
+    stamp: copy stamp,
+    moduleName: copy moduleName,
+    contract: copy contract,
+  });
   let index: usize = 0;
   while (index < cache.foreignContracts.length) {
     if (cache.foreignContracts[index].identity == identity) {
-      cache.foreignContracts[index] = CachedContract({ identity: copy identity, stamp: copy stamp, contract: copy contract });
+      cache.foreignContracts[index] = kept;
       return;
     }
     index = index + 1;
   }
-  cache.foreignContracts.push(CachedContract({ identity: copy identity, stamp: copy stamp, contract: copy contract }));
+  cache.foreignContracts.push(kept);
+}
+
+// Keeps only the headers in `used`, those of the projects a long-lived checker
+// holds: each edit of a `.zd` makes another contract of its whole header.
+export function keepUsedHeaders(inout cache: SourceCache, in used: Array<NativeForeignContractSet>): void {
+  let contracts = Array<CachedContract>();
+  for (const entry of cache.foreignContracts) {
+    if (listsContracts(used, entry.contract.contracts)) contracts.push(copy entry);
+  }
+  cache.foreignContracts = contracts;
+  let signatures = Array<ForeignTypeSignatures>();
+  for (const entry of cache.foreignSignatures) {
+    if (listsContracts(used, entry.contracts)) signatures.push(entry);
+  }
+  cache.foreignSignatures = signatures;
+}
+
+function listsContracts(in list: Array<NativeForeignContractSet>, in contracts: NativeForeignContractSet): boolean {
+  for (const listed of list) {
+    if (listed == contracts) return true;
+  }
+  return false;
 }
 
 function sameModuleSource(in left: ModuleSource, in right: ModuleSource): boolean {
@@ -1754,6 +1802,15 @@ function loadCurrentContract(
   };
   const sharedContractKey = `${producerCacheKey}\n${moduleName}`;
   const sharedIndex = sharedContractIndex(sharedContractKeys, sharedContractKey);
+  if (sharedIndex == sharedContractKeys.length) {
+    match (contractsOfContents(cache, producerCacheKey, moduleName)) {
+      some(kept) => {
+        sharedContractKeys.push(copy sharedContractKey);
+        sharedContracts.push(kept);
+      }
+      none => {}
+    }
+  }
   let declarationSource = "";
   if (sharedIndex == sharedContractKeys.length) {
     const read = attempt fs.readText(sourcePath);
@@ -1777,7 +1834,7 @@ function loadCurrentContract(
       dependencyPath: `${artifactPath}.deps`,
       contracts: sharedContracts[sharedIndex],
     });
-    keepContract(inout cache, identity, stamp, shared);
+    keepContract(inout cache, identity, stamp, moduleName, shared);
     return Option.some(shared);
   }
   const declarations = try decodeRawForeignDeclarations(declarationSource);
@@ -1826,6 +1883,6 @@ function loadCurrentContract(
     dependencyPath: `${artifactPath}.deps`,
     contracts: normalized,
   });
-  keepContract(inout cache, identity, stamp, loaded);
+  keepContract(inout cache, identity, stamp, moduleName, loaded);
   return Option.some(loaded);
 }

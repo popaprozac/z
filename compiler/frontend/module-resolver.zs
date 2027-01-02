@@ -241,6 +241,7 @@ import {
   valueBindingDeclaration,
 } from "./semantic-flow-state.zs";
 import {
+  ForeignTypeSignatures,
   NativeForeignModuleContract,
   attachForeignContracts,
 } from "./semantic-foreign.zs";
@@ -25377,7 +25378,8 @@ export function resolveParsedModules(
 ): ModuleGraph throws ModuleResolveError {
   const foreignContracts = Array<NativeForeignModuleContract>();
   let remaining = Array<ParsedModule>();
-  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining);
+  let signatures = Array<ForeignTypeSignatures>();
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining, inout signatures);
   if (graph.errors.length > 0) throw copy graph.errors[0];
   if (remaining.length > 0) parsed = remaining;
   return graph;
@@ -25546,7 +25548,8 @@ export function resolveParsedModulesWithForeignContracts(
   in foreignContracts: Array<NativeForeignModuleContract>
 ): ModuleGraph throws ModuleResolveError {
   let remaining = Array<ParsedModule>();
-  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining);
+  let signatures = Array<ForeignTypeSignatures>();
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining, inout signatures);
   if (graph.errors.length > 0) throw copy graph.errors[0];
   return graph;
 }
@@ -25636,7 +25639,8 @@ function checkDeclarations(
   in foreignContracts: Array<NativeForeignModuleContract>,
   inout modules: Array<ResolvedModule>,
   inout reports: Array<ErrorReport>,
-  inout opened: Option<Array<ParsedModule>>
+  inout opened: Option<Array<ParsedModule>>,
+  inout signatures: Array<ForeignTypeSignatures>
 ): DeclarationRound throws ModuleResolveError {
   let importErrors = Array<ModuleResolveError>();
   modules = buildResolvedModules(parsed, inout importErrors);
@@ -25661,7 +25665,7 @@ function checkDeclarations(
   // before validating source declarations rather than relying on Stage 0
   // evidence to fill an unresolved namespace afterward.
   if (!round.failed) {
-    match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+    match (attempt attachForeignContracts(parsed, foreignContracts, inout modules, inout signatures)) {
       success => {}
       failure(error) => addFailure(parsed, error, inout round);
     }
@@ -25755,12 +25759,14 @@ function leaveOutFailures(
 
 // Resolves and checks every module. Each error is recorded in the graph, and
 // the check goes on without the declaration it is in: `remaining` is then the
-// modules that the graph describes, and otherwise stays empty.
+// modules that the graph describes, and otherwise stays empty. `signatures`
+// keeps what the headers' contracts resolve to, for the caller's next check.
 export function checkParsedModules(
   in parsed: Array<ParsedModule>,
   in entryPath: String,
   in foreignContracts: Array<NativeForeignModuleContract>,
-  inout remaining: Array<ParsedModule>
+  inout remaining: Array<ParsedModule>,
+  inout signatures: Array<ForeignTypeSignatures>
 ): ModuleGraph throws ModuleResolveError {
   const entry = try findEntryModule(parsed, entryPath);
   let reports = Array<ErrorReport>();
@@ -25771,7 +25777,7 @@ export function checkParsedModules(
   }
   let modules = Array<ResolvedModule>();
   let opened = Option<Array<ParsedModule>>.none;
-  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports, inout opened);
+  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports, inout opened, inout signatures);
   if (!round.failed) {
     match (opened) {
       some(program) => {
@@ -25793,7 +25799,7 @@ export function checkParsedModules(
       }
       return ModuleGraph({ modules, dependencyOrder: Array<usize>(), entry, errors });
     }
-    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports, inout opened);
+    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports, inout opened, inout signatures);
   }
   match (opened) {
     some(program) => remaining = program;
@@ -25857,8 +25863,9 @@ export function resolveModuleDeclarations(
   markCompileTimeConstants(parsed, inout modules);
   const circularOnes = circularAliases(parsed, inout modules);
   for (const circular of circularOnes) { errors.push(copy circular.error); }
+  let signatures = Array<ForeignTypeSignatures>();
   // Each step needs the one before it.
-  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules, inout signatures)) {
     success => match (attempt validateNativeObjCSubclassDeclarations(parsed, modules)) {
       success => match (attempt prepareNativeObjCSubclassTypes(parsed, inout modules)) {
         success => match (attempt validateNativeObjCSubclassStorage(parsed, modules)) {

@@ -32,7 +32,7 @@ import {
   codedModuleResolutionError,
   moduleResolutionError,
 } from "../frontend/semantic-model.zs";
-import { NativeForeignModuleContract } from "../frontend/semantic-foreign.zs";
+import { ForeignTypeSignatures, NativeForeignModuleContract } from "../frontend/semantic-foreign.zs";
 import { diagnosticMessage } from "./diagnostics.zs";
 import {
   cachedParse,
@@ -467,7 +467,8 @@ export function loadCachedProject(
     modules,
     canonicalEntry,
     foreignModules,
-    inout remaining
+    inout remaining,
+    inout cache.foreignSignatures
   );
   let graph = match (baseGraphOutcome) {
     success(graph) => graph;
@@ -511,7 +512,8 @@ export function loadCachedProject(
       modules,
       canonicalEntry,
       foreignModules,
-      inout adaptedRemaining
+      inout adaptedRemaining,
+      inout cache.foreignSignatures
     );
     const adaptedGraph = match (adaptedGraphOutcome) {
       success(adapted) => adapted;
@@ -524,6 +526,8 @@ export function loadCachedProject(
       return NativeProject({ entryPath: canonicalEntry, config, modules, foreignModules, graph, errors });
     }
   }
+  // One load needs them no longer; `z lsp` shares them with its next check.
+  if (!cache.keepsParses) cache.foreignSignatures = Array<ForeignTypeSignatures>();
   match (attempt prepareCheckedModules(inout modules, inout graph, release)) {
     success => {}
     failure(error) => {
