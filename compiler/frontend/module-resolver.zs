@@ -452,6 +452,7 @@ import {
   moduleResolutionError,
   parameterDefaultHelperName,
   comRelease,
+  comHandlerMayBeNull,
   followsComRules,
 } from "./semantic-model.zs";
 import {
@@ -11217,6 +11218,11 @@ function inferSignatureCallType(
     // A parameter the call makes `void` has no value to take.
     if (expected == "void") throw genericCallError(module, tree, argumentNodes[parameterIndex],
       "void is not a value type");
+    if (tree.nodes[argumentNodes[parameterIndex]].kind == ExpressionKind.nullExpression
+      && comHandlerMayBeNull(signature.comCall, parameterIndex)) {
+      parameterIndex = parameterIndex + 1;
+      continue;
+    }
     if (signature.parameterModes[parameterIndex] == "inout" || signature.parameterModes[parameterIndex] == "out") {
       try requireVariableType(module, modules, moduleIndex, tree, argumentNodes[parameterIndex],
         signature.parameterModes[parameterIndex], expected, argumentTypes[parameterIndex], inout bindings);

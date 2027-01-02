@@ -608,6 +608,8 @@ export struct ModuleComHandler {
   // The interface's C name, and the constant that holds its id, or "".
   interfaceName: String;
   identity: String;
+  // A contract line says that C takes null in its place.
+  nullable: boolean = false;
   // `kind:C type` for each argument of Invoke. The kinds are `value`,
   // `boolean`, `text`, `object`, and `maybe` for an object that may be null.
   parameters: Array<String>;
@@ -650,6 +652,14 @@ export struct ModuleComCall {
 // and drop. A null one is empty.
 export function isCountedText(in kind: String): boolean {
   return kind == "hstring" || kind == "bstr";
+}
+
+// Whether C takes null for this closure: `argument` counts after the object.
+export function comHandlerMayBeNull(in call: ModuleComCall, argument: usize): boolean {
+  for (const handler of call.handlers) {
+    if (handler.argument == argument) return handler.nullable;
+  }
+  return false;
 }
 
 export function followsComRules(in call: ModuleComCall): boolean {

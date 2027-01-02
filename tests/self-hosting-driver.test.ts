@@ -15981,6 +15981,7 @@ test("calls COM objects from their C header alone natively", () => {
       /a borrowed capturing closure cannot become a function value; use move/],
     ["try view.add_Closed( (sender, args) => { const unknown = args.lpVtbl; });",
       /cannot access a member through nullable receiver/],
+    ["try view.add_Visiting(null);", /expected \(.*\) => void throws com\.HRESULT, found null/],
     ["try view.add_Visiting(view);", /expected \(.*\) => void throws com\.HRESULT, found com\.IView/],
   ];
   for (const [body, expected] of misused) {

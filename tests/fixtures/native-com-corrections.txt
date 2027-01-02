@@ -18,6 +18,9 @@ nothing left -2147024809
 measured 2.5
 painted root 1
 stopped "" 1
+still nobody
+heard 1 loud
+told true
 found true false false
 started data alone true
 started in root

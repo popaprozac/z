@@ -2,7 +2,7 @@
 // COM's own reference counting, its text, and its status codes.
 
 import { LoweredForeignFunction } from "./lowering-ir.zs";
-import { ModuleComHandler, isCountedText } from "./semantic-model.zs";
+import { ModuleComHandler, comHandlerMayBeNull, isCountedText } from "./semantic-model.zs";
 import { TextBuffer } from "std/text";
 
 // What an interface's release, share and calls need. The macros work on every
@@ -389,7 +389,9 @@ export function appendComFunction(
   for (const handler of call.handlers) {
     const place = handler.argument + first;
     const made = comHandlerName(handler, parameterTypes[place]);
-    output.append(`  ${handler.interfaceName} *handler_${place} = ${made}_new(parameter_${place}, "${foreign.nativeName}");\n`);
+    output.append(`  ${handler.interfaceName} *handler_${place} = `);
+    if (handler.nullable) output.append(`parameter_${place}.call == NULL ? NULL : `);
+    output.append(`${made}_new(parameter_${place}, "${foreign.nativeName}");\n`);
   }
   const outputs = call.status && call.result.byteLength > 0;
   if (outputs) output.append(`  ${call.resultType} result;\n  memset(&result, 0, sizeof(result));\n`);
@@ -425,7 +427,10 @@ export function appendComFunction(
     if (isCountedText(call.arguments[index])) {
       output.append(`  z_com_${call.arguments[index]}_drop(text_${index + first});\n`);
     }
-    if (call.arguments[index] == "handler") output.append(`  (void)z_com_release(handler_${index + first});\n`);
+    if (call.arguments[index] == "handler") {
+      output.append(comHandlerMayBeNull(call, index) ? `  if (handler_${index + first} != NULL) ` : "  ");
+      output.append(`(void)z_com_release(handler_${index + first});\n`);
+    }
     index = index + 1;
   }
   // Z's variable is filled even when the call failed: a missing text is empty.

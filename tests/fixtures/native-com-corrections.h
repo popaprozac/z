@@ -77,6 +77,7 @@ typedef struct INode2Vtbl {
   HRESULT (*get_Depth)(INode2 *This, ULONG *depth);
   void (*SetArea)(INode2 *This, const NodeArea *area);
   HRESULT (*Clip)(INode2 *This, LPCNODEAREA area, double *size);
+  HRESULT (*Tell)(INode2 *This, LPCWSTR name, IStartedHandler *handler);
 } INode2Vtbl;
 struct INode2 { const struct INode2Vtbl *lpVtbl; };
 
@@ -237,10 +238,16 @@ static inline HRESULT node_clip(INode2 *This, LPCNODEAREA area, double *size) {
   *size = own->right - own->left;
   return 0;
 }
+// Renames it, and tells the handler when there is one.
+static inline HRESULT node_tell(INode2 *This, LPCWSTR name, IStartedHandler *handler) {
+  const HRESULT named = node_put_name(This, name);
+  if (named < 0 || handler == NULL) return named;
+  return handler->lpVtbl->Invoke(handler, 0, (INode *)(void *)This);
+}
 static const struct INode2Vtbl node_table = {
   node_query, node_add, node_release, node_get_name, node_put_name, node_get_parent, node_put_parent,
   node_get_icon, node_put_icon, node_refresh, node_next, node_get_header, node_measure,
-  node_count_owners, node_get_depth, node_set_area, node_clip,
+  node_count_owners, node_get_depth, node_set_area, node_clip, node_tell,
 };
 
 static inline HRESULT CreateNode(LPCWSTR name, INode2 **node) {
@@ -282,6 +289,10 @@ static inline HRESULT StartNode(LPCWSTR folder, LPCWSTR data, INode *options, IS
   const HRESULT answer = handler->lpVtbl->Invoke(handler, 0, (INode *)(void *)node);
   node->lpVtbl->Release(node);
   return answer;
+}
+
+static inline HRESULT TellNode(INode *node, IStartedHandler *handler) {
+  return handler == NULL ? 0 : handler->lpVtbl->Invoke(handler, 0, node);
 }
 
 // It paints the node, then stops. With `forgets` it leaves out the brush too.
