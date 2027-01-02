@@ -8671,6 +8671,7 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       // C functions that take or return a collection with the types it holds,
       // which weren't found.
       ["tests/fixtures/native-objc-typed-collections.zs", "2 names, first one\njoined 11\n1 counts\nno info\n2 in a list\n"],
+      ["tests/fixtures/native-objc-context-pointers.zs", "wrote tag 1, tag 2\nkeeps 2\n7\n4\n"],
       // `instanceof` narrows a local stored as a typed superclass, also for
       // the rest of a loop body after a negated check that continues or
       // breaks. Stage 0 emits the read uncast, which clang rejects.
@@ -8994,6 +8995,28 @@ async function main(): i32 {
       ), `${body}: ${stopped.stderr}`);
       assert.doesNotMatch(stopped.stdout, /not reached/, body);
     }
+    // Z has no value that an override could take for an untyped pointer.
+    const contexts = resolve(directory, "objc-context-pointers");
+    mkdirSync(contexts);
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-objc-context-pointers.h"),
+      resolve(contexts, "native-objc-context-pointers.h"));
+    writeFileSync(resolve(contexts, "main.zs"), `import native from "./native-objc-context-pointers.h";
+import objc from "std/objc";
+import { thread } from "std/thread";
+@thread(main)
+class Shelf extends native.ZShelf {
+  private count: i32;
+  constructor() { super.init(); this.count = 1; }
+  override function run(in delegate: objc.Object | null, didRun: objc.Selector, contextInfo: usize): i32 as "runWithDelegate:didRun:contextInfo:" { return 1; }
+}
+function main(): i32 { return 0; }
+`);
+    const contextOverride = spawnSync(driver, ["check", resolve(contexts, "main.zs")], {
+      encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+    });
+    assert.equal(contextOverride.status, 1, contextOverride.stderr);
+    assert.ok(contextOverride.stderr.includes('selector "runWithDelegate:didRun:contextInfo:" takes an untyped pointer, which an override can\'t do yet'),
+      contextOverride.stderr);
     // `thread any` settles it when the program is built instead.
     for (const [body, message] of [
       ["const total = new Total({ value: 0 });\n  native.ZBT.everywhere(1, move (value: i32): void => { total.value = value; });",
@@ -12149,7 +12172,10 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
     const plain = written.slice(0, -" _Nonnull".length);
     return `${line.slice(0, type)}${plain.length.toString(16).padStart(16, "0")}${plain}${line.slice(type + 16 + length)}`;
   };
+  // And only it says that a selector or an untyped pointer may be null.
   const spelled = (text: string) => text.replaceAll("\\", "/")
+    .replaceAll("000000000000000dSEL _Nullable", "0000000000000003SEL")
+    .replaceAll("0000000000000010void * _Nullable", "0000000000000006void *")
     .replace(/^D.*/gm, plainField)
     .replace(/^(O.*)1000000000000000(?:6void \*|cconst void \*)/gm, (_, line: string) => `${line}0`)
     .replace(/^(P.*)10{14}(?:0bconst int \*|16const unsigned short \*|0fconst wchar_t \*)$/gm, (_, line: string) => `${line}0`);
@@ -12226,6 +12252,8 @@ function assertReadersAgree(driver: string, project: string, headers: readonly s
     const { lines, marks: read_ } = withoutMarks(shared(read.get(declaration.moduleName) ?? "", stream));
     assert.deepEqual([...marks].filter((mark) => !read_.has(mark)).slice(0, 5), [], declaration.header);
     const line = expected.findIndex((text, index) => text !== lines[index] && !notItsClass.test(lines[index] ?? "")
+      // The TypeScript reader has no type for a collection of protocol objects.
+      && !/<id<[^<>]+>>/.test(text)
       && ![...typedefStructs].some((name) => lines[index]?.includes(`.${name}`)));
     if (line < 0 && lines.length === expected.length) continue;
     assert.fail(`${declaration.header} line ${line + 1}: expected ${expected[line]}, read ${lines[line]}`);
