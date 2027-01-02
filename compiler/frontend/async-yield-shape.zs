@@ -835,7 +835,6 @@ export function nestedClosureMainTask(in arena: StatementArena, in threadNames: 
 // A `@thread(main)` call or read that a `thread.spawn` closure awaits or
 // starts, outside any closure in it.
 export struct WorkerHop {
-  closureOffset: usize;
   callOffset: usize;
   spawned: boolean;
   line: usize;
@@ -863,15 +862,15 @@ function collectWorkerHops(
             && tree.nodes[tree.nodes[index].children[1]].kind == ExpressionKind.closureExpression) {
             const closure = view tree.nodes[tree.nodes[index].children[1]];
             for (const child of closure.children) {
-              collectHopsUnder(tree, child, closure.offset, threadNames, inout hops);
+              collectHopsUnder(tree, child, threadNames, inout hops);
             }
             let pending = copy closure.statements;
             let cursor: usize = 0;
             while (cursor < pending.length) {
               const owned = view body.nodes[pending[cursor]];
               cursor = cursor + 1;
-              collectStatementHops(owned.expression, closure.offset, threadNames, inout hops);
-              collectStatementHops(owned.secondExpression, closure.offset, threadNames, inout hops);
+              collectStatementHops(owned.expression, threadNames, inout hops);
+              collectStatementHops(owned.secondExpression, threadNames, inout hops);
               for (const child of owned.children) {
                 pending.push(child);
               }
@@ -887,11 +886,11 @@ function collectWorkerHops(
 }
 
 function collectStatementHops(
-  in value: Option<ExpressionSyntax>, closureOffset: usize, in threadNames: Array<String>, inout hops: Array<WorkerHop>
+  in value: Option<ExpressionSyntax>, in threadNames: Array<String>, inout hops: Array<WorkerHop>
 ): void {
   match (in value) {
     some(syntax) => match (in syntax.tree) {
-      some(tree) => collectHopsUnder(tree, tree.root, closureOffset, threadNames, inout hops);
+      some(tree) => collectHopsUnder(tree, tree.root, threadNames, inout hops);
       none => {}
     }
     none => {}
@@ -899,17 +898,17 @@ function collectStatementHops(
 }
 
 function collectHopsUnder(
-  in tree: ExpressionTree, index: usize, closureOffset: usize, in threadNames: Array<String>, inout hops: Array<WorkerHop>
+  in tree: ExpressionTree, index: usize, in threadNames: Array<String>, inout hops: Array<WorkerHop>
 ): void {
   const node = view tree.nodes[index];
   if (node.kind == ExpressionKind.closureExpression) return;
   const call = mainPlacementCall(tree, index, threadNames);
   if (call < tree.nodes.length) {
-    hops.push(WorkerHop({ closureOffset, callOffset: tree.nodes[call].offset, spawned: node.value == "spawn",
+    hops.push(WorkerHop({ callOffset: tree.nodes[call].offset, spawned: node.value == "spawn",
       line: node.line, column: node.column }));
   }
   for (const child of node.children) {
-    collectHopsUnder(tree, child, closureOffset, threadNames, inout hops);
+    collectHopsUnder(tree, child, threadNames, inout hops);
   }
 }
 

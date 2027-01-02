@@ -1812,8 +1812,8 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
   assert.equal(genericSignatureRun.status, 0, genericSignatureRun.stderr);
   assert.equal(genericSignatureRun.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "count 4\n");
   // What a native async frame cannot do yet is a located error, in generic
-  // code too: an async block closure in a generic function (once stopped with
-  // an internal compiler error).
+  // code too: an async block closure in a generic function or in a generic
+  // class's constructor (both once stopped with an internal compiler error).
   const frameLimit = resolve(directory, "frame-limit.zs");
   for (const [source, message] of [
     [[
@@ -1826,6 +1826,15 @@ test("runs the parity fixtures identically through Stage 0 and the standalone na
       "}",
       "@thread(main)\nfunction main(): i32 { const tasks = new TaskScope(); c<i32>(tasks, 2); return 0; }",
     ], "5:47: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
+    [[
+      'import { delay } from "std/time";',
+      "class Box<T> {\n  value: T;\n  go: async () => i32;\n  constructor(value: T) {\n    this.value = move value;",
+      "    this.go = async move (): i32 => {",
+      "      await delay(1);",
+      "      return 2;",
+      "    };\n  }\n}",
+      'function main(): i32 { const box = new Box<String>("a"); return 0; }',
+    ], "7:15: error[Z0700]: an async block closure in generic code is not executable in the native compiler yet"],
   ] as const) {
     writeFileSync(frameLimit, `${source.join("\n")}\n`);
     const rejection = spawnSync(driver, ["run", frameLimit], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
@@ -5227,6 +5236,18 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(constructorAsyncClosures.status, 0, constructorAsyncClosures.stderr);
   assert.equal(constructorAsyncClosures.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-constructor-async-closures.txt"), "utf8"));
+  const closuresWithThis = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-closures-with-this.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(closuresWithThis.status, 0, closuresWithThis.stderr);
+  assert.equal(closuresWithThis.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-async-closures-with-this.txt"), "utf8"));
+  const workersWithThis = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-workers-with-this.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(workersWithThis.status, 0, workersWithThis.stderr);
+  assert.equal(workersWithThis.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-workers-with-this.txt"), "utf8"));
   // What waits in a block, in an operand that may not run and in a loop's head:
   // workers and tasks end before their block does, however it is left.
   const waitingBlocks = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-async-blocks.zs")], {
@@ -17764,9 +17785,6 @@ test("checks and runs overloaded functions through the standalone native driver"
       ["class Box<T> { value: T; constructor(value: T) { this.value = move value;",
         "const worker = thread.spawn(async (): i32 => await where());", "} }",
         ":5:48: error[Z0700]: a thread.spawn closure in a generic function or type cannot reach thread.main in the native compiler yet; spawn the worker from a function that is not generic"],
-      ["readonly class Row { id: i32; async function run(): i32 {",
-        "return await thread.spawn(async move (): i32 => (await where()) + this.id);", "} }",
-        ":5:52: error[Z0700]: a thread.spawn closure that captures `this` cannot reach thread.main in the native compiler yet; spawn the worker from a function that takes the value as a parameter"],
     ] as const).map(([owner, worker, end, error]): [string, string[]] =>
       [['import { thread } from "std/thread";', "@thread(main)", "async function where(): i32 { return 1; }", owner,
         `  ${worker}`, end, "function main(): i32 { return 0; }"].join("\n"), [error]]),
