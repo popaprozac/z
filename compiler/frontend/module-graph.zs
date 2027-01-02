@@ -46,6 +46,8 @@ import {
   ResolvedModule,
   codedModuleResolutionError,
   moduleResolutionError,
+  moduleSymbol,
+  symbolDraft,
 } from "./semantic-model.zs";
 
 export function parseModule(
@@ -444,11 +446,11 @@ export function retypeSymbols(in parsed: Array<ParsedModule>, inout modules: Arr
         some(symbol) => {
           // What a header gave an import stays.
           if (symbol.kind != ModuleSymbolKind.importedSymbol && symbol.kind != ModuleSymbolKind.namespaceSymbol) {
-            let retyped = move symbol;
+            let retyped = symbolDraft(symbol);
             retyped.compileTimeBoolean = modules[moduleIndex].symbols[index].compileTimeBoolean;
             // Its value gave it that type, which the declaration doesn't write.
             if (retyped.compileTimeBoolean) retyped.valueType = "boolean";
-            modules[moduleIndex].symbols[index] = move retyped;
+            modules[moduleIndex].symbols[index] = moduleSymbol(move retyped);
           }
         }
         none => {}

@@ -1152,7 +1152,7 @@ export function methodCallShapeWithOptional(
             match (inherited) {
               some(method) => {
                 let rebound = move method;
-                const dynamicOwner = view modules[location.moduleIndex].symbols[
+                const dynamicOwner = modules[location.moduleIndex].symbols[
                   location.symbolIndex
                 ];
                 rebound.ownerName = dynamicOwner.name.copyBytes(

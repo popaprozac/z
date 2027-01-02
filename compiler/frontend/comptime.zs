@@ -32,6 +32,8 @@ import {
   ResolvedModule,
   codedModuleResolutionError,
   moduleResolutionError,
+  moduleSymbol,
+  symbolDraft,
 } from "./semantic-model.zs";
 import { identifierLookupName } from "./semantic-expression-ownership.zs";
 import { mainPlacementThreadNames } from "./async-yield-shape.zs";
@@ -119,7 +121,7 @@ function compileTimeSymbolAt(
   if (depth > 64 || moduleIndex >= modules.length) return false;
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], name);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return false;
-  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  const symbol = modules[moduleIndex].symbols[symbolIndex];
   if (symbol.kind == ModuleSymbolKind.constantSymbol) return symbol.compileTimeBoolean;
   if (symbol.kind != ModuleSymbolKind.importedSymbol) return false;
   return match (in symbol.targetModule) {
@@ -137,7 +139,7 @@ export function compileTimeNamespaceMember(
 ): boolean {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return false;
-  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  const symbol = modules[moduleIndex].symbols[symbolIndex];
   if (symbol.kind != ModuleSymbolKind.namespaceSymbol) return false;
   return match (in symbol.targetModule) {
     some(target) => compileTimeSymbol(modules, target, member);
@@ -203,8 +205,10 @@ export function markCompileTimeConstants(
           none => false;
         };
         if (known) {
-          modules[moduleIndex].symbols[symbolIndex].compileTimeBoolean = true;
-          modules[moduleIndex].symbols[symbolIndex].valueType = "boolean";
+          let symbol = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+          symbol.compileTimeBoolean = true;
+          symbol.valueType = "boolean";
+          modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move symbol);
           changed = true;
         }
       }
@@ -1304,7 +1308,7 @@ function constantValue(
   if (depth > 64 || moduleIndex >= modules.length || moduleIndex >= graph.modules.length) return false;
   const symbolIndex = moduleSymbolIndex(graph.modules[moduleIndex], name);
   if (symbolIndex >= graph.modules[moduleIndex].symbols.length) return false;
-  const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+  const symbol = graph.modules[moduleIndex].symbols[symbolIndex];
   if (symbol.kind == ModuleSymbolKind.importedSymbol) {
     return match (in symbol.targetModule) {
       some(target) => constantValue(modules, graph, target, symbol.importedName, release, depth + 1);

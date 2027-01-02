@@ -32,6 +32,7 @@ import {
   moduleSymbolIndex,
   moduleBindingName as bindingName,
   reexportSymbolIndex,
+  symbolPosition,
 } from "./module-symbols.zs";
 import {
   isPublicCAbiReservedWord,
@@ -455,6 +456,8 @@ import {
   comRelease,
   comHandlerMayBeNull,
   followsComRules,
+  moduleSymbol,
+  symbolDraft,
 } from "./semantic-model.zs";
 import {
   AggregateDeclaration,
@@ -5320,7 +5323,7 @@ function recordResolvedObjCCallFacts(
     || method.ownerSymbolIndex
       >= modules[method.ownerModuleIndex].symbols.length
   ) return;
-  const owner = view modules[method.ownerModuleIndex].symbols[
+  const owner = modules[method.ownerModuleIndex].symbols[
     method.ownerSymbolIndex
   ];
   let receiverNativeType = owner.importedName.copyBytes(
@@ -5613,7 +5616,7 @@ function inferObjCRegistration(
     inout bindings,
     inout evidence
   );
-  const receiverSymbol = view modules[add.method.ownerModuleIndex].symbols[
+  const receiverSymbol = modules[add.method.ownerModuleIndex].symbols[
     add.method.ownerSymbolIndex
   ];
   let receiverNativeType = receiverSymbol.importedName.copyBytes(
@@ -5708,7 +5711,7 @@ function appendObjCProtocolAdapterPlan(
     none => throw objcCodedError(module, tree, protocolNode, code, `${operation} cannot resolve Objective-C protocol ${protocolType}`
     );
   };
-  const protocolSymbol = view modules[protocolLocation.moduleIndex].symbols[
+  const protocolSymbol = modules[protocolLocation.moduleIndex].symbols[
     protocolLocation.symbolIndex
   ];
   if (!typeSatisfiesTrait(
@@ -5744,7 +5747,7 @@ function appendObjCProtocolAdapterPlan(
   );
   const chain = objcProtocolChain(modules, protocolLocation);
   for (const declaring of chain) {
-    const declaringSymbol = view modules[declaring.moduleIndex].symbols[declaring.symbolIndex];
+    const declaringSymbol = modules[declaring.moduleIndex].symbols[declaring.symbolIndex];
     match (in declaringSymbol.typeSignature) {
       some(declaringSignature) => {
         for (const requirement of declaringSignature.methods) {
@@ -5987,7 +5990,7 @@ function inferObjCBinding(
     some(location) => location;
     none => throw objcCodedError(module, tree, objectNode, "Z0810", "objc.bind requires a non-null Objective-C instance");
   };
-  const objectSymbol = view modules[objectLocation.moduleIndex].symbols[objectLocation.symbolIndex];
+  const objectSymbol = modules[objectLocation.moduleIndex].symbols[objectLocation.symbolIndex];
   let className = copy objectSymbol.importedName;
   let objectInterface = false;
   match (in objectSymbol.typeSignature) {
@@ -6154,7 +6157,7 @@ function isNativeObjectiveCObjectType(
   if (transparentTypeName(modules, moduleIndex, target) == nativeObjCObjectTypeName) return true;
   return match (inferredTypeSymbolLocation(modules, moduleIndex, target)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex]
+      const symbol = modules[location.moduleIndex]
         .symbols[location.symbolIndex];
       if (symbol.kind != ModuleSymbolKind.classSymbol) return false;
       return match (in symbol.typeSignature) {
@@ -6931,7 +6934,7 @@ function requireTraitInstanceTarget(
     none => throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof on a ${traitDisplay} value expects a struct or class that implements ${traitDisplay}`, line, column);
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind != ModuleSymbolKind.structSymbol && symbol.kind != ModuleSymbolKind.classSymbol) {
     throw resolutionError(ModuleResolveErrorKind.typeMismatch, module.path,
       `instanceof on a ${traitDisplay} value expects a struct or class that implements ${traitDisplay}`, line, column);
@@ -7004,7 +7007,7 @@ function declaredCallableTypeParameterCount(
     targetModuleIndex >= modules.length
     || targetSymbolIndex >= modules[targetModuleIndex].symbols.length
   ) return fallback;
-  const symbol = view modules[targetModuleIndex].symbols[targetSymbolIndex];
+  const symbol = modules[targetModuleIndex].symbols[targetSymbolIndex];
   match (in symbol.typeSignature) {
     some(owner) => {
       for (const method of owner.methods) {
@@ -7084,7 +7087,7 @@ function requireNamespaceMember(
 ): void throws ModuleResolveError {
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], namespaceName);
   if (symbolIndex >= modules[moduleIndex].symbols.length) return;
-  const symbol = view modules[moduleIndex].symbols[symbolIndex];
+  const symbol = modules[moduleIndex].symbols[symbolIndex];
   if (symbol.foreignHeader.byteLength > 0) return;
   if (importedStandardType(module, namespaceName, "std/thread", "thread")) {
     if (memberName == "spawn" || memberName == "drainMain" || memberName == "mainWakeDescriptor"
@@ -7106,7 +7109,7 @@ function requireNamespaceMember(
         }
         let packageOnly = false;
         while (candidate < modules[target].symbols.length) {
-          const member = view modules[target].symbols[candidate];
+          const member = modules[target].symbols[candidate];
           if (member.name == memberName && symbolVisibleToModule(modules, target, moduleIndex, member)) return;
           if (member.name == memberName && member.packageVisible) packageOnly = true;
           if (!modules[target].symbols[memberIndex].overloaded) break;
@@ -7361,7 +7364,7 @@ function requireBuiltinStaticMember(
   const base = identifierLookupName(ownerType);
   const symbolIndex = moduleSymbolIndex(modules[moduleIndex], base);
   if (symbolIndex < modules[moduleIndex].symbols.length) {
-    const symbol = view modules[moduleIndex].symbols[symbolIndex];
+    const symbol = modules[moduleIndex].symbols[symbolIndex];
     // Only std imports are checked here; a header import such as a C++
     // namespace answers for its own members.
     if (symbol.kind != ModuleSymbolKind.importedSymbol || !importsNameFromStandardModule(module, base)) return;
@@ -7969,7 +7972,7 @@ function requireThreadSpawnClassCapture(
     some(found) => found;
     none => return;
   };
-  const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
   match (in symbol.typeSignature) {
     some(signature) => {
@@ -8064,7 +8067,7 @@ function requireOpaqueThreadSpawnCapture(
       some(found) => found;
       none => return;
     };
-    const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+    const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
     if (symbol.kind != ModuleSymbolKind.classSymbol || symbol.foreignHeader.byteLength > 0) return;
     isolated = match (in symbol.typeSignature) {
       some(signature) => {
@@ -8704,7 +8707,7 @@ function inferCxxConstructorCall(
       argumentNodes, bindings, found
     );
   }
-  const symbol = view modules[found.moduleIndex].symbols[found.symbolIndex];
+  const symbol = modules[found.moduleIndex].symbols[found.symbolIndex];
   const available = valueBindingType(bindings, "__z_native_available");
   try requireFunctionAvailability(module, symbol, available, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
   const signature = match (in symbol.functionSignature) {
@@ -8860,7 +8863,7 @@ function selectFunctionOverload(
   let members = Array<OverloadMember>();
   let symbolIndex: usize = 0;
   while (symbolIndex < modules[owner].symbols.length) {
-    const symbol = view modules[owner].symbols[symbolIndex];
+    const symbol = modules[owner].symbols[symbolIndex];
     if (
       symbol.kind == ModuleSymbolKind.functionSymbol
       && symbol.overloaded
@@ -9175,7 +9178,7 @@ function selectFunctionValue(
   let members = Array<OverloadMember>();
   let symbolIndex: usize = 0;
   while (symbolIndex < modules[owner].symbols.length) {
-    const symbol = view modules[owner].symbols[symbolIndex];
+    const symbol = modules[owner].symbols[symbolIndex];
     if (
       symbol.kind == ModuleSymbolKind.functionSymbol
       && symbol.overloaded
@@ -9806,12 +9809,12 @@ function selectCxxMethodOverload(
   const name = `${relative}.${methodName}`;
   let members = Array<OverloadMember>();
   for (const method of methods) {
-    const owner = view modules[method.ownerModuleIndex].symbols[method.ownerSymbolIndex];
+    const position = symbolPosition(modules[method.ownerModuleIndex], method.ownerSymbolIndex);
     members.push(OverloadMember({
       moduleIndex: method.ownerModuleIndex,
       symbolIndex: method.ownerSymbolIndex,
-      line: owner.line,
-      column: owner.column,
+      line: position.line,
+      column: position.column,
       display: overloadDisplay(name, method.signature),
       callable: methodCallableSignature(method),
       substitutions: Array<NativeValueBinding>(),
@@ -9846,7 +9849,7 @@ function selectForeignOverload(
   let literalNode = callIndex;
   let candidateIndex: usize = 0;
   while (candidateIndex < modules[owner].symbols.length) {
-    const candidate = view modules[owner].symbols[candidateIndex];
+    const candidate = modules[owner].symbols[candidateIndex];
     let considered = candidate.foreignOverloadName.byteLength > 0 && candidate.name == name;
     if (considered) {
       let literalCandidate = false;
@@ -9864,12 +9867,13 @@ function selectForeignOverload(
       if (considered && literalCandidate) literalChosen = true;
     }
     if (considered) {
+      const position = symbolPosition(modules[owner], candidateIndex);
       match (in candidate.functionSignature) {
         some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex: candidateIndex,
-          line: candidate.line,
-          column: candidate.column,
+          line: position.line,
+          column: position.column,
           display: overloadDisplay(qualifiedName, shared.signature),
           callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
@@ -11906,7 +11910,7 @@ function inferStaticMethodValueType(
     some(found) => found;
     none => return "";
   };
-  const owner = view modules[location.moduleIndex].symbols[location.symbolIndex];
+  const owner = modules[location.moduleIndex].symbols[location.symbolIndex];
   if (owner.kind != ModuleSymbolKind.structSymbol && owner.kind != ModuleSymbolKind.classSymbol) return "";
   let declared = Array<ModuleMethodSignature>();
   let genericOwner = false;
@@ -12911,7 +12915,7 @@ function hopArgumentCrosses(in modules: Array<ResolvedModule>, moduleIndex: usiz
   if (typeHasMainExecutorLifecycle(modules, moduleIndex, actual)) return true;
   match (typeSymbolLocation(modules, moduleIndex, actual)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind == ModuleSymbolKind.classSymbol && symbol.foreignHeader.byteLength == 0) {
         const isolated = match (in symbol.typeSignature) {
           some(signature) => signature.executorAffinity.byteLength > 0;
@@ -13155,7 +13159,7 @@ function inferExpressionNodeKind(
         const targetName = valueSymbolTargetName(modules, location);
         const constantType = constantTypeName(modules, location, moduleIndex);
         recordForeignValueResolution(modules, moduleIndex, tree, index, constantType, targetName, inout evidence);
-        const constant = view modules[location.moduleIndex].symbols[location.symbolIndex];
+        const constant = modules[location.moduleIndex].symbols[location.symbolIndex];
         if (constant.foreignStored || constant.foreignHeader.byteLength == 0) {
           evidence.storedConstantReads.add(tree.nodes[index].offset);
         }
@@ -14029,7 +14033,7 @@ function inferExpressionNodeKind(
         const targetName = valueSymbolTargetName(modules, location);
         const constantType = constantTypeName(modules, location, moduleIndex);
         recordForeignValueResolution(modules, moduleIndex, tree, index, constantType, targetName, inout evidence);
-        const constant = view modules[location.moduleIndex].symbols[location.symbolIndex];
+        const constant = modules[location.moduleIndex].symbols[location.symbolIndex];
         if (constant.foreignStored || constant.foreignHeader.byteLength == 0) {
           evidence.storedConstantReads.add(tree.nodes[index].offset);
         }
@@ -14671,7 +14675,7 @@ function inferExpressionNodeKind(
       if (targetName.byteLength > 0) {
         match (typeSymbolLocation(modules, moduleIndex, targetName)) {
           some(location) => {
-            const symbol = view modules[location.moduleIndex]
+            const symbol = modules[location.moduleIndex]
               .symbols[location.symbolIndex];
             if (symbol.kind == ModuleSymbolKind.classSymbol) {
               match (in symbol.typeSignature) {
@@ -24405,7 +24409,9 @@ function settleModuleConstants(
       match (attempt inferConstantValue(module, modules, moduleIndex, declaration, "", inout trial)) {
         success(type) => {
           const symbolIndex = moduleSymbolIndex(modules[moduleIndex], declaration.name);
-          modules[moduleIndex].symbols[symbolIndex].valueType = type;
+          let symbol = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+          symbol.valueType = type;
+          modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move symbol);
         }
         failure(error) => failures.push(DeclarationFailure({ offset: declaration.offset, error }));
       }
@@ -25436,7 +25442,7 @@ function collectBoundTraitDispatches(
     const parameter = copy resolution.typeParameters[position];
     position = position + 1;
     if (!typeIsZTrait(modules, moduleIndex, argument)) continue;
-    const target = view modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
+    const target = modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
     if (!symbolBoundsTypeParameter(target, parameter)) continue;
     const traitName = transparentTypeName(modules, moduleIndex, argument);
     match (typeSymbolLocation(modules, moduleIndex, traitName)) {

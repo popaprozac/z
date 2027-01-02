@@ -1,6 +1,14 @@
 import { Map } from "std/collections";
 import { ParsedModule, functionSymbolIndexAt, moduleSymbolIndex } from "./module-symbols.zs";
-import { ResolvedModule, ModuleSymbolKind, ModuleTypeSignature, SharedFunctionSignature, moduleTypeSignatureWithMethods } from "./semantic-model.zs";
+import {
+  ModuleSymbolKind,
+  ModuleTypeSignature,
+  ResolvedModule,
+  SharedFunctionSignature,
+  moduleSymbol,
+  moduleTypeSignatureWithMethods,
+  symbolDraft,
+} from "./semantic-model.zs";
 import { nativeFunctionSignature } from "./semantic-type-shapes.zs";
 import { transparentTypeName } from "./semantic-type-identities.zs";
 import {
@@ -27,7 +35,7 @@ function functionTarget(
   const plain = plainCalleeName(name);
   const index = moduleSymbolIndex(modules[moduleIndex], plain);
   if (index >= modules[moduleIndex].symbols.length) return Option.none;
-  const symbol = view modules[moduleIndex].symbols[index];
+  const symbol = modules[moduleIndex].symbols[index];
   match (in symbol.targetModule) {
     some(target) => return functionTarget(parsed, modules, target, symbol.importedName, depth + 1);
     none => {}
@@ -231,7 +239,9 @@ export function inferCallbackNonescape(
         }
         none => {}
       }
-      modules[moduleIndex].symbols[symbolIndex].functionSignature = move replacement;
+      let symbol = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+      symbol.functionSignature = move replacement;
+      modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move symbol);
     }
     for (const aggregate of parsed[moduleIndex].program.aggregates) {
       const symbolIndex = moduleSymbolIndex(modules[moduleIndex], aggregate.name);
@@ -253,7 +263,9 @@ export function inferCallbackNonescape(
           }
           none => {}
         }
-        modules[moduleIndex].symbols[symbolIndex].typeSignature = move replacement;
+        let symbol = symbolDraft(modules[moduleIndex].symbols[symbolIndex]);
+        symbol.typeSignature = move replacement;
+        modules[moduleIndex].symbols[symbolIndex] = moduleSymbol(move symbol);
       }
     }
     moduleIndex = moduleIndex + 1;

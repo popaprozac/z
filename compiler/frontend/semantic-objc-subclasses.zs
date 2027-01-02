@@ -7,7 +7,7 @@ import {
 import { ParsedModule } from "./module-symbols.zs";
 import {
   ModuleMethodSignature, ModuleResolveError, ModuleResolveErrorKind, ModuleSymbolKind, ModuleTypeSignature,
-  ResolvedModule, codedModuleResolutionError,
+  ResolvedModule, codedModuleResolutionError, moduleSymbol, symbolDraft,
 } from "./semantic-model.zs";
 import {
   ModuleSymbolLocation, equivalentTypes, isUnresolvedExternalType, objectiveCClassExtends, objectiveCSuperclass, rebaseTypeName,
@@ -818,7 +818,8 @@ export function prepareNativeObjCSubclassTypes(
         methodIndex = methodIndex + 1;
       }
       const header = copy modules[baseLocation.moduleIndex].symbols[baseLocation.symbolIndex].foreignHeader;
-      modules[location.moduleIndex].symbols[location.symbolIndex].typeSignature = Option.some(new ModuleTypeSignature({
+      let symbol = symbolDraft(modules[location.moduleIndex].symbols[location.symbolIndex]);
+      symbol.typeSignature = Option.some(new ModuleTypeSignature({
         nativeCName: copy signature.nativeCName,
         nativeCUnderlyingType: copy signature.nativeCUnderlyingType,
         typeParameters: copy signature.typeParameters,
@@ -860,7 +861,8 @@ export function prepareNativeObjCSubclassTypes(
         foreignLeftOutMethods: copy signature.foreignLeftOutMethods,
         foreignObjCProtocolName: copy signature.foreignObjCProtocolName,
       }));
-      modules[location.moduleIndex].symbols[location.symbolIndex].foreignHeader = move header;
+      symbol.foreignHeader = move header;
+      modules[location.moduleIndex].symbols[location.symbolIndex] = moduleSymbol(move symbol);
     }
     moduleIndex = moduleIndex + 1;
   }

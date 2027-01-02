@@ -27,12 +27,14 @@ import {
   ModuleResolveErrorKind,
   ModuleResolveNote,
   ModuleSymbol,
+  ModuleSymbolDraft,
   ModuleSymbolKind,
   ModuleTypeSignature,
   ResolvedModule,
   SharedFunctionSignature,
   codedModuleResolutionError,
   moduleResolutionError,
+  moduleSymbol,
 } from "./semantic-model.zs";
 import { genericTypeShape, isIntrinsicTypeName, stringStartsWith } from "./semantic-type-shapes.zs";
 
@@ -227,7 +229,7 @@ function ownSymbol(in module: ParsedModule, in declaration: Declaration): Module
       }
     }
   }
-  return ModuleSymbol({
+  return moduleSymbol(ModuleSymbolDraft({
     name: declaration.name.copyBytes(0, declaration.name.byteLength),
     kind: declarationSymbolKind(declaration.kind),
     exported: declaration.exported,
@@ -245,7 +247,7 @@ function ownSymbol(in module: ParsedModule, in declaration: Declaration): Module
     line: declaration.line,
     column: declaration.column,
     overloaded: declaration.overloaded,
-  });
+  }));
 }
 
 // One literal of a built-in type, whose type is read off it.
@@ -292,8 +294,8 @@ function importedSymbol(
   offset: usize,
   line: usize,
   column: usize
-): ModuleSymbol {
-  return ModuleSymbol({
+): ModuleSymbolDraft {
+  return ModuleSymbolDraft({
     name: name.copyBytes(0, name.byteLength),
     kind,
     exported: false,
@@ -417,14 +419,14 @@ export function buildModuleSymbols(
         if (declaration.header == "std/text" && binding.importedName == "Utf8Error") {
           symbol.standardTypeName = "__z_std_text_Utf8Error";
         }
-        symbols.push(move symbol);
+        symbols.push(moduleSymbol(move symbol));
       }
     } else {
       const name = moduleBindingName(declaration);
       const offset = declaration.offset;
       const line = declaration.line;
       const column = declaration.column;
-      symbols.push(importedSymbol(
+      symbols.push(moduleSymbol(importedSymbol(
         name,
         declaration.header,
         ModuleSymbolKind.namespaceSymbol,
@@ -432,7 +434,7 @@ export function buildModuleSymbols(
         offset,
         line,
         column
-      ));
+      )));
     }
   }
   return symbols;
@@ -472,7 +474,7 @@ export function buildModuleReexports(
         binding.column
       );
       symbol.exported = true;
-      reexports.push(move symbol);
+      reexports.push(moduleSymbol(move symbol));
     }
   }
   return reexports;
@@ -688,6 +690,33 @@ export function moduleSymbolIndex(in module: ResolvedModule, in name: String): u
   const found = module.symbolIndices.get(name);
   match (in found) {
     some(index) => return index;
-    none => return module.symbols.length;
+    none => {}
   }
+  for (const header of module.headerImports) {
+    if (!stringStartsWith(name, header.names.namespace)) continue;
+    const shared = header.names.indices.get(name);
+    match (in shared) {
+      some(index) => return header.start + index;
+      none => {}
+    }
+  }
+  return module.symbols.length;
+}
+
+export struct SymbolPosition {
+  offset: usize;
+  line: usize;
+  column: usize;
+}
+
+// Where a module's source names a symbol. A header's name has the place of the
+// import that gave it.
+export function symbolPosition(in module: ResolvedModule, index: usize): SymbolPosition {
+  for (const header of module.headerImports) {
+    if (index >= header.start && index < header.start + header.names.symbols.length) {
+      return SymbolPosition({ offset: header.offset, line: header.line, column: header.column });
+    }
+  }
+  const symbol = module.symbols[index];
+  return SymbolPosition({ offset: symbol.offset, line: symbol.line, column: symbol.column });
 }

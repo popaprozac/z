@@ -5,7 +5,7 @@ import { decodeRawForeignDeclarations } from "../../compiler/frontend/foreign-de
 import { normalizeForeignContracts, parseForeignContracts } from "../../compiler/frontend/foreign-contracts.zs";
 import { buildResolvedModules, parseModule } from "../../compiler/frontend/module-graph.zs";
 import { ParsedModule } from "../../compiler/frontend/module-symbols.zs";
-import { ModuleResolveError, ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
+import { ModuleResolveError, ModuleSource, ModuleTypeSignature, moduleTypeSignatureWithMethods, moduleSymbol, symbolDraft } from "../../compiler/frontend/semantic-model.zs";
 import { attachForeignContracts, ForeignTypeSignatures, NativeForeignModuleContract } from "../../compiler/frontend/semantic-foreign.zs";
 import {
   prepareNativeObjCSubclassTypes, validateNativeObjCSubclassDeclarations,
@@ -201,7 +201,11 @@ function inspect(in path: String, in sourcePath: String, in mode: String, in pla
             none => {}
           }
           match (replacement) {
-            some(changed) => resolved[0].symbols[symbol].typeSignature = Option.some(changed);
+            some(changed) => {
+              let draft = symbolDraft(resolved[0].symbols[symbol]);
+              draft.typeSignature = Option.some(changed);
+              resolved[0].symbols[symbol] = moduleSymbol(move draft);
+            }
             none => {}
           }
           symbol = symbol + 1;

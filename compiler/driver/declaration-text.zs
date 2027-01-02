@@ -294,8 +294,8 @@ export function moduleIndexForPath(in graph: ModuleGraph, in modulePath: String)
 }
 
 export function symbolAt(in graph: ModuleGraph, in target: SymbolTarget): ModuleSymbol {
-  if (target.reexport) return copy graph.modules[target.moduleIndex].reexports[target.symbolIndex];
-  return copy graph.modules[target.moduleIndex].symbols[target.symbolIndex];
+  if (target.reexport) return graph.modules[target.moduleIndex].reexports[target.symbolIndex];
+  return graph.modules[target.moduleIndex].symbols[target.symbolIndex];
 }
 
 function isForwarding(in symbol: ModuleSymbol): boolean {

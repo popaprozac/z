@@ -311,7 +311,7 @@ export function isNativeObjectiveCStringType(
 ): boolean {
   match (typeSymbolLocation(modules, moduleIndex, typeName)) {
     some(location) => {
-      const symbol = view modules[location.moduleIndex]
+      const symbol = modules[location.moduleIndex]
         .symbols[location.symbolIndex];
       match (in symbol.typeSignature) {
         some(signature) => return signature.foreignKind == "objcInterface"

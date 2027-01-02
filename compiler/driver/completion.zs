@@ -529,7 +529,7 @@ function offerTypeMembers(
       some(found) => found;
       none => return;
     };
-    const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+    const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
     const protocol = match (in symbol.typeSignature) {
       some(type) => type.foreignKind == "objcProtocol";
       none => false;

@@ -1137,7 +1137,7 @@ export function emitProgramMetadata(
       if (resolution.targetModuleIndex >= graph.modules.length) continue;
       const targetModule = view graph.modules[resolution.targetModuleIndex];
       if (resolution.targetSymbolIndex >= targetModule.symbols.length) continue;
-      const targetSymbol = view targetModule.symbols[resolution.targetSymbolIndex];
+      const targetSymbol = targetModule.symbols[resolution.targetSymbolIndex];
       if (!targetSymbol.exported) continue;
       if (!resolutionTargetsPublicMember(targetSymbol, resolution)) continue;
       if (emittedCalls > 0) output.append(",");
@@ -1181,7 +1181,7 @@ export function emitProgramMetadata(
       if (literal.targetModuleIndex >= graph.modules.length) continue;
       const targetModule = view graph.modules[literal.targetModuleIndex];
       if (literal.targetSymbolIndex >= targetModule.symbols.length) continue;
-      const targetSymbol = view targetModule.symbols[literal.targetSymbolIndex];
+      const targetSymbol = targetModule.symbols[literal.targetSymbolIndex];
       if (!targetSymbol.exported) continue;
       if (emittedLiterals > 0) output.append(",");
       try appendStructLiteral(

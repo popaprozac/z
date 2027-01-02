@@ -16,7 +16,7 @@ import {
 import { resolveParsedModules } from "./module-resolver.zs";
 import { parseModuleSources, retypeSymbols } from "./module-graph.zs";
 import { checkGenericDemandInstances } from "./lowering-ir.zs";
-import { ParsedModuleBatch, moduleSymbolKindName } from "./module-symbols.zs";
+import { ParsedModuleBatch, SymbolPosition, moduleSymbolKindName, symbolPosition } from "./module-symbols.zs";
 import { appendHexText, appendHexUsize } from "./parser-protocol.zs";
 
 export struct Stage1ModuleGraphResult {
@@ -178,7 +178,8 @@ function appendTarget(inout output: TextBuffer, in target: Option<usize>): void 
 function appendSymbol(
   inout output: TextBuffer,
   moduleIndex: usize,
-  in symbol: ModuleSymbol
+  in symbol: ModuleSymbol,
+  in position: SymbolPosition
 ): void {
   output.append("symbol");
   output.appendAscii(9);
@@ -199,11 +200,11 @@ function appendSymbol(
   output.appendAscii(9);
   appendHexText(inout output, symbol.importedName);
   output.appendAscii(9);
-  appendHexUsize(inout output, symbol.offset);
+  appendHexUsize(inout output, position.offset);
   output.appendAscii(9);
-  appendHexUsize(inout output, symbol.line);
+  appendHexUsize(inout output, position.line);
   output.appendAscii(9);
-  appendHexUsize(inout output, symbol.column);
+  appendHexUsize(inout output, position.column);
   output.appendAscii(10);
 }
 
@@ -612,7 +613,8 @@ export function renderResolvedModuleGraph(in graph: ModuleGraph): String {
     output.appendAscii(10);
     let symbolIndex: usize = 0;
     for (const symbol of module.symbols) {
-      appendSymbol(inout output, moduleIndex, symbol);
+      const position = symbolPosition(module, symbolIndex);
+      appendSymbol(inout output, moduleIndex, symbol, position);
       appendFunctionSignature(inout output, moduleIndex, symbolIndex, symbol);
       appendTypeSignature(inout output, moduleIndex, symbolIndex, symbol);
       appendConstructorSignature(inout output, moduleIndex, symbolIndex, symbol);

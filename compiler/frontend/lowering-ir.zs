@@ -2348,7 +2348,7 @@ function collectGenericStructUseFromType(
             || identity.targetSymbolIndex
               >= graph.modules[identity.targetModuleIndex].symbols.length
           ) return;
-          const symbol = view graph.modules[identity.targetModuleIndex].symbols[
+          const symbol = graph.modules[identity.targetModuleIndex].symbols[
             identity.targetSymbolIndex
           ];
           // A generic Z trait instance (`Holder<i32>`) gets one value layout,
@@ -2685,7 +2685,7 @@ function appendCallDeclarationTypeIdentities(
       resolution.targetModuleIndex
     ].symbols.length
   ) return;
-  const symbol = view graph.modules[resolution.targetModuleIndex].symbols[
+  const symbol = graph.modules[resolution.targetModuleIndex].symbols[
     resolution.targetSymbolIndex
   ];
   let sourceType = "";
@@ -3022,7 +3022,7 @@ function collectGenericStructUses(
           resolution.targetModuleIndex
         ].symbols.length
       ) continue;
-      const symbol = view graph.modules[resolution.targetModuleIndex]
+      const symbol = graph.modules[resolution.targetModuleIndex]
         .symbols[resolution.targetSymbolIndex];
       match (in symbol.typeSignature) {
         some(signature) => {
@@ -3237,7 +3237,7 @@ function appendGenericFunctionUse(
       resolution.targetModuleIndex
     ].symbols.length
   ) throw "native generic-function demand has an invalid target";
-  const symbol = view graph.modules[resolution.targetModuleIndex]
+  const symbol = graph.modules[resolution.targetModuleIndex]
     .symbols[resolution.targetSymbolIndex];
   match (in symbol.functionSignature) {
     some(shared) => {
@@ -3344,7 +3344,7 @@ function collectGenericFunctionUses(
           resolution.targetModuleIndex
         ].symbols.length
       ) throw "native generic-function demand has an invalid target";
-      const symbol = view graph.modules[resolution.targetModuleIndex]
+      const symbol = graph.modules[resolution.targetModuleIndex]
         .symbols[resolution.targetSymbolIndex];
       // A call inside a generic body names the enclosing declaration's type
       // parameter (relay<U> calling identity<T> passes U). It is not a
@@ -3660,7 +3660,7 @@ function appendGenericMethodUseForResolution(
       resolution.targetModuleIndex
     ].symbols.length
   ) throw "native generic-method demand has an invalid owner";
-  const symbol = view graph.modules[resolution.targetModuleIndex]
+  const symbol = graph.modules[resolution.targetModuleIndex]
     .symbols[resolution.targetSymbolIndex];
   match (in symbol.typeSignature) {
     some(signature) => try collectGenericMethodUseForSignature(
@@ -40277,7 +40277,7 @@ function rewriteCheckedFunctionCallTargets(
           none => throw "native overloaded function value lost its checked member";
         };
       }
-      const symbol = view graph.modules[location.moduleIndex].symbols[symbolIndex];
+      const symbol = graph.modules[location.moduleIndex].symbols[symbolIndex];
       // A member of an overload set is named by its emitted name throughout.
       const memberName = overloadMemberName(symbol);
       functions[functionIndex].expressions[expressionIndex].value = symbol.nativeCExport
@@ -40313,7 +40313,7 @@ function rewriteCheckedFunctionCallTargets(
       || targetModule >= graph.modules.length
       || targetSymbol >= graph.modules[targetModule].symbols.length
     ) throw "native checked call lost its target module/symbol identity";
-    const symbol = view graph.modules[targetModule].symbols[targetSymbol];
+    const symbol = graph.modules[targetModule].symbols[targetSymbol];
     // A member of an overload set is named by its emitted name throughout.
     const memberName = overloadMemberName(symbol);
     if (
@@ -42026,7 +42026,7 @@ function graphTypeSymbols(in graph: ModuleGraph): GraphTypeSymbols {
   while (moduleIndex < graph.modules.length) {
     let symbolIndex: usize = 0;
     while (symbolIndex < graph.modules[moduleIndex].symbols.length) {
-      const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+      const symbol = graph.modules[moduleIndex].symbols[symbolIndex];
       if (
         symbol.kind == ModuleSymbolKind.structSymbol
         || symbol.kind == ModuleSymbolKind.classSymbol
@@ -42115,7 +42115,7 @@ function appendHiddenConcreteTypeIdentities(
     const marked = required[entry];
     entry = entry + 1;
     if (!marked) continue;
-    const symbol = view graph.modules[moduleIndex].symbols[symbolIndex];
+    const symbol = graph.modules[moduleIndex].symbols[symbolIndex];
     if (
       symbol.kind != ModuleSymbolKind.structSymbol
       && symbol.kind != ModuleSymbolKind.classSymbol
@@ -42208,7 +42208,7 @@ function appendReachableTypeDefinitions(
     const marked = required[entry];
     entry = entry + 1;
     if (!marked) continue;
-    const symbol = view graph.modules[moduleIndex].symbols[currentSymbol];
+    const symbol = graph.modules[moduleIndex].symbols[currentSymbol];
     if (symbol.foreignHeader.byteLength > 0
       || (symbol.kind != ModuleSymbolKind.structSymbol
         && symbol.kind != ModuleSymbolKind.classSymbol
@@ -42223,7 +42223,7 @@ function appendReachableTypeDefinitions(
     const symbolIndex = pending[index].targetSymbolIndex;
     index = index + 1;
     if (owner >= graph.modules.length || symbolIndex >= graph.modules[owner].symbols.length) continue;
-    const symbol = view graph.modules[owner].symbols[symbolIndex];
+    const symbol = graph.modules[owner].symbols[symbolIndex];
     if (symbol.foreignHeader.byteLength > 0) continue;
     const identity = `__z_module_${owner}_${symbol.name}`;
     if (visited.has(identity)) continue;
@@ -42649,7 +42649,7 @@ function importedTypesForModule(
           identity.targetModuleIndex
         ].symbols.length
       ) continue;
-      const symbol = view graph.modules[identity.targetModuleIndex].symbols[
+      const symbol = graph.modules[identity.targetModuleIndex].symbols[
         identity.targetSymbolIndex
       ];
       requiredHiddenTypeNames.add(
@@ -42674,7 +42674,7 @@ function importedTypesForModule(
           identity.targetModuleIndex
         ].symbols.length
       ) continue;
-      const symbol = view graph.modules[identity.targetModuleIndex].symbols[
+      const symbol = graph.modules[identity.targetModuleIndex].symbols[
         identity.targetSymbolIndex
       ];
       requiredHiddenTypeNames.add(
@@ -42701,7 +42701,7 @@ function importedTypesForModule(
     for (const identity of identities) {
       if (identity.targetModuleIndex >= graph.modules.length
         || identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length) continue;
-      const symbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+      const symbol = graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
       requiredHiddenTypeNames.add(`__z_module_${identity.targetModuleIndex}_${symbol.name}`);
     }
     collectRequiredHiddenTypeNames(
@@ -43053,7 +43053,7 @@ function importedTypesForModule(
     const visibleSymbol = typeSymbols.symbolIndices[visibleEntry];
     visibleEntry = visibleEntry + 1;
     const candidateModule = view graph.modules[visibleOwner];
-    const symbol = view graph.modules[visibleOwner].symbols[visibleSymbol];
+    const symbol = graph.modules[visibleOwner].symbols[visibleSymbol];
     if (symbol.kind == ModuleSymbolKind.typeAliasSymbol) continue;
     if (
       !symbol.exported
@@ -43280,7 +43280,7 @@ function importedTypesForModule(
       const aliasSymbol = typeSymbols.symbolIndices[aliasEntry];
       aliasEntry = aliasEntry + 1;
       const candidateModule = view graph.modules[aliasModuleIndex];
-      const symbol = view graph.modules[aliasModuleIndex].symbols[aliasSymbol];
+      const symbol = graph.modules[aliasModuleIndex].symbols[aliasSymbol];
       if (
         !symbol.exported
         && !(
@@ -43553,7 +43553,7 @@ function importedTypesForModule(
     const marked = requiredIdentities[identityEntry];
     identityEntry = identityEntry + 1;
     if (!marked) continue;
-    const symbol = view graph.modules[identityModuleIndex].symbols[identitySymbol];
+    const symbol = graph.modules[identityModuleIndex].symbols[identitySymbol];
     if (
       symbol.kind != ModuleSymbolKind.structSymbol
       && symbol.kind != ModuleSymbolKind.classSymbol
@@ -43764,7 +43764,7 @@ function importedTypesForModule(
       if (importedLocalIndices.has(qualifiedName)) continue;
       match (typeSymbolLocation(graph.modules, moduleIndex, qualifiedName)) {
         some(location) => {
-          const target = view graph.modules[location.moduleIndex].symbols[
+          const target = graph.modules[location.moduleIndex].symbols[
             location.symbolIndex
           ];
           const identityName = `__z_module_${location.moduleIndex}_${target.name}`;
@@ -43871,7 +43871,7 @@ function appendGenericDemandArgumentTypes(
       targetSymbolIndex >= graph.modules[targetModuleIndex].symbols.length
       || targetModuleIndex >= parsed.length
     ) throw "native generic-function demand lost a concrete type argument";
-    const symbol = view graph.modules[targetModuleIndex].symbols[
+    const symbol = graph.modules[targetModuleIndex].symbols[
       targetSymbolIndex
     ];
     if (
@@ -44121,7 +44121,7 @@ function appendGenericDemandArgumentTypes(
         || identity.targetModuleIndex >= graph.modules.length
         || identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length
       ) continue;
-      const symbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+      const symbol = graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
       const identityName = `__z_module_${identity.targetModuleIndex}_${symbol.name}`;
       if (!hidden.has(identityName)) continue;
       try appendGenericDemandArgumentTypes(
@@ -47861,7 +47861,7 @@ function derivedJsonStructLocation(
   match (typeSymbolLocation(graph.modules, moduleIndex, typeName)) {
     some(location) => {
       if (location.moduleIndex >= parsed.length) return Option<ModuleSymbolLocation>.none;
-      const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+      const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
       if (symbol.kind != ModuleSymbolKind.structSymbol) return Option<ModuleSymbolLocation>.none;
       for (const aggregate of parsed[location.moduleIndex].program.aggregates) {
         if (aggregate.name == symbol.name) return Option.some(location);
@@ -47897,7 +47897,7 @@ function derivedJsonStructProblem(
   if (containsString(visited, identity)) return "";
   visited.push(copy identity);
   const display = sourceTypeDisplayName(graph.modules, moduleIndex, typeName);
-  const symbol = view graph.modules[location.moduleIndex].symbols[location.symbolIndex];
+  const symbol = graph.modules[location.moduleIndex].symbols[location.symbolIndex];
   for (const aggregate of parsed[location.moduleIndex].program.aggregates) {
     if (aggregate.name != symbol.name) continue;
     if (aggregate.constructors.length > 0) {

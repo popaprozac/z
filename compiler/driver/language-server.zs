@@ -15,7 +15,7 @@ import { beginInterruptibleCheck, endInterruptibleCheck, inputReadyWithin } from
 import { lowerModules } from "../frontend/lowering-ir.zs";
 import { canonicalModulePath, iterationModulePath, normalizedModulePath } from "../frontend/module-paths.zs";
 import { DeclarationKind, Parameter, Program, TypeParameter } from "../frontend/parser.zs";
-import { functionSymbolIndexAt, moduleSymbolIndex } from "../frontend/module-symbols.zs";
+import { SymbolPosition, functionSymbolIndexAt, moduleSymbolIndex, symbolPosition } from "../frontend/module-symbols.zs";
 import { collectionHasCapacity, collectionHasLength, collectionMethodSignature } from "../frontend/semantic-intrinsics.zs";
 import { staticMethodValueAt, symbolVisibleToModule } from "../frontend/semantic-evidence.zs";
 import { resolvedMember } from "../frontend/program-metadata.zs";
@@ -602,7 +602,10 @@ function symbolAnswer(in cache: SourceCache, in graph: ModuleGraph, in target: S
       definition: Option<SourceSite>.none,
     });
   }
-  if (symbol.line == 0) return Answer({ markdown: codeMarkdown(symbol.name), definition: Option<SourceSite>.none });
+  const position = target.reexport
+    ? SymbolPosition({ offset: symbol.offset, line: symbol.line, column: symbol.column })
+    : symbolPosition(graph.modules[target.moduleIndex], target.symbolIndex);
+  if (position.line == 0) return Answer({ markdown: codeMarkdown(symbol.name), definition: Option<SourceSite>.none });
   const path = copy graph.modules[target.moduleIndex].path;
   // A header's name is declared in no Z source; its line is the import's.
   if (symbol.foreignHeader.byteLength > 0) {
@@ -610,17 +613,17 @@ function symbolAnswer(in cache: SourceCache, in graph: ModuleGraph, in target: S
     const detail = foreignDetail(graph, target.moduleIndex, symbol, symbol.name);
     return Answer({
       markdown: codeMarkdown(detail),
-      definition: Option.some(nameSite(text, path, symbol.line, symbol.column, symbol.name)),
+      definition: Option.some(nameSite(text, path, position.line, position.column, symbol.name)),
     });
   }
   if (symbol.kind == ModuleSymbolKind.constantSymbol && symbol.valueType.byteLength > 0) {
     const text = sourceOf(cache, path);
     return Answer({
       markdown: codeMarkdown(`const ${symbol.name}: ${sourceTypeDisplayName(graph.modules, target.moduleIndex, symbol.valueType)}`),
-      definition: Option.some(nameSite(text, path, symbol.line, symbol.column, symbol.name)),
+      definition: Option.some(nameSite(text, path, position.line, position.column, symbol.name)),
     });
   }
-  return declarationAnswer(cache, path, symbol.line, symbol.column, symbol.name, false);
+  return declarationAnswer(cache, path, position.line, position.column, symbol.name, false);
 }
 
 // A name with no call or type to choose by, as an import has: every member of
@@ -886,7 +889,7 @@ function callAnswer(
     resolution.targetModuleIndex < graph.modules.length
     && resolution.targetSymbolIndex < graph.modules[resolution.targetModuleIndex].symbols.length
   ) {
-    const symbol = view graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
+    const symbol = graph.modules[resolution.targetModuleIndex].symbols[resolution.targetSymbolIndex];
     if (header.byteLength == 0) header = copy symbol.foreignHeader;
     if (header.byteLength > 0) parameterNames = foreignParameterNames(symbol, resolution, word.text);
     if (header.byteLength == 0 && resolution.kind != "standard" && resolution.kind != "intrinsic") {
@@ -1108,7 +1111,7 @@ function memberAccessAnswer(
       for (const identity of resolution.typeIdentities) {
         if (identity.targetModuleIndex >= graph.modules.length) continue;
         if (identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length) continue;
-        const typeSymbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+        const typeSymbol = graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
         match (memberAnswer(cache, project, identity.targetModuleIndex, typeSymbol.name, word.text, chosen)) {
           some(answer) => return Option.some(answer);
           none => {}
@@ -1145,7 +1148,7 @@ function memberAccessAnswer(
   }
   const receiverSymbol = moduleSymbolIndex(graph.modules[moduleIndex], receiver.text);
   if (receiverSymbol >= graph.modules[moduleIndex].symbols.length) return Option<Answer>.none;
-  const symbol = view graph.modules[moduleIndex].symbols[receiverSymbol];
+  const symbol = graph.modules[moduleIndex].symbols[receiverSymbol];
   if (symbol.kind != ModuleSymbolKind.namespaceSymbol) {
     return typeMemberAnswer(cache, project, moduleIndex, receiver.text, word.text, chosen);
   }
@@ -1274,7 +1277,7 @@ function headerNameAnswer(in graph: ModuleGraph, moduleIndex: usize, in text: St
   }
   const index = moduleSymbolIndex(graph.modules[moduleIndex], path);
   if (index >= graph.modules[moduleIndex].symbols.length) return Option<Answer>.none;
-  const symbol = view graph.modules[moduleIndex].symbols[index];
+  const symbol = graph.modules[moduleIndex].symbols[index];
   if (symbol.foreignHeader.byteLength == 0) return Option<Answer>.none;
   const detail = foreignDetail(graph, moduleIndex, symbol, word.text);
   return Option.some(Answer({ markdown: codeMarkdown(detail), definition: Option<SourceSite>.none }));
@@ -2349,7 +2352,7 @@ function isStandardValueImport(in symbol: ModuleSymbol): boolean {
 function moduleNameClass(in graph: ModuleGraph, moduleIndex: usize, in name: String): Option<TokenClass> {
   const own = moduleSymbolIndex(graph.modules[moduleIndex], name);
   if (own < graph.modules[moduleIndex].symbols.length) {
-    const symbol = view graph.modules[moduleIndex].symbols[own];
+    const symbol = graph.modules[moduleIndex].symbols[own];
     if (symbol.kind == ModuleSymbolKind.namespaceSymbol) {
       return tokenClass(TOKEN_NAMESPACE, symbol.importedName.startsWith("std/") ? DEFAULT_LIBRARY : NO_MODIFIERS);
     }
@@ -2621,7 +2624,7 @@ function memberClass(
         }
       }
       none => {
-        const namespace = view graph.modules[moduleIndex].symbols[own];
+        const namespace = graph.modules[moduleIndex].symbols[own];
         if (!namespace.importedName.startsWith("std/")) {
           // A header's function; its other members are not recorded by name.
           if (callKind == "foreign" || callKind == "function") return tokenClass(TOKEN_FUNCTION, 0);
@@ -2650,7 +2653,7 @@ function memberClass(
       for (const identity of resolution.typeIdentities) {
         if (identity.targetModuleIndex >= graph.modules.length) continue;
         if (identity.targetSymbolIndex >= graph.modules[identity.targetModuleIndex].symbols.length) continue;
-        const typeSymbol = view graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
+        const typeSymbol = graph.modules[identity.targetModuleIndex].symbols[identity.targetSymbolIndex];
         match (declaredMemberClass(project.modules[identity.targetModuleIndex].program, typeSymbol.name, word.text)) {
           some(member) => return Option.some(member);
           none => {}

@@ -135,7 +135,9 @@ export struct ResolvedModule {
   packageIdentity: String;
   dependencies: Array<usize>;
   symbols: Array<ModuleSymbol>;
+  // The names of `symbols` that no header in `headerImports` gave.
   symbolIndices: Map<String, usize>;
+  headerImports: Array<ModuleHeaderImport> = Array<ModuleHeaderImport>();
   // The imports and namespaces in `symbols` that name another Z module, by
   // index. Reading a header adds thousands of symbols, and none of these.
   moduleLinks: Array<usize>;
@@ -703,7 +705,8 @@ export enum ModuleSymbolKind {
   reexportSymbol,
 }
 
-export struct ModuleSymbol {
+// A symbol that is being made or changed.
+export struct ModuleSymbolDraft {
   // Derived from a checked std import; aliases must keep their intrinsic
   // identity when a public signature is rebased into another module.
   standardTypeName: String = "";
@@ -742,6 +745,150 @@ export struct ModuleSymbol {
   // its C types that only other frameworks declare.
   foreignFramework: boolean = false;
   foreignUndeclaredClasses: Array<String> = Array<String>();
+}
+
+// One name of a module and what it names. Every module that imports a header
+// holds the same entries for it, so what changes one puts another in its place.
+export readonly class ModuleSymbol {
+  standardTypeName: String;
+  compileTimeBoolean: boolean;
+  name: String;
+  kind: ModuleSymbolKind;
+  exported: boolean;
+  packageVisible: boolean;
+  nativeCExport: boolean;
+  targetModule: Option<usize>;
+  importedName: String;
+  valueType: String;
+  functionSignature: Option<SharedFunctionSignature>;
+  typeSignature: Option<ModuleTypeSignature>;
+  foreignHeader: String;
+  foreignSuccessValues: Array<String>;
+  foreignArguments: Array<ModuleForeignArgument>;
+  offset: usize;
+  line: usize;
+  column: usize;
+  foreignStored: boolean;
+  foreignOverloadName: String;
+  foreignMemberRole: String;
+  overloaded: boolean;
+  foreignLeftOutFunctions: Array<ModuleLeftOutMethod>;
+  foreignFramework: boolean;
+  foreignUndeclaredClasses: Array<String>;
+}
+
+export function moduleSymbol(draft: ModuleSymbolDraft): ModuleSymbol {
+  const {
+    standardTypeName,
+    compileTimeBoolean,
+    name,
+    kind,
+    exported,
+    packageVisible,
+    nativeCExport,
+    targetModule,
+    importedName,
+    valueType,
+    functionSignature,
+    typeSignature,
+    foreignHeader,
+    foreignSuccessValues,
+    foreignArguments,
+    offset,
+    line,
+    column,
+    foreignStored,
+    foreignOverloadName,
+    foreignMemberRole,
+    overloaded,
+    foreignLeftOutFunctions,
+    foreignFramework,
+    foreignUndeclaredClasses,
+  } = move draft;
+  return new ModuleSymbol({
+    standardTypeName,
+    compileTimeBoolean,
+    name,
+    kind,
+    exported,
+    packageVisible,
+    nativeCExport,
+    targetModule,
+    importedName,
+    valueType,
+    functionSignature,
+    typeSignature,
+    foreignHeader,
+    foreignSuccessValues,
+    foreignArguments,
+    offset,
+    line,
+    column,
+    foreignStored,
+    foreignOverloadName,
+    foreignMemberRole,
+    overloaded,
+    foreignLeftOutFunctions,
+    foreignFramework,
+    foreignUndeclaredClasses,
+  });
+}
+
+export function symbolDraft(in symbol: ModuleSymbol): ModuleSymbolDraft {
+  let functionSignature = Option<SharedFunctionSignature>.none;
+  match (in symbol.functionSignature) {
+    some(shared) => functionSignature = Option.some(shared);
+    none => {}
+  }
+  let typeSignature = Option<ModuleTypeSignature>.none;
+  match (in symbol.typeSignature) {
+    some(signature) => typeSignature = Option.some(signature);
+    none => {}
+  }
+  return ModuleSymbolDraft({
+    standardTypeName: copy symbol.standardTypeName,
+    compileTimeBoolean: symbol.compileTimeBoolean,
+    name: copy symbol.name,
+    kind: symbol.kind,
+    exported: symbol.exported,
+    packageVisible: symbol.packageVisible,
+    nativeCExport: symbol.nativeCExport,
+    targetModule: symbol.targetModule,
+    importedName: copy symbol.importedName,
+    valueType: copy symbol.valueType,
+    functionSignature,
+    typeSignature,
+    foreignHeader: copy symbol.foreignHeader,
+    foreignSuccessValues: copy symbol.foreignSuccessValues,
+    foreignArguments: copy symbol.foreignArguments,
+    offset: symbol.offset,
+    line: symbol.line,
+    column: symbol.column,
+    foreignStored: symbol.foreignStored,
+    foreignOverloadName: copy symbol.foreignOverloadName,
+    foreignMemberRole: copy symbol.foreignMemberRole,
+    overloaded: symbol.overloaded,
+    foreignLeftOutFunctions: copy symbol.foreignLeftOutFunctions,
+    foreignFramework: symbol.foreignFramework,
+    foreignUndeclaredClasses: copy symbol.foreignUndeclaredClasses,
+  });
+}
+
+// Every name a header gives the modules that import it as `namespace`.
+export readonly class SharedHeaderNames {
+  namespace: String;
+  symbols: Array<ModuleSymbol>;
+  // The index in `symbols` each name has.
+  indices: Map<String, usize>;
+}
+
+// An import of a header: its names are in the module's `symbols` from `start`.
+export struct ModuleHeaderImport {
+  start: usize;
+  names: SharedHeaderNames;
+  offset: usize;
+  line: usize;
+  column: usize;
 }
 
 export struct ModuleFieldSignature {
