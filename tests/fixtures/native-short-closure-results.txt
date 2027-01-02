@@ -1,0 +1,21 @@
+stored stored stored
+closed stored
+field second first
+closed second
+closed first
+closed field
+kept
+kept again
+closed kept
+passed passed
+closed passed
+locked locked
+closed locked
+awaited
+closed awaited
+String is long enough to live on the heap
+3 1 3
+Line is long enough to live on the heap 7
+Kind is long enough to live on the heap
+Page is long enough to live on the heap, Page is long enough to live on the heap
+right is long enough to live on the heap

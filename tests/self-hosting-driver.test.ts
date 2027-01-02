@@ -4768,6 +4768,13 @@ test("runs native-only fixtures and reports tier limits through the standalone n
   assert.equal(closuresInClosures.status, 0, closuresInClosures.stderr);
   assert.equal(closuresInClosures.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
     readFileSync(resolve(projectRoot, "tests/fixtures/native-closures-in-expression-closures.txt"), "utf8"));
+  // A closure written as one expression gives its caller a value of its own.
+  const shortResults = spawnSync(driver, ["run", resolve(projectRoot, "tests/fixtures/native-short-closure-results.zs")], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(shortResults.status, 0, shortResults.stderr);
+  assert.equal(shortResults.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""),
+    readFileSync(resolve(projectRoot, "tests/fixtures/native-short-closure-results.txt"), "utf8"));
   // A closure lowered as a block inside an expression closure keeps its
   // captures: the outer closure forwards them. Stage 0 refuses closures in
   // struct literals.
