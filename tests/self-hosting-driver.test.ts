@@ -7378,6 +7378,14 @@ test("runs native-only fixtures and reports tier limits through the standalone n
       "unknown name this"],
     ["function g(): i32 throws String { return 1; }\nfunction f(x: i32 = try g()): i32 { return x; }\nfunction main(): i32 { return 0; }",
       "try requires an enclosing throwing function"],
+    // A closure that cannot fail does not take the error type of the function
+    // around it: this passed the check and wrote C that does not compile.
+    ["function g(): i32 throws String { return 1; }\nfunction p(f: () => i32): i32 { return f(); }\nfunction h(): i32 throws String { return p(() => try g()); }\nfunction main(): i32 { return 0; }",
+      "try requires an enclosing throwing function"],
+    ["function g(): i32 throws String { return 1; }\nfunction h(): i32 throws String {\n  const f: () => i32 = () => try g();\n  return f();\n}\nfunction main(): i32 { return 0; }",
+      "try requires an enclosing throwing function"],
+    ["function p(f: () => i32): i32 { return f(); }\nfunction h(): i32 throws String { return p((): i32 => { throw `no`; }); }\nfunction main(): i32 { return 0; }",
+      'function "closure" does not declare an error type'],
     ["async function size(in text: String = \"four\"): usize { return text.byteLength; }\nasync function main(): i32 {\n  const n = await size();\n  return 0;\n}",
       "error[Z0704]: an async immutable borrow requires named storage in this task-frame tier; pass parameter 1 of size"],
     // A function's own name, or one that cannot fail lent where one that may is
@@ -8771,6 +8779,10 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
         "failed inner: a name that is long enough to be owned 95", "converted big 95",
         "object a name that is long enough to be owned 95", "worker a name that is long enough to be owned 95", "",
       ].join("\n")],
+      // A closure with statements or a `try` of its own, beside something that
+      // runs ahead of its statement: its body came out empty or as other code.
+      ["tests/fixtures/native-closures-beside-try.zs",
+        readFileSync(resolve(projectRoot, "tests/fixtures/native-closures-beside-try.txt"), "utf8")],
       // A type parameter that an Objective-C class bounds: no type met such a
       // bound, and the body could call methods on it but not read properties.
       ["tests/fixtures/native-objc-class-bounds.zs", [

@@ -15986,13 +15986,8 @@ function inferExpressionNodeKind(
     addValueBinding(inout closureBindings, "__z_native_return_type", returnType);
     // Before the body, where the same mistake would read as another.
     if (returnType == "view String") throw returnedTextValueError(module, tree, index, "this closure");
-    if (closureSignature.errorType.byteLength > 0) {
-      addValueBinding(
-        inout closureBindings,
-        "__z_native_error_type",
-        closureSignature.errorType
-      );
-    }
+    // Empty for a closure that cannot fail: the function around it may.
+    addValueBinding(inout closureBindings, "__z_native_error_type", closureSignature.errorType);
     const mainThreadUses = evidence.mainThreadUses;
     let nextRun = copyValueBindings(closureBindings);
     const failures = evidence.report.failures;
