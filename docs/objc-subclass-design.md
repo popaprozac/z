@@ -157,6 +157,12 @@ entry points cannot bypass `new`, and reinitialization is rejected on a known Z
 native subclass receiver. Every generated native entry checks the main thread.
 This is a contract guard, not an implicit executor hop.
 
+A method marked `@thread(any)` has no such check, for the calls that native code
+makes on other threads, such as AppKit asking a view `isFlipped` while it
+prints. As in any `@thread(main)` class, its body reaches only the class's
+`@thread(any)` members. Before the constructor is done such a call goes to the
+superclass, like any other.
+
 The first tier deliberately rejects:
 
 - ordinary Z inheritance, missing main affinity, and imported classes that

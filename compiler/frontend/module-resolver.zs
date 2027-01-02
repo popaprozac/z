@@ -24775,9 +24775,9 @@ function validateExpressionTypesAndLocals(
     try reportOutcome(outcome, inout evidence);
   }
   for (const aggregate of module.program.aggregates) {
-    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
     const optOuts = attempt validateThreadOptOuts(module, modules, moduleIndex, aggregate);
     try reportOutcome(optOuts, inout evidence);
+    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
     // Bound by its own declaration or through a field, as construction is.
     const defaultAffinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
     for (const field of aggregate.fields) {

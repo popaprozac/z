@@ -872,6 +872,8 @@ export struct LoweredFunction {
   overloadedTraitMethod: boolean = false;
   nativeObjCClass: String = "";
   nativeObjCEntry: Option<ModuleObjCSubclassEntry> = Option<ModuleObjCSubclassEntry>.none;
+  // A native subclass method marked `@thread(any)`, which any thread may call.
+  nativeObjCAnyThread: boolean = false;
   name: String;
   // Source identity for build-configured entry hooks, independent of C naming.
   entryDeclarationName: String = "";
@@ -45306,6 +45308,7 @@ function appendNativeSubclassFunctions(
     loweredMethod.name = userMethodTarget(className, method.name, "");
     loweredMethod.nativeCExportName = "";
     loweredMethod.nativeObjCClass = copy className;
+    loweredMethod.nativeObjCAnyThread = method.threadContract == "thread.any";
     const expected = loweredMethod.receiverMode == LoweredParameterMode.inputOutput ? "inout" : "in";
     for (const helper of plan.helpers) {
       if (helper.offset != method.offset) continue;
