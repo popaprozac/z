@@ -7,6 +7,7 @@ __attribute__((availability(macos,introduced=12.0)))
 - (int)otherPlatform __attribute__((availability(ios,unavailable)));
 - (int)deprecatedValue __attribute__((availability(macos,introduced=10.0,deprecated=12.0)));
 - (int)forbiddenValue __attribute__((unavailable("retired method")));
+- (instancetype _Nonnull)initWithValue:(int)value __attribute__((objc_designated_initializer));
 - (instancetype _Nonnull)initForFuture:(int)value __attribute__((objc_designated_initializer)) __attribute__((availability(macos,introduced=14.1)));
 @property int futureProperty __attribute__((availability(macos,introduced=14.3)));
 @end
