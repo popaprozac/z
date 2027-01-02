@@ -1,0 +1,7 @@
+main 1
+values 4 4 6 w4! 3
+nothing
+0
+operands 9 7 12
+returned started 3 4 too big true
+cancelled

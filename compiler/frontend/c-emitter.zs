@@ -3303,6 +3303,19 @@ function appendAsyncTailChildArgument(
   if (borrowed) output.append(")");
 }
 
+// The start of a wait for a worker, up to the closing parenthesis.
+function appendWorkerAwaitStart(
+  inout output: TextBuffer, in declaration: LoweredFunction, in awaited: LoweredExpression, in taskName: String
+): void throws String {
+  if (awaitsNewWorker(declaration, awaited)) {
+    output.append(`z_stage1_async_thread_await_${taskName}_take(task->executor, `);
+    try appendExpression(inout output, declaration, awaited.children[0]);
+    return;
+  }
+  output.append(`z_stage1_async_thread_await_${taskName}_start(task->executor, `);
+  try appendAddressOf(inout output, declaration, awaited.children[0]);
+}
+
 function appendAsyncTailChildStart(
   inout output: TextBuffer,
   in program: LoweredProgram,
@@ -3327,15 +3340,7 @@ function appendAsyncTailChildStart(
       declaration,
       tailExpressionIndex
     );
-    output.append("z_stage1_async_thread_await_");
-    output.append(taskName);
-    output.append("_start(task->executor, &(");
-    try appendExpression(
-      inout output,
-      declaration,
-      tailAwait.children[0]
-    );
-    output.append(")");
+    try appendWorkerAwaitStart(inout output, declaration, tailAwait, taskName);
   } else {
   const methodAwait = tailAwait.labels.length > 0
     && tailAwait.labels[0] == "method";
@@ -4188,6 +4193,21 @@ function appendOwnerTaskTypeNames(
       none => {}
     }
   }
+  // A worker awaited where it starts has no local of its type.
+  for (const expression of declaration.expressions) {
+    if (expression.kind == LoweredExpressionKind.threadSpawn) {
+      appendTaskTypeName(inout names, LoweredType({ kind: LoweredTypeKind.taskType, name: copy expression.value }));
+    }
+  }
+}
+
+// Whether an await takes its worker from the call that starts or returns it,
+// so that no local holds the handle and the await has to release it.
+function awaitsNewWorker(in declaration: LoweredFunction, in awaited: LoweredExpression): boolean {
+  if (awaited.children.length != 1) return false;
+  const kind = declaration.expressions[awaited.children[0]].kind;
+  return kind == LoweredExpressionKind.threadSpawn || kind == LoweredExpressionKind.directCall
+    || kind == LoweredExpressionKind.functionCall || kind == LoweredExpressionKind.methodCall;
 }
 
 function typeUsesTaskScope(in type: LoweredType): boolean {
@@ -9165,6 +9185,12 @@ function appendExpressionItself(
       throw "native C emission received malformed thread await";
     }
     const taskName = try awaitedTaskName(declaration, index);
+    if (awaitsNewWorker(declaration, declaration.expressions[index])) {
+      output.append(`Z_${taskName}_take(`);
+      try appendExpression(inout output, declaration, declaration.expressions[index].children[0]);
+      output.append(")");
+      return;
+    }
     output.append("Z_");
     output.append(taskName);
     output.append("_await(&(");
@@ -15565,8 +15591,8 @@ function appendYieldFrameAwait(
     // cancelling join discards its result and releases the worker.
     const taskName = try awaitedTaskName(declaration, expression);
     if (awaited.kind == LoweredExpressionKind.threadAwait) {
-      output.append(`frame->child = z_stage1_async_thread_await_${taskName}_start(task->executor, `);
-      try appendAddressOf(inout output, declaration, awaited.children[0]);
+      output.append("frame->child = ");
+      try appendWorkerAwaitStart(inout output, declaration, awaited, taskName);
       output.append(");\n");
     } else {
       output.append(`frame->child = z_stage1_async_thread_join_${taskName}_start(task->executor, `);
@@ -25427,6 +25453,13 @@ function appendThreadTaskRuntime(
       output.append(" task->storage->result_live = false; }\n");
     }
     output.append("#if !defined(_WIN32)\n  if (pthread_cond_destroy(&task->storage->state_condition) != 0) abort();\n  if (pthread_mutex_destroy(&task->storage->state_mutex) != 0) abort();\n#endif\n  free(task->storage);\n  task->storage = NULL;\n}\n\n");
+    // Waits for a worker that only this wait holds, and releases it.
+    output.append(`static __attribute__((unused)) ${nativeResultType} Z_${taskName}_take(Z_${taskName} task) {\n`);
+    if (resultType.kind == LoweredTypeKind.voidType) {
+      output.append(`  Z_${taskName}_await(&task);\n  Z_${taskName}_deinit(&task);\n}\n\n`);
+    } else {
+      output.append(`  ${nativeResultType} result = Z_${taskName}_await(&task);\n  Z_${taskName}_deinit(&task);\n  return result;\n}\n\n`);
+    }
     output.append("static __attribute__((unused)) void Z_");
     output.append(taskName);
     output.append("_cancel(Z_");
@@ -25447,7 +25480,7 @@ function appendThreadTaskRuntime(
       output.append(taskName);
       output.append("_task {\n  Z_AsyncTask task;\n  Z_");
       output.append(taskName);
-      output.append(" *worker;\n  bool discard_result;\n  bool cancel_worker;\n} z_stage1_async_thread_await_");
+      output.append(` *worker;\n  Z_${taskName} taken;\n  bool discard_result;\n  bool cancel_worker;\n} z_stage1_async_thread_await_`);
       output.append(taskName);
       output.append("_task;\n\nstatic void z_stage1_async_thread_await_");
       output.append(taskName);
@@ -25521,7 +25554,7 @@ function appendThreadTaskRuntime(
       output.append(taskName);
       output.append("_task *)task;\n  task->waiter = NULL;\n  if (!task->completed) {\n    z_stage1_async_request_cancel(task);\n    if (!task->queued && !task->external_completion) z_stage1_async_enqueue(task->executor, task);\n    while (!task->completed) if (!z_stage1_async_drive_one(task->executor)) abort();\n  }\n  z_stage1_async_remove_queued(task);\n  if (task->completion_queued) abort();\n  if (frame->discard_result) Z_");
       output.append(taskName);
-      output.append("_deinit(frame->worker);\n  free(frame);\n}\n\nstatic __attribute__((unused)) Z_AsyncInvocation z_stage1_async_thread_await_");
+      output.append(`_deinit(frame->worker);\n  Z_${taskName}_deinit(&frame->taken);\n  free(frame);\n}\n\nstatic __attribute__((unused)) Z_AsyncInvocation z_stage1_async_thread_await_`);
       output.append(taskName);
       output.append("_start(Z_AsyncExecutor *executor, Z_");
       output.append(taskName);
@@ -25542,6 +25575,7 @@ function appendThreadTaskRuntime(
       output.append("_take_error, .destroy = z_stage1_async_thread_await_");
       output.append(taskName);
       output.append("_destroy, .callable_context = NULL, .release_context = NULL };\n}\n\n");
+      output.append(`static __attribute__((unused)) Z_AsyncInvocation z_stage1_async_thread_await_${taskName}_take(Z_AsyncExecutor *executor, Z_${taskName} worker) {\n  Z_AsyncInvocation wait = z_stage1_async_thread_await_${taskName}_start(executor, &worker);\n  z_stage1_async_thread_await_${taskName}_task *frame = (z_stage1_async_thread_await_${taskName}_task *)wait.task;\n  frame->taken = worker;\n  frame->worker = &frame->taken;\n  return wait;\n}\n\n`);
       output.append(`static __attribute__((unused)) Z_AsyncInvocation z_stage1_async_thread_join_${taskName}_start(Z_AsyncExecutor *executor, Z_${taskName} *worker, bool cancel) {\n  Z_AsyncInvocation invocation = z_stage1_async_thread_await_${taskName}_start(executor, worker);\n  z_stage1_async_thread_await_${taskName}_task *frame = (z_stage1_async_thread_await_${taskName}_task *)invocation.task;\n  frame->discard_result = true;\n  frame->cancel_worker = cancel;\n  invocation.take_result = NULL;\n  return invocation;\n}\n\n`);
       output.append(`static __attribute__((unused)) bool Z_${taskName}_runs(Z_${taskName} *task) {\n  if (task->storage == NULL || task->storage->joined) return false;\n  Z_${taskName}_lock(task->storage);\n  const bool finished = task->storage->finished;\n  Z_${taskName}_unlock(task->storage);\n  return !finished;\n}\n\n`);
     }
@@ -26953,8 +26987,8 @@ function appendOwnerThreadSpawnHelpers(
         const body = expression.children[0];
         const kept = containsBorrowedTemporary(declaration, body);
         try appendBorrowedTemporaryInitializers(inout output, declaration, body, 1);
-        if (!kept) output.append("  return ");
-        else if (resultType.kind == LoweredTypeKind.voidType) output.append("  ");
+        if (resultType.kind == LoweredTypeKind.voidType) output.append("  ");
+        else if (!kept) output.append("  return ");
         else output.append(`  ${nativeResultType} _z_stage1_result = `);
         try appendExpression(inout output, declaration, body);
         output.append(";\n");
