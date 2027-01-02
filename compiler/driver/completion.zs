@@ -831,8 +831,8 @@ function symbolKind(in symbol: ModuleSymbol): usize {
 // reads in a list.
 export function foreignDetail(in graph: ModuleGraph, moduleIndex: usize, in symbol: ModuleSymbol, in name: String): String {
   match (in symbol.functionSignature) {
-    some(signature) => {
-      const text = signatureText(graph, moduleIndex, name, signature, "");
+    some(shared) => {
+      const text = signatureText(graph, moduleIndex, name, shared.signature, "");
       return `function ${text}`;
     }
     none => {}

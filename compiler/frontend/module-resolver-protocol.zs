@@ -214,7 +214,8 @@ function appendFunctionSignature(
   in symbol: ModuleSymbol
 ): void {
   match (in symbol.functionSignature) {
-    some(signature) => {
+    some(shared) => {
+      const signature = view shared.signature;
       output.append("signature");
       output.appendAscii(9);
       appendHexUsize(inout output, moduleIndex);

@@ -37,6 +37,7 @@ import {
   ModuleTypeSignature,
   ModuleVariantSignature,
   ResolvedModule,
+  SharedFunctionSignature,
   moduleResolutionError,
 } from "./semantic-model.zs";
 import {
@@ -76,6 +77,7 @@ export readonly class ForeignTypeSignatures {
   contracts: NativeForeignContractSet;
   namespace: String;
   indices: ForeignNameIndices;
+  functions: Array<SharedFunctionSignature>;
   types: Array<ModuleTypeSignature>;
   interfaces: Array<ModuleTypeSignature>;
   protocols: Array<ModuleTypeSignature>;
@@ -90,6 +92,12 @@ function sharedForeignTypeSignatures(
     if (entry.contracts == contracts && entry.namespace == namespace) return entry;
   }
   const indices = foreignNameIndices(contracts);
+  let functions = Array<SharedFunctionSignature>();
+  for (const contract of contracts.functions) {
+    functions.push(new SharedFunctionSignature({
+      signature: foreignFunctionSignature(contract, contracts, indices, namespace),
+    }));
+  }
   let types = Array<ModuleTypeSignature>();
   for (const type of contracts.types) {
     types.push(foreignTypeSignature(type, contracts, indices, namespace));
@@ -106,6 +114,7 @@ function sharedForeignTypeSignatures(
     contracts,
     namespace: copy namespace,
     indices,
+    functions,
     types,
     interfaces,
     protocols,
@@ -1012,13 +1021,14 @@ function attachSelectiveFunction(
   moduleIndex: usize,
   inout modules: Array<ResolvedModule>,
   in contracts: NativeForeignContractSet,
-  in indices: ForeignNameIndices,
+  in signatures: ForeignTypeSignatures,
   in namespace: String,
   in localName: String,
   in importedName: String,
   line: usize,
   column: usize
 ): void throws ModuleResolveError {
+  const indices = view signatures.indices;
   const contractIndex = match (indexedForeignName(
     indices.functions,
     importedName
@@ -1046,10 +1056,13 @@ function attachSelectiveFunction(
     // The placeholder becomes the first overload; the rest follow it under
     // the same local name.
     let first = true;
+    let overloadIndex: usize = 0;
     for (const contract of contracts.functions) {
+      const signature = signatures.functions[overloadIndex];
+      overloadIndex = overloadIndex + 1;
       if (contract.name != importedName) continue;
       const symbol = foreignFunctionSymbol(
-        contract, contracts, indices, namespace, localName,
+        contract, signature, contracts, indices, namespace, localName,
         modules[moduleIndex].symbols[symbolIndex].offset, line, column
       );
       if (first) {
@@ -1069,14 +1082,7 @@ function attachSelectiveFunction(
     );
   modules[moduleIndex].symbols[symbolIndex].valueType = "";
   modules[moduleIndex].symbols[symbolIndex].functionSignature =
-    Option<ModuleFunctionSignature>.some(
-      foreignFunctionSignature(
-        contracts.functions[contractIndex],
-        contracts,
-        indices,
-        namespace
-      )
-    );
+    Option<SharedFunctionSignature>.some(signatures.functions[contractIndex]);
   modules[moduleIndex].symbols[symbolIndex].foreignHeader =
     contracts.moduleSpecifier.copyBytes(
       0,
@@ -1124,6 +1130,7 @@ function ambiguousForeignLeafNames(
 
 function foreignFunctionSymbol(
   in contract: NativeForeignFunctionContract,
+  in signature: SharedFunctionSignature,
   in contracts: NativeForeignContractSet,
   in indices: ForeignNameIndices,
   in namespace: String,
@@ -1150,9 +1157,7 @@ function foreignFunctionSymbol(
       contract.nativeName.byteLength
     ),
     valueType: "",
-    functionSignature: Option<ModuleFunctionSignature>.some(
-      foreignFunctionSignature(contract, contracts, indices, namespace)
-    ),
+    functionSignature: Option<SharedFunctionSignature>.some(signature),
     typeSignature: Option<ModuleTypeSignature>.none,
     foreignHeader: contracts.moduleSpecifier.copyBytes(
       0,
@@ -1173,27 +1178,34 @@ function attachNamespaceFunctions(
   moduleIndex: usize,
   inout modules: Array<ResolvedModule>,
   in contracts: NativeForeignContractSet,
-  in indices: ForeignNameIndices,
+  in signatures: ForeignTypeSignatures,
   in namespace: String,
   offset: usize,
   line: usize,
   column: usize
 ): void {
+  const indices = view signatures.indices;
   let names = Array<String>();
+  let index: usize = 0;
   for (const contract of contracts.functions) {
     names.push(contract.name.copyBytes(0, contract.name.byteLength));
     const name = `${namespace}.${contract.name}`;
+    const signature = signatures.functions[index];
     modules[moduleIndex].symbols.push(foreignFunctionSymbol(
-      contract, contracts, indices, namespace, name, offset, line, column
+      contract, signature, contracts, indices, namespace, name, offset, line, column
     ));
+    index = index + 1;
   }
   const ambiguous = ambiguousForeignLeafNames(names);
+  index = 0;
   for (const contract of contracts.functions) {
+    const signature = signatures.functions[index];
+    index = index + 1;
     const leaf = foreignLeafName(contract.name);
     if (leaf.byteLength == contract.name.byteLength || ambiguous.has(leaf)) continue;
     const name = `${namespace}.${leaf}`;
     modules[moduleIndex].symbols.push(foreignFunctionSymbol(
-      contract, contracts, indices, namespace, name, offset, line, column
+      contract, signature, contracts, indices, namespace, name, offset, line, column
     ));
   }
   modules[moduleIndex].symbolIndices = buildModuleSymbolIndices(
@@ -1230,7 +1242,7 @@ function attachNamespaceConstants(
         namespace,
         contract.typeName
       ),
-      functionSignature: Option<ModuleFunctionSignature>.none,
+      functionSignature: Option<SharedFunctionSignature>.none,
       typeSignature: Option<ModuleTypeSignature>.none,
       foreignHeader: contracts.moduleSpecifier.copyBytes(
         0,
@@ -1343,7 +1355,10 @@ function pushCxxValueCallables(
     const name = member.role == "constructor"
       ? `${typeSymbolName}.__z_cpp_constructor`
       : `${typeSymbolName}.${member.name}`;
-    let symbol = foreignFunctionSymbol(contract, contracts, indices, namespace, name, offset, line, column);
+    const signature = new SharedFunctionSignature({
+      signature: foreignFunctionSignature(contract, contracts, indices, namespace),
+    });
+    let symbol = foreignFunctionSymbol(contract, signature, contracts, indices, namespace, name, offset, line, column);
     symbol.foreignMemberRole = member.role.copyBytes(0, member.role.byteLength);
     modules[moduleIndex].symbols.push(move symbol);
   }
@@ -1517,7 +1532,7 @@ function attachForeignTypes(
         contracts.moduleSpecifier.byteLength
       ),
       valueType: "",
-      functionSignature: Option<ModuleFunctionSignature>.none,
+      functionSignature: Option<SharedFunctionSignature>.none,
       typeSignature: Option<ModuleTypeSignature>.none,
       foreignHeader: contracts.moduleSpecifier.copyBytes(
         0,
@@ -1619,7 +1634,7 @@ function foreignTypeSymbol(
     targetModule: Option<usize>.none,
     importedName: type.nativeName.copyBytes(0, type.nativeName.byteLength),
     valueType: "",
-    functionSignature: Option<ModuleFunctionSignature>.none,
+    functionSignature: Option<SharedFunctionSignature>.none,
     typeSignature: Option<ModuleTypeSignature>.some(signature),
     foreignHeader: contracts.moduleSpecifier.copyBytes(
       0,
@@ -1676,7 +1691,7 @@ function attachForeignObjCTypes(
         protocol.nativeName.byteLength
       ),
       valueType: "",
-      functionSignature: Option<ModuleFunctionSignature>.none,
+      functionSignature: Option<SharedFunctionSignature>.none,
       typeSignature: Option<ModuleTypeSignature>.some(signature),
       foreignHeader: contracts.moduleSpecifier.copyBytes(
         0,
@@ -1728,7 +1743,7 @@ function attachForeignObjCTypes(
         interface_.nativeName.byteLength
       ),
       valueType: "",
-      functionSignature: Option<ModuleFunctionSignature>.none,
+      functionSignature: Option<SharedFunctionSignature>.none,
       typeSignature: Option<ModuleTypeSignature>.some(signature),
       foreignHeader: contracts.moduleSpecifier.copyBytes(
         0,
@@ -1753,7 +1768,7 @@ function attachForeignObjCTypes(
       targetModule: Option<usize>.none,
       importedName: objcAliasTarget(alias, namespace),
       valueType: "",
-      functionSignature: Option<ModuleFunctionSignature>.none,
+      functionSignature: Option<SharedFunctionSignature>.none,
       typeSignature: Option<ModuleTypeSignature>.none,
       foreignHeader: copy contracts.moduleSpecifier,
       foreignSuccessValues: Array<String>(),
@@ -1870,14 +1885,17 @@ function attachSelectiveNamespace(
     contracts.moduleSpecifier.copyBytes(0, contracts.moduleSpecifier.byteLength);
   modules[moduleIndex].symbols[symbolIndex].valueType = "";
   modules[moduleIndex].symbols[symbolIndex].functionSignature =
-    Option<ModuleFunctionSignature>.none;
+    Option<SharedFunctionSignature>.none;
   const prefix = `${importedName}.`;
+  let functionIndex: usize = 0;
   for (const contract of contracts.functions) {
+    const signature = signatures.functions[functionIndex];
+    functionIndex = functionIndex + 1;
     if (!stringStartsWith(contract.name, prefix)) continue;
     const rest = contract.name.copyBytes(prefix.byteLength, contract.name.byteLength);
     const name = `${localName}.${rest}`;
     modules[moduleIndex].symbols.push(foreignFunctionSymbol(
-      contract, contracts, signatures.indices, namespace, name, offset, line, column
+      contract, signature, contracts, signatures.indices, namespace, name, offset, line, column
     ));
   }
   let typeIndex: usize = 0;
@@ -2045,7 +2063,7 @@ function attachModuleContract(
             moduleIndex,
             inout modules,
             binding.contracts,
-            indices,
+            signatures,
             namespace,
             localName,
             importedName,
@@ -2133,7 +2151,7 @@ function attachModuleContract(
         moduleIndex,
         inout modules,
         binding.contracts,
-        indices,
+        signatures,
         namespace,
         declaration.offset,
         declaration.line,
