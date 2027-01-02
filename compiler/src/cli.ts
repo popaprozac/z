@@ -2559,12 +2559,12 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_function_signature_item_count(
         continue;
       }
       count += response->result.graph.resolved.modules.data[module_index]
-        .symbols.data[symbol_index].functionSignature.data.some.typeParameters.length;
+        .symbols.data[symbol_index].functionSignature.data.some->signature.typeParameters.length;
       count += response->result.graph.resolved.modules.data[module_index]
-        .symbols.data[symbol_index].functionSignature.data.some.parameterTypes.length;
+        .symbols.data[symbol_index].functionSignature.data.some->signature.parameterTypes.length;
       count += response->result.graph.resolved.modules.data[module_index]
         .symbols.data[symbol_index].functionSignature.data.some
-        .typeParameterConstraints.length;
+        ->signature.typeParameterConstraints.length;
     }
   }
   return count;
@@ -2942,34 +2942,34 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_records(
         .module_index = (uint64_t)module_index,
         .symbol_index = (uint64_t)symbol_index,
         .asynchronous = response->result.graph.resolved.modules.data[module_index]
-          .symbols.data[symbol_index].functionSignature.data.some.asynchronous ? 1 : 0,
+          .symbols.data[symbol_index].functionSignature.data.some->signature.asynchronous ? 1 : 0,
         .return_type_data = (uint64_t)(uintptr_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.returnType.data,
+          .functionSignature.data.some->signature.returnType.data,
         .return_type_length = (uint64_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.returnType.length,
+          .functionSignature.data.some->signature.returnType.length,
         .error_type_data = (uint64_t)(uintptr_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.errorType.data,
+          .functionSignature.data.some->signature.errorType.data,
         .error_type_length = (uint64_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.errorType.length,
+          .functionSignature.data.some->signature.errorType.length,
         .executor_affinity_data = (uint64_t)(uintptr_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.executorAffinity.data,
+          .functionSignature.data.some->signature.executorAffinity.data,
         .executor_affinity_length = (uint64_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.executorAffinity.length,
+          .functionSignature.data.some->signature.executorAffinity.length,
         .type_parameter_count = (uint64_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.typeParameters.length,
+          .functionSignature.data.some->signature.typeParameters.length,
         .parameter_count = (uint64_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.parameterTypes.length,
+          .functionSignature.data.some->signature.parameterTypes.length,
         .constraint_count = (uint64_t)response->result.graph.resolved
           .modules.data[module_index].symbols.data[symbol_index]
-          .functionSignature.data.some.typeParameterConstraints.length,
+          .functionSignature.data.some->signature.typeParameterConstraints.length,
       };
       written += 1;
     }
@@ -3004,7 +3004,7 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_item_records(
       for (
         uintptr_t item_index = 0;
         item_index < response->result.graph.resolved.modules.data[module_index]
-          .symbols.data[symbol_index].functionSignature.data.some.typeParameters.length;
+          .symbols.data[symbol_index].functionSignature.data.some->signature.typeParameters.length;
         item_index += 1
       ) {
         if (written >= capacity) return written;
@@ -3015,10 +3015,10 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_item_records(
           .index = (uint64_t)item_index,
           .first_data = (uint64_t)(uintptr_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.typeParameters.data[item_index].data,
+            .functionSignature.data.some->signature.typeParameters.data[item_index].data,
           .first_length = (uint64_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.typeParameters.data[item_index].length,
+            .functionSignature.data.some->signature.typeParameters.data[item_index].length,
           .second_data = 0,
           .second_length = 0,
         };
@@ -3027,7 +3027,7 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_item_records(
       for (
         uintptr_t item_index = 0;
         item_index < response->result.graph.resolved.modules.data[module_index]
-          .symbols.data[symbol_index].functionSignature.data.some.parameterTypes.length;
+          .symbols.data[symbol_index].functionSignature.data.some->signature.parameterTypes.length;
         item_index += 1
       ) {
         if (written >= capacity) return written;
@@ -3038,16 +3038,16 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_item_records(
           .index = (uint64_t)item_index,
           .first_data = (uint64_t)(uintptr_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.parameterModes.data[item_index].data,
+            .functionSignature.data.some->signature.parameterModes.data[item_index].data,
           .first_length = (uint64_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.parameterModes.data[item_index].length,
+            .functionSignature.data.some->signature.parameterModes.data[item_index].length,
           .second_data = (uint64_t)(uintptr_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.parameterTypes.data[item_index].data,
+            .functionSignature.data.some->signature.parameterTypes.data[item_index].data,
           .second_length = (uint64_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.parameterTypes.data[item_index].length,
+            .functionSignature.data.some->signature.parameterTypes.data[item_index].length,
         };
         written += 1;
       }
@@ -3055,7 +3055,7 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_item_records(
         uintptr_t item_index = 0;
         item_index < response->result.graph.resolved.modules.data[module_index]
           .symbols.data[symbol_index].functionSignature.data.some
-          .typeParameterConstraints.length;
+          ->signature.typeParameterConstraints.length;
         item_index += 1
       ) {
         if (written >= capacity) return written;
@@ -3066,19 +3066,19 @@ Z_STAGE1_EXPORT uintptr_t z_stage1_resolve_copy_function_signature_item_records(
           .index = (uint64_t)item_index,
           .first_data = (uint64_t)(uintptr_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.typeParameterConstraints
+            .functionSignature.data.some->signature.typeParameterConstraints
             .data[item_index].parameter.data,
           .first_length = (uint64_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.typeParameterConstraints
+            .functionSignature.data.some->signature.typeParameterConstraints
             .data[item_index].parameter.length,
           .second_data = (uint64_t)(uintptr_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.typeParameterConstraints
+            .functionSignature.data.some->signature.typeParameterConstraints
             .data[item_index].traitName.data,
           .second_length = (uint64_t)response->result.graph.resolved
             .modules.data[module_index].symbols.data[symbol_index]
-            .functionSignature.data.some.typeParameterConstraints
+            .functionSignature.data.some->signature.typeParameterConstraints
             .data[item_index].traitName.length,
         };
         written += 1;

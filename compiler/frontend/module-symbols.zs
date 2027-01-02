@@ -23,7 +23,6 @@ import {
 } from "./module-signatures.zs";
 import {
   ModuleForeignArgument,
-  ModuleFunctionSignature,
   ModuleResolveError,
   ModuleResolveErrorKind,
   ModuleResolveNote,
@@ -31,6 +30,7 @@ import {
   ModuleSymbolKind,
   ModuleTypeSignature,
   ResolvedModule,
+  SharedFunctionSignature,
   codedModuleResolutionError,
   moduleResolutionError,
 } from "./semantic-model.zs";
@@ -299,7 +299,7 @@ function importedSymbol(
     targetModule,
     importedName: importedName.copyBytes(0, importedName.byteLength),
     valueType: "",
-    functionSignature: Option<ModuleFunctionSignature>.none,
+    functionSignature: Option<SharedFunctionSignature>.none,
     typeSignature: Option<ModuleTypeSignature>.none,
     foreignHeader: "",
     foreignSuccessValues: Array<String>(),

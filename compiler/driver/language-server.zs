@@ -33,7 +33,7 @@ import {
   utf8Length,
 } from "./declaration-text.zs";
 import {
-  SourceCache, existingForeignContract, keepHeader, removeOverlay, setOverlay,
+  SourceCache, existingForeignContract, keepHeader, keepUsedHeaders, removeOverlay, setOverlay,
 } from "./foreign-project.zs";
 import { NativeProject, loadCachedProject, validateExecutableEntry } from "./project-loader.zs";
 import { loadProjectConfig } from "./project-manifest.zs";
@@ -852,7 +852,7 @@ function contractFunctionSite(
 // call reached; overloads differ in their parameter types.
 function foreignParameterNames(in symbol: ModuleSymbol, in resolution: ModuleCallResolution, in name: String): Array<String> {
   match (in symbol.functionSignature) {
-    some(signature) => return copy signature.parameterNames;
+    some(shared) => return copy shared.signature.parameterNames;
     none => {}
   }
   match (in symbol.typeSignature) {
@@ -1891,6 +1891,20 @@ function checkStaleEntries(inout state: ServerState, interruptible: boolean): vo
     addDocumentEntries(inout state);
   }
   dropCoveredEntries(inout state);
+  dropUnusedHeaders(inout state);
+}
+
+// Lets go of the headers no entry's project has. One that could not be loaded
+// may need its own again, so then all stay.
+function dropUnusedHeaders(inout state: ServerState): void {
+  let used = Array<NativeForeignContractSet>();
+  for (const entry of state.entries) {
+    match (in entry.project) {
+      some(project) => for (const foreign of project.foreignModules) { used.push(foreign.contracts); }
+      none => return;
+    }
+  }
+  keepUsedHeaders(inout state.cache, used);
 }
 
 // An entry another succeeded check covers, with the contracts it reads, is

@@ -89,8 +89,8 @@ export function requireFunctionAvailability(
   in module: ParsedModule, in symbol: ModuleSymbol, in available: String, line: usize, column: usize
 ): void throws ModuleResolveError {
   match (in symbol.functionSignature) {
-    some(signature) => {
-      try requireNativeAvailability(module, signature.foreignAvailability, symbol.importedName, available, line, column);
+    some(shared) => {
+      try requireNativeAvailability(module, shared.signature.foreignAvailability, symbol.importedName, available, line, column);
     }
     none => {}
   }
@@ -185,8 +185,8 @@ function nameIntroduction(
   const index = moduleSymbolIndex(modules[moduleIndex], path);
   if (index < modules[moduleIndex].symbols.length) {
     match (in modules[moduleIndex].symbols[index].functionSignature) {
-      some(signature) => {
-        return Introduction({ found: true, version: introducedVersion(signature.foreignAvailability, target) });
+      some(shared) => {
+        return Introduction({ found: true, version: introducedVersion(shared.signature.foreignAvailability, target) });
       }
       none => {}
     }

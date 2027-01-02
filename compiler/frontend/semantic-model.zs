@@ -708,7 +708,7 @@ export struct ModuleSymbol {
   targetModule: Option<usize>;
   importedName: String;
   valueType: String;
-  functionSignature: Option<ModuleFunctionSignature>;
+  functionSignature: Option<SharedFunctionSignature>;
   typeSignature: Option<ModuleTypeSignature>;
   foreignHeader: String;
   foreignSuccessValues: Array<String>;
@@ -1026,6 +1026,12 @@ export struct ModuleFunctionSignature {
   comCall: ModuleComCall = ModuleComCall({});
   // The systems a C function exists on, on its own symbol's signature only.
   foreignAvailability: Array<ModuleObjCAvailabilitySignature> = Array<ModuleObjCAvailabilitySignature>();
+}
+
+// A function's signature as its symbols hold it. A header's is made once: every
+// module that imports the header has a symbol for it, and most use few of them.
+export readonly class SharedFunctionSignature {
+  signature: ModuleFunctionSignature;
 }
 
 export struct ModuleGraph {

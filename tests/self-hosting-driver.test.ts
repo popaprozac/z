@@ -4234,6 +4234,60 @@ test("checks calls to sleep and delay natively", () => {
   assert.equal(run.stdout.replace(/^(compiled|cache hit)[^\n]*\n/gm, ""), "done\n");
 });
 
+test("uses the memory of freed large lists again natively", () => {
+  const { directory, driver } = standaloneDriver();
+  const input = resolve(directory, "large-lists.zs");
+  const program = resolve(directory, "large-lists");
+  // Each round makes a list, a text, a map, and a set of 8 MB or more step by
+  // step, then frees the ones of the round before.
+  writeFileSync(input, `import console from "std/console";
+import { Map, Set } from "std/collections";
+import { TextBuffer } from "std/text";
+struct Round { numbers: Array<u64>; text: String; squares: Map<u32, u32>; seen: Set<u32>; }
+function make(round: u32): Round {
+  let numbers = Array<u64>();
+  let text = TextBuffer();
+  let squares = Map<u32, u32>();
+  let seen = Set<u32>();
+  let next: u32 = 0;
+  while (next < 1100000) {
+    numbers.push(1);
+    text.append("12345678");
+    squares.set(next, round);
+    seen.add(next);
+    next = next + 1;
+  }
+  return Round({ numbers, text: text.finish(), squares, seen });
+}
+function main(): i32 {
+  let held = make(0);
+  let round: u32 = 1;
+  while (round < 12) {
+    held = make(round);
+    round = round + 1;
+  }
+  let sum: u64 = 0;
+  for (const number of held.numbers) { sum = sum + number; }
+  const last: u32 = match (held.squares.get(1099999)) { some(value) => value; none => 0; };
+  console.log(\`\${sum} \${held.text.byteLength} \${held.squares.length} \${last} \${held.seen.length}\`);
+  return 0;
+}
+`);
+  const build = spawnSync(driver, ["build", input, program], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  assert.equal(build.status, 0, build.stderr);
+  const measured = process.platform === "darwin";
+  const run = spawnSync(measured ? "/usr/bin/time" : program, measured ? ["-l", program] : [], {
+    encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "1100000 8800000 1100000 11 1100000\n");
+  if (!measured) return;
+  // Two rounds and the blocks they grow through take about 275 MB, and about
+  // 570 MB when blocks that grew aren't used again.
+  const peak = Number(run.stderr.match(/(\d+)\s+peak memory footprint/)?.[1]);
+  assert.ok(peak > 0 && peak < 400_000_000, `peak memory was ${peak} bytes`);
+});
+
 test("asks for a direct await on calls that only wait natively", () => {
   const { directory, driver } = standaloneDriver();
   const before = `import { delay } from "std/time";
@@ -8681,6 +8735,8 @@ int zbuf_log(const unsigned char *data, size_t length, ...);
       ["tests/fixtures/native-objc-instanceof-subclasses.zs", [
         "panel 1, view, toggle 3, button", "panel 1, none, none", "true false false true false true false", "",
       ].join("\n")],
+      // Methods that Objective-C may call on any thread, here on four at once.
+      ["tests/fixtures/native-subclass-any-thread.zs", "Draft: 6 rows, 6 on main\n44000\n9 Final: 6\n"],
       // An inherited property of a Z class that extends an Objective-C one, set
       // through a field and an `in` parameter; `instanceof` with such a value
       // on the left; and a capture narrowed to such a class. Each was refused,
@@ -9072,6 +9128,40 @@ function main(): i32 { return 0; }
       });
       assert.equal(refused.status, 1, `${declarations}${body}: ${refused.stderr}`);
       assert.ok(refused.stderr.includes(message), `${declarations}${body}: ${refused.stderr}`);
+    }
+    // A method that any thread may call reaches only what any thread may use.
+    const anyThread = resolve(directory, "objc-any-thread");
+    mkdirSync(anyThread);
+    copyFileSync(resolve(projectRoot, "tests/fixtures/native-subclass-any-thread.h"),
+      resolve(anyThread, "native-subclass-any-thread.h"));
+    const onMain = (name: string) => `${name} requires thread.main executor context`;
+    for (const [field, set, body, message] of [
+      ["", "", "return this.count;", onMain('field "Table.count"')],
+      ["", "", "return this.onMain();", onMain('method "Table.onMain"')],
+      ["", "", "return super.rows();", onMain('method "native.ZPrinted.rows"')],
+      ["", "", "const kept = this; return 1;", "may use `this` only to reach its type's `@thread(any)` members"],
+      ["@thread(any) private seen: i32;", "this.seen = 1;", "return 1;", '`@thread(any)` field "Table.seen" must be `readonly`'],
+      ["@thread(any) private readonly seen: native.ZPrinted;", "this.seen = native.ZPrinted.alloc().init();", "return 1;",
+        '`@thread(any)` field "Table.seen" has type "native.ZPrinted", which threads cannot share'],
+    ] as const) {
+      writeFileSync(resolve(anyThread, "main.zs"), `import native from "./native-subclass-any-thread.h";
+import { thread } from "std/thread";
+@thread(main)
+class Table extends native.ZPrinted {
+  private count: i32;
+  ${field}
+  constructor() { super.init(); this.count = 1; ${set} }
+  function onMain(): i32 { return 1; }
+  @thread(any)
+  override function rows(): i32 as "rows" { ${body} }
+}
+function main(): i32 { return 0; }
+`);
+      const refused = spawnSync(driver, ["check", resolve(anyThread, "main.zs")], {
+        encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL",
+      });
+      assert.equal(refused.status, 1, `${field}${body}: ${refused.stderr}`);
+      assert.ok(refused.stderr.includes(message), `${field}${body}: ${refused.stderr}`);
     }
     // C types that are objects: Z releases them itself, and a result needs an
     // owner, which the header or its declaration states.

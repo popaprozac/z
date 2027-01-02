@@ -24,6 +24,7 @@ import {
   ModuleForeignUnionVariantSignature,
   ModuleObjCAvailabilitySignature,
   ModuleVariantSignature,
+  SharedFunctionSignature,
 } from "./semantic-model.zs";
 import {
   genericTypeShape,
@@ -95,16 +96,17 @@ export function declarationSymbolKind(kind: DeclarationKind): ModuleSymbolKind {
 export function programFunctionSignature(
   in program: Program,
   in declaration: Declaration
-): Option<ModuleFunctionSignature> {
+): Option<SharedFunctionSignature> {
   if (declaration.kind != DeclarationKind.functionDeclaration) {
-    return Option<ModuleFunctionSignature>.none;
+    return Option<SharedFunctionSignature>.none;
   }
   // Members of an overload set share a name; the offset names one of them.
   for (const functionDeclaration of program.functions) {
     if (functionDeclaration.name != declaration.name || functionDeclaration.offset != declaration.offset) continue;
-    return Option.some(functionDeclarationSignature(program, functionDeclaration));
+    const shared = new SharedFunctionSignature({ signature: functionDeclarationSignature(program, functionDeclaration) });
+    return Option.some(shared);
   }
-  return Option<ModuleFunctionSignature>.none;
+  return Option<SharedFunctionSignature>.none;
 }
 
 function functionDeclarationSignature(

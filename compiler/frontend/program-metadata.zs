@@ -326,7 +326,7 @@ function appendSymbol(inout output: TextBuffer, in symbol: ModuleSymbol): void {
   appendQuoted(inout output, symbol.importedName);
   output.append(",\"functionSignature\":");
   match (in symbol.functionSignature) {
-    some(signature) => appendFunctionSignature(inout output, signature);
+    some(shared) => appendFunctionSignature(inout output, shared.signature);
     none => output.append("null");
   }
   output.append(",\"typeSignature\":");

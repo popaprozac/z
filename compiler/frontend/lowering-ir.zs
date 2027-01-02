@@ -872,6 +872,8 @@ export struct LoweredFunction {
   overloadedTraitMethod: boolean = false;
   nativeObjCClass: String = "";
   nativeObjCEntry: Option<ModuleObjCSubclassEntry> = Option<ModuleObjCSubclassEntry>.none;
+  // A native subclass method marked `@thread(any)`, which any thread may call.
+  nativeObjCAnyThread: boolean = false;
   name: String;
   // Source identity for build-configured entry hooks, independent of C naming.
   entryDeclarationName: String = "";
@@ -2709,7 +2711,8 @@ function appendCallDeclarationTypeIdentities(
       }
     }
     none => match (in symbol.functionSignature) {
-      some(signature) => {
+      some(shared) => {
+        const signature = view shared.signature;
         for (const parameter of signature.typeParameters) {
           typeParameters.push(parameter.copyBytes(0, parameter.byteLength));
         }
@@ -2822,7 +2825,8 @@ function collectGenericStructUses(
           inout seen, inout uses);
       }
       match (in symbol.functionSignature) {
-        some(signature) => {
+        some(shared) => {
+          const signature = view shared.signature;
           if (signature.typeParameters.length > 0) continue;
           for (const parameterType of signature.parameterTypes) {
             if (typeContainsGenericParameter(
@@ -3230,7 +3234,8 @@ function appendGenericFunctionUse(
   const symbol = view graph.modules[resolution.targetModuleIndex]
     .symbols[resolution.targetSymbolIndex];
   match (in symbol.functionSignature) {
-    some(signature) => {
+    some(shared) => {
+      const signature = view shared.signature;
       if (
         signature.typeParameters.length
           != resolution.callableTypeParameterCount
@@ -3341,10 +3346,10 @@ function collectGenericFunctionUses(
       let unsettled = consumerModuleIndex < parsed.length
         && resolutionHasUnsettledTypeArguments(parsed[consumerModuleIndex], resolution);
       match (in symbol.functionSignature) {
-        some(signature) => for (const argument of resolution.typeArguments) {
+        some(shared) => for (const argument of resolution.typeArguments) {
           if (typeContainsGenericParameter(
             argument,
-            signature.typeParameters
+            shared.signature.typeParameters
           )) unsettled = true;
         }
         none => throw "native generic-function demand has no signature";
@@ -45306,6 +45311,7 @@ function appendNativeSubclassFunctions(
     loweredMethod.name = userMethodTarget(className, method.name, "");
     loweredMethod.nativeCExportName = "";
     loweredMethod.nativeObjCClass = copy className;
+    loweredMethod.nativeObjCAnyThread = method.threadContract == "thread.any";
     const expected = loweredMethod.receiverMode == LoweredParameterMode.inputOutput ? "inout" : "in";
     for (const helper of plan.helpers) {
       if (helper.offset != method.offset) continue;

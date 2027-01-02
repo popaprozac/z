@@ -490,8 +490,8 @@ function hasFunctionSignature(
   in returnType: String
 ): boolean {
   return match (in symbol.functionSignature) {
-    some(signature) => signature.parameterTypes.length == parameterCount
-      && signature.returnType == returnType;
+    some(shared) => shared.signature.parameterTypes.length == parameterCount
+      && shared.signature.returnType == returnType;
     none => false;
   };
 }

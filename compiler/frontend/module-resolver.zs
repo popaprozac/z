@@ -241,6 +241,7 @@ import {
   valueBindingDeclaration,
 } from "./semantic-flow-state.zs";
 import {
+  ForeignTypeSignatures,
   NativeForeignModuleContract,
   attachForeignContracts,
 } from "./semantic-foreign.zs";
@@ -848,7 +849,8 @@ function expressionNodeClassAliasIdentity(
         match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
-            some(signature) => {
+            some(shared) => {
+              const signature = view shared.signature;
               // An overloaded name does not say which member the call reached.
               if (
                 signature.classIdentitySource.byteLength > 0
@@ -984,7 +986,8 @@ function recordAggregateClassAliasFields(
         match (callableSymbolLocation(modules, moduleIndex, tree, callee, bindings)) {
           some(location) => match (in modules[location.moduleIndex]
             .symbols[location.symbolIndex].functionSignature) {
-            some(signature) => {
+            some(shared) => {
+              const signature = view shared.signature;
               let sourceIndex: usize = 0;
               while (
                 !modules[location.moduleIndex].symbols[location.symbolIndex].overloaded
@@ -8679,7 +8682,7 @@ function inferCxxConstructorCall(
   const available = valueBindingType(bindings, "__z_native_available");
   try requireFunctionAvailability(module, symbol, available, tree.nodes[callIndex].line, tree.nodes[callIndex].column);
   const signature = match (in symbol.functionSignature) {
-    some(signature) => rebaseModuleFunctionSignature(modules, found.moduleIndex, moduleIndex, signature);
+    some(shared) => rebaseModuleFunctionSignature(modules, found.moduleIndex, moduleIndex, shared.signature);
     none => throw resolutionError(
       ModuleResolveErrorKind.typeMismatch,
       module.path,
@@ -8839,13 +8842,13 @@ function selectFunctionOverload(
       && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
     ) {
       match (in symbol.functionSignature) {
-        some(declared) => members.push(OverloadMember({
+        some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex,
           line: symbol.line,
           column: symbol.column,
-          display: overloadDisplay(name, declared),
-          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, declared),
+          display: overloadDisplay(name, shared.signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
         }));
         none => {}
@@ -9154,13 +9157,13 @@ function selectFunctionValue(
       && (owner == moduleIndex || symbolVisibleToModule(modules, owner, moduleIndex, symbol))
     ) {
       match (in symbol.functionSignature) {
-        some(signature) => members.push(OverloadMember({
+        some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex,
           line: symbol.line,
           column: symbol.column,
-          display: overloadValueDisplay(modules, owner, name, signature),
-          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          display: overloadValueDisplay(modules, owner, name, shared.signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
         }));
         none => {}
@@ -9589,7 +9592,8 @@ function inferCallableSymbolCall(
   match (location) {
     some(location) => {
       match (in modules[location.moduleIndex].symbols[location.symbolIndex].functionSignature) {
-        some(signature) => {
+        some(shared) => {
+          const signature = view shared.signature;
           let functionName = modules[location.moduleIndex].symbols[location.symbolIndex].name.copyBytes(
             0,
             modules[location.moduleIndex].symbols[location.symbolIndex].name.byteLength
@@ -9835,13 +9839,13 @@ function selectForeignOverload(
     }
     if (considered) {
       match (in candidate.functionSignature) {
-        some(signature) => members.push(OverloadMember({
+        some(shared) => members.push(OverloadMember({
           moduleIndex: owner,
           symbolIndex: candidateIndex,
           line: candidate.line,
           column: candidate.column,
-          display: overloadDisplay(qualifiedName, signature),
-          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, signature),
+          display: overloadDisplay(qualifiedName, shared.signature),
+          callable: rebaseModuleFunctionSignature(modules, owner, moduleIndex, shared.signature),
           substitutions: Array<NativeValueBinding>(),
         }));
         none => {}
@@ -11715,12 +11719,12 @@ function callableSymbolTypeName(
   match (in modules[location.moduleIndex].symbols[
     location.symbolIndex
   ].functionSignature) {
-    some(signature) => {
+    some(shared) => {
       const callableSignature = rebaseModuleFunctionSignature(
         modules,
         location.moduleIndex,
         moduleIndex,
-        signature
+        shared.signature
       );
       return Option.some(functionValueTypeName(callableSignature));
     }
@@ -24775,9 +24779,9 @@ function validateExpressionTypesAndLocals(
     try reportOutcome(outcome, inout evidence);
   }
   for (const aggregate of module.program.aggregates) {
-    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
     const optOuts = attempt validateThreadOptOuts(module, modules, moduleIndex, aggregate);
     try reportOutcome(optOuts, inout evidence);
+    match (in aggregate.nativeBase) { some(_) => continue; none => {} }
     // Bound by its own declaration or through a field, as construction is.
     const defaultAffinity = typeHasMainExecutorLifecycle(modules, moduleIndex, aggregate.name) ? "thread.main" : "";
     for (const field of aggregate.fields) {
@@ -25374,7 +25378,8 @@ export function resolveParsedModules(
 ): ModuleGraph throws ModuleResolveError {
   const foreignContracts = Array<NativeForeignModuleContract>();
   let remaining = Array<ParsedModule>();
-  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining);
+  let signatures = Array<ForeignTypeSignatures>();
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining, inout signatures);
   if (graph.errors.length > 0) throw copy graph.errors[0];
   if (remaining.length > 0) parsed = remaining;
   return graph;
@@ -25422,8 +25427,8 @@ function collectBoundTraitDispatches(
 // bounds a type parameter of this name.
 function symbolBoundsTypeParameter(in symbol: ModuleSymbol, in parameter: String): boolean {
   match (in symbol.functionSignature) {
-    some(signature) => {
-      for (const constraint of signature.typeParameterConstraints) {
+    some(shared) => {
+      for (const constraint of shared.signature.typeParameterConstraints) {
         if (constraint.parameter == parameter) return true;
       }
     }
@@ -25543,7 +25548,8 @@ export function resolveParsedModulesWithForeignContracts(
   in foreignContracts: Array<NativeForeignModuleContract>
 ): ModuleGraph throws ModuleResolveError {
   let remaining = Array<ParsedModule>();
-  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining);
+  let signatures = Array<ForeignTypeSignatures>();
+  const graph = try checkParsedModules(parsed, entryPath, foreignContracts, inout remaining, inout signatures);
   if (graph.errors.length > 0) throw copy graph.errors[0];
   return graph;
 }
@@ -25633,7 +25639,8 @@ function checkDeclarations(
   in foreignContracts: Array<NativeForeignModuleContract>,
   inout modules: Array<ResolvedModule>,
   inout reports: Array<ErrorReport>,
-  inout opened: Option<Array<ParsedModule>>
+  inout opened: Option<Array<ParsedModule>>,
+  inout signatures: Array<ForeignTypeSignatures>
 ): DeclarationRound throws ModuleResolveError {
   let importErrors = Array<ModuleResolveError>();
   modules = buildResolvedModules(parsed, inout importErrors);
@@ -25658,7 +25665,7 @@ function checkDeclarations(
   // before validating source declarations rather than relying on Stage 0
   // evidence to fill an unresolved namespace afterward.
   if (!round.failed) {
-    match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+    match (attempt attachForeignContracts(parsed, foreignContracts, inout modules, inout signatures)) {
       success => {}
       failure(error) => addFailure(parsed, error, inout round);
     }
@@ -25752,12 +25759,14 @@ function leaveOutFailures(
 
 // Resolves and checks every module. Each error is recorded in the graph, and
 // the check goes on without the declaration it is in: `remaining` is then the
-// modules that the graph describes, and otherwise stays empty.
+// modules that the graph describes, and otherwise stays empty. `signatures`
+// keeps what the headers' contracts resolve to, for the caller's next check.
 export function checkParsedModules(
   in parsed: Array<ParsedModule>,
   in entryPath: String,
   in foreignContracts: Array<NativeForeignModuleContract>,
-  inout remaining: Array<ParsedModule>
+  inout remaining: Array<ParsedModule>,
+  inout signatures: Array<ForeignTypeSignatures>
 ): ModuleGraph throws ModuleResolveError {
   const entry = try findEntryModule(parsed, entryPath);
   let reports = Array<ErrorReport>();
@@ -25768,7 +25777,7 @@ export function checkParsedModules(
   }
   let modules = Array<ResolvedModule>();
   let opened = Option<Array<ParsedModule>>.none;
-  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports, inout opened);
+  let round = try checkDeclarations(parsed, foreignContracts, inout modules, inout reports, inout opened, inout signatures);
   if (!round.failed) {
     match (opened) {
       some(program) => {
@@ -25790,7 +25799,7 @@ export function checkParsedModules(
       }
       return ModuleGraph({ modules, dependencyOrder: Array<usize>(), entry, errors });
     }
-    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports, inout opened);
+    round = try checkDeclarations(remaining, foreignContracts, inout modules, inout reports, inout opened, inout signatures);
   }
   match (opened) {
     some(program) => remaining = program;
@@ -25854,8 +25863,9 @@ export function resolveModuleDeclarations(
   markCompileTimeConstants(parsed, inout modules);
   const circularOnes = circularAliases(parsed, inout modules);
   for (const circular of circularOnes) { errors.push(copy circular.error); }
+  let signatures = Array<ForeignTypeSignatures>();
   // Each step needs the one before it.
-  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules)) {
+  match (attempt attachForeignContracts(parsed, foreignContracts, inout modules, inout signatures)) {
     success => match (attempt validateNativeObjCSubclassDeclarations(parsed, modules)) {
       success => match (attempt prepareNativeObjCSubclassTypes(parsed, inout modules)) {
         success => match (attempt validateNativeObjCSubclassStorage(parsed, modules)) {

@@ -1,6 +1,6 @@
 import { Map } from "std/collections";
 import { ParsedModule, functionSymbolIndexAt, moduleSymbolIndex } from "./module-symbols.zs";
-import { ResolvedModule, ModuleSymbolKind, ModuleFunctionSignature, ModuleTypeSignature, moduleTypeSignatureWithMethods } from "./semantic-model.zs";
+import { ResolvedModule, ModuleSymbolKind, ModuleTypeSignature, SharedFunctionSignature, moduleTypeSignatureWithMethods } from "./semantic-model.zs";
 import { nativeFunctionSignature } from "./semantic-type-shapes.zs";
 import { transparentTypeName } from "./semantic-type-identities.zs";
 import {
@@ -222,12 +222,12 @@ export function inferCallbackNonescape(
       if (proven.length == 0) continue;
       const symbolIndex = functionSymbolIndexAt(modules[moduleIndex], declaration.name, declaration.offset);
       if (symbolIndex >= modules[moduleIndex].symbols.length) continue;
-      let replacement = Option<ModuleFunctionSignature>.none;
+      let replacement = Option<SharedFunctionSignature>.none;
       match (in modules[moduleIndex].symbols[symbolIndex].functionSignature) {
-        some(signature) => {
-          let updated = copy signature;
-          updated.nonEscapingParameters = move proven;
-          replacement = Option.some(move updated);
+        some(shared) => {
+          let signature = copy shared.signature;
+          signature.nonEscapingParameters = move proven;
+          replacement = Option.some(new SharedFunctionSignature({ signature: move signature }));
         }
         none => {}
       }

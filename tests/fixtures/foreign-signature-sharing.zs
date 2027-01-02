@@ -6,7 +6,7 @@ import { normalizeForeignContracts, parseForeignContracts } from "../../compiler
 import { parseModule, buildResolvedModules } from "../../compiler/frontend/module-graph.zs";
 import { ParsedModule, moduleSymbolIndex } from "../../compiler/frontend/module-symbols.zs";
 import { ModuleResolveError, ModuleSource, ModuleTypeSignature, ResolvedModule, moduleTypeSignatureWithMethods } from "../../compiler/frontend/semantic-model.zs";
-import { NativeForeignModuleContract, attachForeignContracts } from "../../compiler/frontend/semantic-foreign.zs";
+import { ForeignTypeSignatures, NativeForeignModuleContract, attachForeignContracts } from "../../compiler/frontend/semantic-foreign.zs";
 
 function signature(in modules: Array<ResolvedModule>, index: usize, in name: String): ModuleTypeSignature throws String {
   const symbol = moduleSymbolIndex(modules[index], name);
@@ -49,7 +49,8 @@ function inspect(in wirePath: String): void throws String {
   let importErrors = Array<ModuleResolveError>();
   let modules = buildResolvedModules(parsed, inout importErrors);
   if (importErrors.length > 0) throw copy importErrors[0].message;
-  match (attempt attachForeignContracts(parsed, foreign, inout modules)) {
+  let signatures = Array<ForeignTypeSignatures>();
+  match (attempt attachForeignContracts(parsed, foreign, inout modules, inout signatures)) {
     success => {}
     failure(error) => throw copy error.message;
   }
