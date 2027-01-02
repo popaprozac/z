@@ -896,7 +896,7 @@ closure as in a named async function. An async closure whose expression body
 awaits or uses `try` inside a larger expression, such as
 ``async () => `${await name()}!` ``, runs as `{ return <body>; }` would, and
 a closure body the native frame cannot run yet is Z0700 at the closure, as the
-same body is in a named function; so is such a closure in generic code. In the native compiler a `try await` written
+same body is in a named function. In the native compiler a `try await` written
 before a value-producing `async scope` in the same expression is Z0700 for
 now; bind one of them to a `const` first.
 
